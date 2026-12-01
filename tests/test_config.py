@@ -336,3 +336,54 @@ def test_admin_config_resolves_token_without_showing_it(
     assert admin.enabled and admin.port == 0
     assert admin.access_token == "test-private-token"
     assert "test-private-token" not in repr(admin)
+
+
+def test_m3_blocks_default_to_disabled_and_image_key_is_private(
+    config_tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    global_path, bots_dir = config_tree
+    path = bots_dir / "1.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw.update(schedule=None, workspace=None, activity=None, image_gen=None)
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    config = load_global_config(global_path)
+    (profile,) = load_bot_profiles(bots_dir, config)
+    assert not any(
+        block.enabled
+        for block in (profile.schedule, profile.workspace, profile.activity, profile.image_gen)
+    )
+    assert profile.schedule.sleep_hours == (1, 8)
+    assert profile.activity.quiet_window_minutes == (15, 45)
+    monkeypatch.setenv("KAIROS_TEST_IMAGE_KEY", "private-image-key")
+    raw["image_gen"] = {"api_key": "${KAIROS_TEST_IMAGE_KEY}"}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    (profile,) = load_bot_profiles(bots_dir, config)
+    assert profile.image_gen.api_key == "private-image-key"
+    assert "private-image-key" not in repr(profile)
+    assert "api_key" not in profile.model_dump()["image_gen"]
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "error"),
+    (
+        ("schedule", "timezone", "Not/AZone", "schedule.timezone"),
+        ("schedule", "sleep_hours", [24, 9], r"schedule.sleep_hours.0"),
+        ("schedule", "browsing_interval_minutes", 0, "schedule.browsing_interval_minutes"),
+        ("workspace", "max_files", 0, "workspace.max_files"),
+        ("activity", "quiet_window_minutes", [45, 15], "ascending order"),
+        ("activity", "min_interest_score", 11, "activity.min_interest_score"),
+        ("activity", "rss_feeds", ["file:///tmp/rss"], "activity.rss_feeds"),
+        ("image_gen", "timeout_seconds", 0, "image_gen.timeout_seconds"),
+        ("image_gen", "base_url", "ftp://images.invalid", "image_gen.base_url"),
+    ),
+)
+def test_m3_config_rejects_invalid_values(
+    config_tree: tuple[Path, Path], section: str, field: str, value: object, error: str
+) -> None:
+    _, bots_dir = config_tree
+    path = bots_dir / "1.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    raw[section] = {field: value}
+    path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match=error):
+        load_bot_profiles(bots_dir)

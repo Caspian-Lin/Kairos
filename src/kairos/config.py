@@ -3,8 +3,9 @@
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -225,6 +226,85 @@ class MemoryConfig(_ConfigModel):
     note_extract_interval_messages: int = Field(default=12, gt=0)
 
 
+type ClockHour = Annotated[int, Field(ge=0, le=23)]
+type NonNegativeMinutes = Annotated[int, Field(ge=0)]
+
+
+class ScheduleConfig(_ConfigModel):
+    enabled: bool = False
+    timezone: str = "Asia/Shanghai"
+    sleep_hours: tuple[ClockHour, ClockHour] = (1, 8)
+    browsing_interval_minutes: int = Field(default=45, gt=0)
+    wake_on_direct_address: bool = True
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("timezone must name an installed IANA time zone") from exc
+        return value
+
+
+class WorkspaceConfig(_ConfigModel):
+    enabled: bool = False
+    root_dir: str = Field(default="data/bots", min_length=1)
+    max_file_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    max_total_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
+    max_files: int = Field(default=500, gt=0)
+
+
+def _validate_activity_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        if url.scheme in {"http", "https"} and url.hostname and url.username is None:
+            return value
+    except ValueError:
+        pass
+    raise ValueError("URL must be an absolute HTTP(S) URL without embedded credentials")
+
+
+class ActivityConfig(_ConfigModel):
+    enabled: bool = False
+    rss_feeds: list[str] = Field(default_factory=list, repr=False)
+    max_daily_shares_per_group: int = Field(default=2, ge=0)
+    min_share_gap_hours: float = Field(default=4.0, ge=0)
+    quiet_window_minutes: tuple[NonNegativeMinutes, NonNegativeMinutes] = (15, 45)
+    min_interest_score: float = Field(default=8.5, ge=0, le=10)
+    default_ttl_hours: int = Field(default=8, gt=0)
+
+    @field_validator("rss_feeds")
+    @classmethod
+    def validate_feeds(cls, values: list[str]) -> list[str]:
+        return [_validate_activity_url(value) for value in values]
+
+    @model_validator(mode="after")
+    def validate_quiet_window(self) -> Self:
+        if self.quiet_window_minutes[0] > self.quiet_window_minutes[1]:
+            raise ValueError("quiet_window_minutes must be in ascending order")
+        return self
+
+
+class ImageGenConfig(_ConfigModel):
+    enabled: bool = False
+    provider: str = Field(default="openai_compatible", min_length=1)
+    base_url: str | None = Field(default=None, repr=False)
+    api_key: str = Field(default="", repr=False, exclude=True)
+    model: str = ""
+    cooldown_minutes: int = Field(default=60, ge=0)
+    timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        if value is not None:
+            _validate_activity_url(value)
+            if urlsplit(value).query or urlsplit(value).fragment:
+                raise ValueError("base_url must omit query and fragment")
+        return value
+
+
 class BotProfile(_ConfigModel):
     bot_id: str = Field(min_length=1)
     self_id: int
@@ -252,6 +332,10 @@ class BotProfile(_ConfigModel):
     gate: GateConfig = Field(default_factory=GateConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    activity: ActivityConfig = Field(default_factory=ActivityConfig)
+    image_gen: ImageGenConfig = Field(default_factory=ImageGenConfig)
 
     @field_validator("trigger_names", mode="after")
     @classmethod
@@ -274,6 +358,10 @@ class BotProfile(_ConfigModel):
         "gate",
         "compaction",
         "memory",
+        "schedule",
+        "workspace",
+        "activity",
+        "image_gen",
         mode="before",
     )
     @classmethod

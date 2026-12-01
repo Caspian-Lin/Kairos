@@ -170,6 +170,70 @@ class CompactionOutcome(BaseModel):
     reason: str = ""
 
 
+class BotFsmState(StrEnum):
+    CHATTING = "CHATTING"
+    BROWSING = "BROWSING"
+    SLEEPING = "SLEEPING"
+
+
+class InspirationStatus(StrEnum):
+    LATENT = "latent"
+    SHARED = "shared"
+    MENTIONED = "mentioned"
+    EXPIRED = "expired"
+
+
+class InspirationItem(BaseModel):
+    id: int | None = None
+    bot_id: str
+    source: str
+    external_id: str
+    summary: str
+    inner_thought: str = ""
+    url: str | None = None
+    media_relpath: str | None = None
+    score: float = Field(ge=0, le=10)
+    topics: list[str] = Field(default_factory=list)
+    status: InspirationStatus = InspirationStatus.LATENT
+    created_at: datetime
+    expires_at: datetime
+
+
+type WorkspaceCategory = Literal["artworks", "stickers", "notes"]
+
+
+class WorkspaceFileEntry(BaseModel):
+    category: WorkspaceCategory
+    rel_path: str
+    size_bytes: int
+    caption: str = ""
+    tags: list[str] = Field(default_factory=list)
+    created_at: datetime
+    shared: bool = False
+
+
+class ToolExecutionResult(BaseModel):
+    tool_name: str
+    ok: bool
+    fact_summary: str = ""
+    truncated: bool = False
+    latency_ms: int = 0
+    error_type: str | None = None
+
+
+class ContextOperationResult(BaseModel):
+    bot_id: str
+    group_id: int
+    operation: Literal["reset", "compact"]
+    status: Literal["succeeded", "skipped", "reset_required"]
+    attempts: int = 0
+    before_tokens: int = 0
+    after_tokens: int = 0
+    cleared_messages: int = 0
+    summary_preview: str = ""
+    context_generation: int
+
+
 class UserImpression(BaseModel):
     bot_id: str
     group_id: int
@@ -196,6 +260,8 @@ class WarmMemory(BaseModel):
     impressions: list[UserImpression] = Field(default_factory=list)
     notes: list[MemoryNote] = Field(default_factory=list)
     threads: list[ThreadSummary] = Field(default_factory=list)
+    inspirations: list[InspirationItem] = Field(default_factory=list)
+    workspace_files: list[WorkspaceFileEntry] = Field(default_factory=list)
 
 
 class StaleAction(StrEnum):
