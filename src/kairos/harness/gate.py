@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from time import perf_counter
 
@@ -15,6 +16,14 @@ from kairos.protocols import GateHook, LLMClient
 _log = structlog.get_logger()
 _TARGET_ID = re.compile(r"m?(-?[0-9]+)")
 _EMOJI_ID = re.compile(r"([0-9]+)")
+_GATE_COUNTS = (
+    "pass_count",
+    "silent_count",
+    "react_count",
+    "fallback_count",
+    "direct_address_count",
+    "need_tools_count",
+)
 
 
 def _gate_prompt(
@@ -74,7 +83,9 @@ def _parse_decision(content: str, *, allow_tools: bool) -> GateDecision:
             raw_action = data.get("action")
             if not isinstance(raw_action, str):
                 continue
-            action = GateAction(raw_action.strip().lower())
+            raw_action = raw_action.strip().lower()
+            requires_tools = raw_action == "need_tools"
+            action = GateAction.PASS if allow_tools and requires_tools else GateAction(raw_action)
         except ValueError:
             continue
 
@@ -93,6 +104,8 @@ def _parse_decision(content: str, *, allow_tools: bool) -> GateDecision:
             if isinstance(names, list)
             else []
         )
+        if requires_tools and not requested:
+            continue
         return GateDecision(
             action=action,
             candidate_target=target,
@@ -106,6 +119,18 @@ def _parse_decision(content: str, *, allow_tools: bool) -> GateDecision:
 class ModelGate(GateHook):
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm
+        self._counts: dict[str, Counter[str]] = defaultdict(Counter)
+
+    def stats(self, bot_id: str) -> dict[str, int]:
+        counts = self._counts.get(bot_id, Counter())
+        return {name: counts[name] for name in _GATE_COUNTS}
+
+    def _record(self, bot_id: str, decision: GateDecision, *, fallback: bool = False) -> None:
+        counts = self._counts[bot_id]
+        counts[f"{decision.action.value}_count"] += 1
+        counts["fallback_count"] += int(fallback)
+        counts["direct_address_count"] += int(decision.reason == "direct_address")
+        counts["need_tools_count"] += int(bool(decision.need_tools))
 
     async def evaluate(
         self,
@@ -125,16 +150,18 @@ class ModelGate(GateHook):
             GateDecision(
                 action=GateAction.PASS, candidate_target=latest.last_msg_id, reason="direct_address"
             )
-            if latest is not None and (latest.is_at_bot or latest.is_reply_to_bot)
+            if latest is not None and latest.addresses_bot
             else None
         )
         if direct is not None and not tool_catalog:
+            self._record(profile.bot_id, direct)
             return direct
 
         prompt = _gate_prompt(profile, messages, threads, tool_catalog)
         if direct is not None:
             prompt[0].content += "\n本条为直接提问，请放行并按需选择工具。"
         started = perf_counter()
+        fallback = False
         try:
             async with asyncio.timeout(profile.gate.timeout_seconds):
                 reply = await self._llm.chat_completion(
@@ -147,6 +174,7 @@ class ModelGate(GateHook):
                 )
             decision = _parse_decision(reply.content, allow_tools=bool(tool_catalog))
         except Exception as exc:  # noqa: BLE001 - Gate adapter and parse failures follow the configured fallback.
+            fallback = True
             _log.warning("model_gate_failed", bot_id=profile.bot_id, error_type=type(exc).__name__)
             decision = (
                 GateDecision(action=GateAction.PASS, reason="gate_fallback_open")
@@ -157,4 +185,5 @@ class ModelGate(GateHook):
             direct.need_tools = decision.need_tools
             decision = direct
         decision.latency_ms = int((perf_counter() - started) * 1000)
+        self._record(profile.bot_id, decision, fallback=fallback)
         return decision

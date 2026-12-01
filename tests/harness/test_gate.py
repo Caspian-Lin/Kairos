@@ -37,6 +37,7 @@ def _message(msg_id: int, content: str, **updates: bool) -> NormalizedMessage:
         is_peer_bot=False,
         is_at_bot=updates.get("is_at_bot", False),
         is_reply_to_bot=updates.get("is_reply_to_bot", False),
+        mentions_bot_name=updates.get("mentions_bot_name", False),
         created_at=_AT,
         latest_at=_AT,
     )
@@ -115,7 +116,7 @@ async def test_gate_failures_use_configured_fallback(fail_open: bool, failure: s
     assert result.reason == ("gate_fallback_open" if fail_open else "gate_fallback_closed")
 
 
-@pytest.mark.parametrize("flag", ["is_at_bot", "is_reply_to_bot"])
+@pytest.mark.parametrize("flag", ["is_at_bot", "is_reply_to_bot", "mentions_bot_name"])
 async def test_direct_address_does_not_call_gate_model(flag: str) -> None:
     llm = _llm('{"action":"silent"}')
     message = _message(123, "在吗", **{flag: True})
@@ -212,3 +213,31 @@ async def test_direct_address_with_catalog_can_route_tools_and_still_pass(
         message.last_msg_id,
     )
     assert decision.need_tools == need_tools
+
+
+async def test_gate_counts_effective_actions_tool_requests_and_fallbacks_per_bot() -> None:
+    llm = _llm('{"action":"need_tools","need_tools":["status"]}')
+    gate = ModelGate(llm)
+    profile = _profile()
+    ambient = [_message(123, "查查状态。")]
+
+    tool_request = await gate.evaluate(profile, ambient, tool_catalog="status: 当前状态")
+    assert tool_request.action is GateAction.PASS and tool_request.need_tools == ["status"]
+    rejected_without_catalog = await gate.evaluate(profile, ambient)
+    assert rejected_without_catalog.reason == "gate_fallback_closed"
+
+    llm.chat_completion.return_value.content = '{"action":"react","emoji_id":"76"}'
+    await gate.evaluate(profile, ambient)
+    await gate.evaluate(profile, [_message(124, "小满在吗", mentions_bot_name=True)])
+    await gate.evaluate(profile.model_copy(update={"bot_id": "other"}), ambient)
+
+    assert gate.stats(profile.bot_id) == {
+        "pass_count": 2,
+        "silent_count": 1,
+        "react_count": 1,
+        "fallback_count": 1,
+        "direct_address_count": 1,
+        "need_tools_count": 1,
+    }
+    assert gate.stats("other")["react_count"] == 1
+    assert gate.stats("other")["pass_count"] == 0
