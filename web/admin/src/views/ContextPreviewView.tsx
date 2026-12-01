@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
-import { Play } from "lucide-react";
+import { Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextActions } from "../components/ContextActions";
 import { ContextInspector } from "../components/ContextInspector";
 import type { RequestContext, StatusPayload } from "../types";
-import { exactGroupId, parseGroupId } from "../utils";
+import { exactGroupId, groupIdsForBot } from "../utils";
 
 interface ContextPreviewViewProps {
   api: ApiClient;
   authNonce: number;
   selectedBot: string;
-  draftPatch: Record<string, unknown>;
   onSelectBot: (botId: string) => void;
   onError: (msg: string) => void;
 }
@@ -19,25 +18,26 @@ export function ContextPreviewView({
   api,
   authNonce,
   selectedBot,
-  draftPatch,
   onSelectBot,
   onError,
 }: ContextPreviewViewProps) {
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [groupId, setGroupId] = useState("");
-  const [result, setResult] = useState<RequestContext | null>(null);
+  const [preview, setPreview] = useState<{
+    botId: string;
+    groupId: string;
+    context: RequestContext;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const botIds = status?.configurable_bots ?? [];
   const bot = status?.bots.find((item) => item.bot_id === selectedBot);
-  const requestedGroup = groupId ? parseGroupId(groupId) : undefined;
-  const invalidGroup = requestedGroup === null;
-  const group = requestedGroup === undefined
-    ? bot?.groups[0]
-    : requestedGroup
-      ? bot?.groups.find((item) => exactGroupId(item) === requestedGroup)
-      : undefined;
-  const activeGroupId = group && exactGroupId(group);
+  const groupIds = groupIdsForBot(bot);
+  const requestedGroup = groupIds.includes(groupId) ? groupId : groupIds[0] ?? "";
+  const activeGroupIds = new Set(bot?.groups.map(exactGroupId));
+  const group = bot?.groups.find((item) => exactGroupId(item) === requestedGroup);
+  const result = preview?.botId === selectedBot && preview.groupId === requestedGroup
+    ? preview.context
+    : null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -50,23 +50,25 @@ export function ContextPreviewView({
   }, [api, authNonce, revision, onError]);
 
   useEffect(() => {
-    if (status && !status.configurable_bots.includes(selectedBot)) {
-      onSelectBot(status.configurable_bots[0] ?? "");
+    if (status && !bot) {
+      onSelectBot(status.bots[0]?.bot_id ?? "");
     }
-  }, [status, selectedBot, onSelectBot]);
+  }, [status, bot, onSelectBot]);
 
   useEffect(() => {
-    setResult(null);
-    if (!selectedBot || invalidGroup) {
+    setPreview(null);
+    if (!selectedBot || !requestedGroup) {
       setLoading(false);
       return;
     }
     const controller = new AbortController();
     setLoading(true);
     const timer = window.setTimeout(() => {
-      void api.previewContext(selectedBot, { patch: draftPatch, group_id_text: requestedGroup ?? undefined }, controller.signal)
+      void api.previewContext(selectedBot, { group_id_text: requestedGroup }, controller.signal)
         .then((data) => {
-          if (!controller.signal.aborted) setResult(data);
+          if (!controller.signal.aborted) {
+            setPreview({ botId: selectedBot, groupId: requestedGroup, context: data });
+          }
         }).catch((err: Error) => {
           if (!controller.signal.aborted) onError(err.message);
         }).finally(() => {
@@ -77,7 +79,7 @@ export function ContextPreviewView({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, authNonce, selectedBot, draftPatch, requestedGroup, invalidGroup, revision, onError]);
+  }, [api, authNonce, selectedBot, requestedGroup, revision, onError]);
 
   const refresh = () => setRevision((value) => value + 1);
 
@@ -91,10 +93,7 @@ export function ContextPreviewView({
       <div className="view-header">
         <div>
           <h1>Context 预览</h1>
-          <p>
-            使用当前 Bot 的未保存草稿和真实活动群会话拼装最终发往主模型的完整请求。
-            {Object.keys(draftPatch).length > 0 ? "（已叠加配置页草稿改动）" : ""}
-          </p>
+          <p>使用当前生效配置，预览所选群的真实上下文。</p>
         </div>
       </div>
 
@@ -105,61 +104,58 @@ export function ContextPreviewView({
             onSelectBot(e.target.value);
             setGroupId("");
           }}>
-            {botIds.map((id) => (
-              <option key={id} value={id}>
-                Bot {id}
+            {status?.bots.map((item) => (
+              <option key={item.bot_id} value={item.bot_id}>
+                {item.nickname} · Bot {item.bot_id}
               </option>
             ))}
           </select>
         </label>
         <label className="field">
-          <span>群号（可选）</span>
-          <input
-            value={groupId}
+          <span>群号</span>
+          <select
+            value={requestedGroup}
             onChange={(e) => setGroupId(e.target.value)}
-            placeholder="默认首个活跃群"
-            inputMode="numeric"
-            list="active-context-groups"
-            pattern="[0-9]*"
-          />
-          <datalist id="active-context-groups">
-            {bot?.groups.flatMap((item) => {
-              const id = exactGroupId(item);
-              return id ? [<option key={id} value={id} />] : [];
-            })}
-          </datalist>
+            disabled={groupIds.length === 0}
+          >
+            {groupIds.length === 0 && <option value="">暂无可选群</option>}
+            {groupIds.map((id) => (
+              <option key={id} value={id}>
+                {id}{activeGroupIds.has(id) ? "" : " · 暂无会话"}
+              </option>
+            ))}
+          </select>
         </label>
-        <button type="submit" className="primary" disabled={loading || !selectedBot || invalidGroup}>
-          <Play size={14} />
-          {loading ? "拼装中…" : "重新预览"}
+        <button type="submit" className="primary" disabled={loading || !status}>
+          {requestedGroup ? <Play size={14} /> : <RefreshCw size={14} />}
+          {loading ? "拼装中…" : requestedGroup ? "重新预览" : "刷新群列表"}
         </button>
       </form>
-      {invalidGroup && <div className="feedback-line error" role="alert">请输入有效的群号。</div>}
 
       {bot && group && (
         <div className="panel panel-pad context-group-status">
           <div className="chips-row" aria-label="活动群上下文状态">
-            <strong>{activeGroupId ? `群 ${activeGroupId}` : "群号无法精确读取"}</strong>
-            <span className="badge mono">{bot.fsm_state}</span>
-            <span>精力 {group.energy}</span>
+            <strong>群 {requestedGroup}</strong>
             <span>{group.buffered_messages} 条缓存消息</span>
             <span>≈ {group.estimated_tokens.toLocaleString()} Token</span>
           </div>
-          {activeGroupId && <ContextActions key={`${bot.bot_id}:${activeGroupId}`} api={api} botId={bot.bot_id} groupId={activeGroupId} onUpdated={refresh} />}
+          <ContextActions key={`${bot.bot_id}:${requestedGroup}`} api={api} botId={bot.bot_id} groupId={requestedGroup} onUpdated={refresh} />
         </div>
       )}
 
       {result ? (
-        <ContextInspector
-          context={result}
-          title={
-            result.sample
-              ? "预览结果（当前无匹配活动会话，使用示例消息）"
-              : "预览结果（使用真实活动会话与草稿）"
-          }
-        />
+        <>
+          {!result.turns?.length && (
+            <div className="note">该群暂无对话轮次。可查看当前系统提示。</div>
+          )}
+          <ContextInspector context={result} title="预览结果" />
+        </>
       ) : (
-        <div className="panel empty-state">{loading ? "正在生成请求快照…" : "点击「重新预览」生成模型请求快照。"}</div>
+        <div className="panel empty-state" role="status">
+          {!status ? "正在读取群列表…" : loading ? "正在生成请求快照…" : requestedGroup
+            ? "点击「重新预览」生成请求快照。"
+            : "暂无可选群。收到群消息后，点「刷新群列表」。"}
+        </div>
       )}
     </section>
   );

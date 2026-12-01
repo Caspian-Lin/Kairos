@@ -67,7 +67,7 @@ class GroupSession:
             profile.bot_id,
             profile.self_id,
             self.alias_table,
-            bot_name=profile.nickname,
+            bot_name=profile.nickname if profile.preset is None else "",
             bot_names=profile.trigger_names,
         )
         self._pending: _PendingTrigger | None = None
@@ -344,14 +344,18 @@ class GroupSession:
         pending = self._pending
         first_at = pending.first_at if pending is not None else now
         deadline = min(now + debounce.normal_seconds, first_at + debounce.max_wait_seconds)
-        addressed = msg.addresses_bot
+        preset = self.profile.preset is not None
+        addressed = msg.is_direct_trigger if preset else msg.addresses_bot
         message = (buffered or msg) if addressed else msg
         if addressed:
             deadline = min(deadline, now + debounce.mention_seconds)
         if pending is not None:
-            if addressed or pending.message.addresses_bot or pending.deadline <= now:
+            pending_addressed = (
+                pending.message.is_direct_trigger if preset else pending.message.addresses_bot
+            )
+            if addressed or pending_addressed or pending.deadline <= now:
                 deadline = min(deadline, pending.deadline)
-            if pending.message.addresses_bot and not addressed:
+            if pending_addressed and not addressed:
                 message = pending.message
                 if buffered is not None and buffered.msg_id == message.msg_id:
                     message = buffered

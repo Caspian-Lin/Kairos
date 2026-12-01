@@ -1,4 +1,4 @@
-import type { BotGroupStatus, PipelineStep } from "./types";
+import type { BotGroupStatus, BotStatus, PipelineStep } from "./types";
 
 export const EMOJI_LABELS: Record<string, string> = {
   "76": "赞",
@@ -11,14 +11,14 @@ export const EMOJI_LABELS: Record<string, string> = {
 export const OUTCOME_LABELS: Record<string, string> = {
   SEND_DIRECT: "直接发送",
   SEND_WITH_REPLY: "引用发送",
-  DROP_STALE: "过期吞咽",
-  VETOED: "主脑沉默",
-  DROPPED_REPEAT: "防复读丢弃",
-  GATE_SILENT: "初筛沉默",
-  GATE_REACT: "初筛贴表情",
-  GATE_REACT_FAILED: "初筛表情失败",
-  MAIN_REACT: "主脑贴表情",
-  MAIN_REACT_FAILED: "主脑表情失败",
+  DROP_STALE: "过期丢弃",
+  VETOED: "主模型沉默",
+  DROPPED_REPEAT: "重复回复拦截",
+  GATE_SILENT: "门控沉默",
+  GATE_REACT: "表情反馈后结束",
+  GATE_REACT_FAILED: "表情反馈失败",
+  MAIN_REACT: "主模型贴表情",
+  MAIN_REACT_FAILED: "主模型表情失败",
   MAIN_REACT_INVALID: "无效表情目标",
   FILTERED: "规则拦截",
   FSM_SLEEPING: "作息休眠拦截",
@@ -34,56 +34,62 @@ export const STAGE_META: Record<
 > = {
   L0_ingest: {
     code: "L0",
-    title: "规范化与防抖",
-    subtitle: "短 ID 映射、10s 连发合并、RingBuffer 入队与防抖等待",
+    title: "规范化与聚合",
+    subtitle: "映射发言人短 ID、合并连发、写入群缓冲",
     band: 1,
   },
   L1a_rule_gate: {
     code: "L1-a",
-    title: "规则门控",
-    subtitle: "精力值、发言冷却、同伴 Bot 限轮、触发模式判定",
+    title: "回复触发检查",
+    subtitle: "命中触发词或 @ Bot 后直接要求回复",
     band: 1,
   },
   L1b_model_gate: {
     code: "L1-b",
-    title: "模型初筛门控",
-    subtitle: "轻量小模型 JSON 决策：放行 / 沉默 / 贴表情 / 工具需求",
+    title: "模型门控",
+    subtitle: "为普通消息判断沉默、反馈或放行",
+    band: 1,
+  },
+  L1c_reaction: {
+    code: "L1-c",
+    title: "表情反馈",
+    subtitle: "独立模型选目标消息和表情，执行后回到门控",
     band: 1,
   },
   hot_memory_and_tools: {
-    code: "Slow",
-    title: "热记忆与工具挂载",
-    subtitle: "读取后台慢脑热缓存（摘要/画像/笔记/线程）并按需装载工具 Schema",
+    code: "HotContext",
+    title: "读取热记忆",
+    subtitle: "读取历史记录中的热记忆和工具挂载",
     band: 1,
   },
   L2_context_build: {
     code: "L2",
     title: "Context 组装",
-    subtitle: "Strict Role-Split、相对时间轴、Token 预算裁剪与系统分段",
+    subtitle: "组装群历史、触发要求和已有的成功反馈",
     band: 2,
   },
   main_llm: {
     code: "LLM",
     title: "主聊天模型",
-    subtitle: "主力群聊推理（保留 Veto 否决权与贴表情协议）",
+    subtitle: "按消息路径生成群聊回复",
     band: 2,
   },
   postprocess: {
     code: "Post",
     title: "后处理与防复读",
-    subtitle: "解析静默/表情控制符，二元组 Jaccard 相似度去重校验",
+    subtitle: "解析模型输出并检查重复回复",
     band: 2,
   },
   L3_stale_check: {
     code: "L3",
     title: "发送前过期校验",
-    subtitle: "比对 trigger_seq 与 current_seq 增量 Δ，决定直发 / 补引用 / 丢弃",
+    subtitle: "按群消息增量决定直发、补引用或丢弃",
     band: 2,
   },
   dispatch: {
     code: "Send",
     title: "动作派发与留档",
-    subtitle: "通过 OneBot 发送回复或表情，扣减精力并回写历史与审计",
+    subtitle: "短句分段发送，逐条记录 OneBot 回执",
     band: 2,
   },
 };
@@ -106,11 +112,19 @@ export function parseGroupId(value: string): string | null {
   return groupId > 0n && groupId <= 9_223_372_036_854_775_807n ? groupId.toString() : null;
 }
 
-export function exactGroupId(group: BotGroupStatus): string | null {
+export function exactGroupId(group: Pick<BotGroupStatus, "group_id" | "group_id_text">): string | null {
   if (group.group_id_text !== undefined) return parseGroupId(group.group_id_text);
   return Number.isSafeInteger(group.group_id) && group.group_id > 0
     ? String(group.group_id)
     : null;
+}
+
+export function groupIdsForBot(bot: BotStatus | undefined): string[] {
+  if (!bot) return [];
+  return [...new Set([
+    ...bot.groups.map(exactGroupId),
+    ...(bot.configured_group_ids ?? []).map(parseGroupId),
+  ].filter((id): id is string => id !== null))];
 }
 
 export function formatTime(iso: string): string {
@@ -132,10 +146,28 @@ export function emojiLabel(id: unknown): string {
   return name ? `#${key} (${name})` : `#${key}`;
 }
 
+export function gateActionLabel(action: unknown): string {
+  if (action === "pass") return "放行";
+  if (action === "silent") return "沉默";
+  if (action === "react") return "转表情反馈";
+  return typeof action === "string" && action ? action : "—";
+}
+
+export const REACTION_STATUS_LABELS: Record<string, string> = {
+  sent: "已发送",
+  failed: "发送失败",
+  invalid: "反馈参数无效",
+  duplicate: "重复反馈已跳过",
+};
+
 export function reasonLabel(reason: unknown): string {
   const raw = typeof reason === "string" ? reason : "";
   const map: Record<string, string> = {
-    pass: "全部规则通过",
+    pass: "放行",
+    forced_trigger: "命中触发词或 @ Bot",
+    forced_reply: "命中必回触发，直达 L2",
+    model_gate: "普通消息进入模型门控",
+    reaction_limit: "本轮反馈次数已用完",
     fsm_sleeping: "作息休眠拦截",
     low_energy: "群精力不足",
     peer_bot_limit: "同群 Bot 互聊达上限",
@@ -147,7 +179,7 @@ export function reasonLabel(reason: unknown): string {
     gate_fallback_open: "门控异常·放行兜底",
     gate_fallback_closed: "门控异常·沉默兜底",
     gate_invalid_reaction: "表情参数无效转沉默",
-    vetoed: "主脑已选择沉默",
+    vetoed: "主模型选择沉默",
     repeated_dropped: "已因复读丢弃",
     tool_request: "仅输出工具调用",
   };
@@ -157,7 +189,7 @@ export function reasonLabel(reason: unknown): string {
 export function summarizeStep(step: PipelineStep): string {
   const d = step.detail || {};
   if (step.status === "error") {
-    return typeof d.error_type === "string" ? `异常: ${d.error_type}` : "阶段异常";
+    return stepErrorSummary(step);
   }
   switch (step.stage) {
     case "L0_ingest": {
@@ -173,16 +205,21 @@ export function summarizeStep(step: PipelineStep): string {
       return tags.join(" · ");
     }
     case "L1a_rule_gate": {
-      const r = reasonLabel(d.reason);
-      return [d.fsm_state, r, typeof d.energy === "number" ? `精力 ${d.energy}` : ""]
-        .filter(Boolean).join(" · ");
+      if (step.status === "skipped") return "未到达";
+      return reasonLabel(d.forced_reply ? "forced_reply" : d.reason);
     }
     case "L1b_model_gate": {
       if (step.status === "skipped") return reasonLabel(d.skip_reason || "gate_disabled");
-      const act = typeof d.action === "string" ? d.action.toUpperCase() : "EVAL";
-      if (d.direct_bypass) return `${act} · 直接提及放行`;
-      if (typeof d.reason === "string" && d.reason) return `${act} · ${d.reason}`;
-      return act;
+      const rounds = Array.isArray(d.rounds) ? `${d.rounds.length} 轮` : "";
+      const reason = typeof d.reason === "string" && d.reason ? reasonLabel(d.reason) : "";
+      return [gateActionLabel(d.action), rounds, reason].filter(Boolean).join(" · ");
+    }
+    case "L1c_reaction": {
+      if (step.status === "skipped") return "未触发表情反馈";
+      const reactions = Array.isArray(d.reactions) ? d.reactions : [];
+      return reactions.length
+        ? `已成功 ${reactions.filter((item) => item?.status === "sent").length} / ${reactions.length} 次`
+        : "已结束反馈";
     }
     case "hot_memory_and_tools": {
       if (step.status === "skipped") return "未到达";
@@ -207,7 +244,7 @@ export function summarizeStep(step: PipelineStep): string {
         typeof d.estimated_usage === "number"
           ? `${d.estimated_usage.toLocaleString()} tok`
           : "";
-      return [turns, tok].filter(Boolean).join(" · ") || "已组装";
+      return [d.forced_reply ? "要求回复" : "", turns, tok].filter(Boolean).join(" · ") || "已组装";
     }
     case "main_llm": {
       if (step.status === "skipped") return "未调用";
@@ -218,7 +255,9 @@ export function summarizeStep(step: PipelineStep): string {
     }
     case "postprocess": {
       if (step.status === "skipped") return reasonLabel(d.reason || "");
-      if (d.vetoed) return "Veto 沉默否决";
+      if (d.forced_reply_fallback) return "已采用必回兜底";
+      if (d.forced_reply_retried) return "必回触发 · 已重试";
+      if (d.vetoed) return "主模型选择沉默";
       if (d.repeated) return `复读拦截 (${d.max_similarity ?? "?"})`;
       if (d.action === "react") return `贴表情 ${emojiLabel(d.emoji_id)}`;
       return `放行正文 · 相似度 ${d.max_similarity ?? 0}`;
@@ -233,6 +272,7 @@ export function summarizeStep(step: PipelineStep): string {
       if (step.status === "skipped") return "无需发送";
       const act = typeof d.action === "string" ? OUTCOME_LABELS[d.action] || d.action : "已派发";
       if (d.media_kind) return `${act} · ${d.media_kind === "sticker" ? "表情包" : "图片"}`;
+      if (typeof d.sent_bubbles === "number" && d.sent_bubbles > 1) return `${act} · ${d.sent_bubbles} 条`;
       if (typeof d.message_id === "string" && d.message_id) return `${act} · m${d.message_id}`;
       if (d.emoji_id) return `${act} · ${emojiLabel(d.emoji_id)}`;
       return act;
@@ -240,4 +280,38 @@ export function summarizeStep(step: PipelineStep): string {
     default:
       return step.status;
   }
+}
+
+export function errorLabel(error: unknown): string {
+  const labels: Record<string, string> = {
+    timeout: "模型请求超时",
+    TimeoutError: "请求等待超时",
+    provider_error: "模型服务请求失败",
+    invalid_json: "模型输出没有通过 JSON 校验",
+    LLMConfigError: "模型配置有误",
+    LLMRequestError: "模型服务请求失败",
+    LLMResponseError: "模型回复无法解析",
+    BotOfflineError: "QQ 账号离线或 OneBot 连接已断开",
+    OneBotSendError: "OneBot 发送失败，请查看实时日志中的回执",
+    ValidationError: "数据校验未通过",
+  };
+  return typeof error === "string" && error ? labels[error] ?? `处理失败（${error}）` : "处理失败";
+}
+
+export function stepErrorSummary(step: PipelineStep): string {
+  const detail = step.detail ?? {};
+  const rounds = Array.isArray(detail.rounds) ? detail.rounds : [];
+  const failedRound = [...rounds].reverse().find((round) => typeof round?.error_type === "string");
+  const error = detail.error_type ?? failedRound?.error_type;
+  if (step.stage === "L1b_model_gate") {
+    const timeout = detail.timeout_seconds;
+    const status = error === "timeout" && typeof timeout === "number"
+      ? `门控模型未在 ${timeout} 秒内返回`
+      : errorLabel(error);
+    const fallback = detail.reason === "gate_fallback_closed" ? "本轮已按配置沉默"
+      : detail.reason === "gate_fallback_open" ? "本轮已按配置放行" : "";
+    return [status, fallback].filter(Boolean).join(" · ");
+  }
+  if (step.stage === "L1c_reaction" && !error) return "没有表情反馈发送成功，请查看每轮执行结果";
+  return errorLabel(error);
 }

@@ -17,13 +17,12 @@ import structlog
 from kairos.activities.image_gen import AsyncImageGenActivity, OpenAICompatibleImageGen
 from kairos.activities.sticker_curator import StickerCurator
 from kairos.activities.twitter_rss import TwitterRssActivity
-from kairos.admin.config_editor import BotConfigEditor
 from kairos.admin.server import AdminServer
 from kairos.config import (
     BotProfile,
     GlobalConfig,
     LoggingConfig,
-    load_bot_profiles,
+    load_bot_profile,
     load_global_config,
 )
 from kairos.gateway.onebot_ws import OneBotWSGateway
@@ -189,6 +188,7 @@ class MultiBotManager:
         workers = {
             bot_id: slow_llm_clients.get(bot_id, client) for bot_id, client in clients.items()
         }
+        background_profiles = [profile for profile in profiles if profile.preset is None]
         providers = {
             profile.bot_id: PgMemoryProvider(
                 self._memory_store,
@@ -197,7 +197,7 @@ class MultiBotManager:
                 max_notes_recalled=profile.memory.max_notes_recalled,
                 max_persisted_summaries=profile.compaction.max_persisted_summaries,
             )
-            for profile in profiles
+            for profile in background_profiles
             if profile.memory.enabled
         }
         runtimes: dict[int, BotRuntime] = {}
@@ -213,7 +213,8 @@ class MultiBotManager:
 
         worker = None
         if providers or any(
-            p.compaction.enabled or p.workspace.enabled or p.activity.enabled for p in profiles
+            p.compaction.enabled or p.workspace.enabled or p.activity.enabled
+            for p in background_profiles
         ):
             worker_llm = _WorkerLLM(workers)
             worker = AsyncMemoryWorker(
@@ -232,7 +233,7 @@ class MultiBotManager:
                 else None
             )
             activities: list[ActivityPlugin] = []
-            if workspace is not None:
+            if workspace is not None and profile.preset is None:
                 if profile.activity.enabled and self._activity_http_client is not None:
                     activities.append(
                         TwitterRssActivity(self._activity_http_client, workers[profile.bot_id])
@@ -248,7 +249,7 @@ class MultiBotManager:
                 self._sender,
                 self._audit_logger,
                 gate_hook=ModelGate(clients[profile.bot_id]) if profile.gate.enabled else None,
-                memory_worker=worker,
+                memory_worker=worker if profile.preset is None else None,
                 summary_store=self._summary_store,
                 compactor=DefaultContextCompactor(
                     workers[profile.bot_id],
@@ -326,6 +327,7 @@ class MultiBotManager:
                     for key in (
                         profile.chat_model_key,
                         profile.gate_model_key,
+                        profile.reaction_model_key,
                         profile.worker_model_key,
                     )
                 ):
@@ -414,7 +416,8 @@ async def run(
     restart_controller: RestartController | None = None,
     trace_store: PipelineTraceStore | None = None,
     log_buffer: LogRingBuffer | None = None,
-    bots_dir: str | Path = "config/bots",
+    config_path: str | Path = "config/global.yaml",
+    show_admin_login: bool = False,
 ) -> None:
     """Serve the configured bots until a shutdown signal."""
     logging.getLogger("httpx").addFilter(_hide_httpx_request_log)
@@ -422,6 +425,7 @@ async def run(
     controller = RestartController() if restart_controller is None else restart_controller
     stop = controller.stop
     if config.admin_ui.enabled:
+        config_path = Path(config_path).resolve()
         secrets = _admin_secrets(config, profiles)
         if log_buffer is None:
             log_buffer = LogRingBuffer(config.admin_ui.log_buffer_size, secrets=secrets)
@@ -488,7 +492,6 @@ async def run(
 
         if config.admin_ui.enabled and log_buffer is not None and trace_store is not None:
             logs, traces = log_buffer, trace_store
-            editor = BotConfigEditor(bots_dir, config)
             reload_lock = asyncio.Lock()
 
             def active_secrets() -> set[str]:
@@ -497,19 +500,16 @@ async def run(
             async def reload_from_disk() -> None:
                 nonlocal active_profiles
                 async with reload_lock:
-                    latest = await asyncio.to_thread(load_bot_profiles, bots_dir, config)
-                    latest_clients = {
-                        profile.bot_id: llm_client.for_models(profile.llm)
-                        for profile in latest
-                        if profile.llm
-                    }
-                    secrets_in_use = active_secrets() | _admin_secrets(config, latest)
+                    updated = await asyncio.to_thread(load_global_config, config_path)
+                    profile = load_bot_profile(updated)
+                    latest = [profile]
+                    secrets_in_use = active_secrets() | _admin_secrets(updated, latest)
                     logs.set_secrets(secrets_in_use)
                     traces.set_secrets(secrets_in_use)
                     try:
                         await manager.reload_profiles(
                             latest,
-                            latest_clients,
+                            {profile.bot_id: llm_client.for_models(profile.llm)},
                             slow_llm_clients=build_slow_clients(latest),
                         )
                     finally:
@@ -521,16 +521,22 @@ async def run(
                 config.admin_ui,
                 manager,
                 gateway,
-                editor,
                 logs,
                 traces,
                 reload_profiles=reload_from_disk,
                 request_restart=controller.request_restart,
                 secrets=active_secrets,
+                config_path=config_path,
             )
             resources.push_async_callback(admin.stop)
             await admin.start()
-            _log.info("kairos_admin_ready", port=admin.port)
+            _log.info(
+                "kairos_admin_ready",
+                port=admin.port,
+                url=f"http://{config.admin_ui.host}:{admin.port}/",
+            )
+            if show_admin_login and (login_url := admin.issue_local_login_url()) is not None:
+                print(f"Kairos 管理台一次性登录（2 分钟内有效） {login_url}", flush=True)
 
         _log.info(
             "kairos_ready",
@@ -594,11 +600,10 @@ def _configure_logging(config: LoggingConfig, log_buffer: LogRingBuffer | None =
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run the Kairos OneBot gateway.")
     parser.add_argument("--config", default="config/global.yaml", help="Path to global YAML config")
-    parser.add_argument("--bots-dir", default="config/bots", help="Directory of bot YAML profiles")
     args = parser.parse_args(argv)
     try:
         config = load_global_config(args.config)
-        profiles = load_bot_profiles(args.bots_dir, config)
+        profiles = [load_bot_profile(config)]
         log_buffer = (
             LogRingBuffer(config.admin_ui.log_buffer_size, secrets=_admin_secrets(config, profiles))
             if config.admin_ui.enabled
@@ -608,12 +613,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
+    service = run(
+        config,
+        profiles,
+        log_buffer=log_buffer,
+        config_path=args.config,
+        show_admin_login=sys.stdout.isatty(),
+    )
     if sys.platform.startswith("linux"):
         import uvloop
 
-        uvloop.run(run(config, profiles, log_buffer=log_buffer, bots_dir=args.bots_dir))
+        uvloop.run(service)
     else:
-        asyncio.run(run(config, profiles, log_buffer=log_buffer, bots_dir=args.bots_dir))
+        asyncio.run(service)
     return 0
 
 

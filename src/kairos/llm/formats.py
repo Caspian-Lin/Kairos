@@ -1,4 +1,4 @@
-"""Translate Kairos text conversations to provider HTTP formats."""
+"""Translate Kairos conversations to provider HTTP formats."""
 
 import json
 from collections.abc import Iterable, Sequence
@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import quote
 
 from kairos.config import LLMAPIFormat, LLMModelConfig
+from kairos.llm.vision import PreparedImage
 from kairos.models import ChatMessage, LLMResult, ToolCall, ToolDefinition
 
 # Messages requires a numeric max_tokens even when the Bot has no configured limit.
@@ -36,12 +37,15 @@ def build_request(
     overrides: dict[str, Any],
     *,
     session_id: str | None,
+    images: dict[int, list[PreparedImage]] | None = None,
 ) -> CompletionRequest:
     api_format = config.request_format
     if overrides.keys() - _OVERRIDES[api_format]:
         raise ValueError(f"Unsupported chat completion override for {api_format}")
 
     turns = [message.model_dump() for message in messages]
+    for index, attachments in (images or {}).items():
+        turns[index]["content"] = _image_content(api_format, messages[index].content, attachments)
     max_tokens = overrides.get("max_tokens", config.max_tokens)
     temperature = overrides.get("temperature", config.request_temperature)
     sampling = {} if temperature is None else {"temperature": temperature}
@@ -102,13 +106,19 @@ def build_request(
                 generation["stopSequences"] = stop_sequences
             if isinstance(response_format, dict) and response_format.get("type") == "json_object":
                 generation["responseMimeType"] = "application/json"
+                if isinstance(schema := response_format.get("schema"), dict):
+                    generation["responseJsonSchema"] = schema
             if config.thinking_level is not None:
                 generation["thinkingConfig"] = {"thinkingLevel": config.thinking_level.upper()}
             body = {
                 "contents": [
                     {
                         "role": "model" if turn["role"] == "assistant" else "user",
-                        "parts": [{"text": turn["content"]}],
+                        "parts": (
+                            turn["content"]
+                            if isinstance(turn["content"], list)
+                            else [{"text": turn["content"]}]
+                        ),
                     }
                     for turn in conversation
                 ],
@@ -130,6 +140,41 @@ def build_request(
     if config.provider == "opencode_go" and session_id is not None:
         headers.update({"user-agent": "Kairos", "x-opencode-session": session_id})
     return CompletionRequest(f"{config.endpoint_base_url.rstrip('/')}/{path}", headers, body)
+
+
+def _image_content(
+    api_format: LLMAPIFormat, text: str, images: list[PreparedImage]
+) -> list[dict[str, Any]]:
+    text_type = "input_text" if api_format == "openai_responses" else "text"
+    parts: list[dict[str, Any]] = [{"type": text_type, "text": text}]
+    if api_format == "gemini_generate_content":
+        parts = [{"text": text}]
+    for image in images:
+        label = f"群消息 m{image.msg_id} 的图片"
+        url = f"data:image/jpeg;base64,{image.data}"
+        match api_format:
+            case "gemini_generate_content":
+                parts.append({"text": label})
+                parts.append({"inlineData": {"mimeType": "image/jpeg", "data": image.data}})
+            case "anthropic_messages":
+                parts.append({"type": text_type, "text": label})
+                parts.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": image.data,
+                        },
+                    }
+                )
+            case "openai_responses":
+                parts.append({"type": text_type, "text": label})
+                parts.append({"type": "input_image", "image_url": url, "detail": "auto"})
+            case "openai_chat_completions":
+                parts.append({"type": text_type, "text": label})
+                parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts
 
 
 def _tool_options(api_format: LLMAPIFormat, tools: object, choice: object) -> dict[str, Any]:

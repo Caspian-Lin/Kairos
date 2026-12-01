@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Eye,
@@ -8,29 +8,30 @@ import {
   Server,
   SlidersHorizontal,
 } from "lucide-react";
-import { createApiClient } from "./api";
+import { createApiClient, readLocalAdminSession, redeemLocalLoginFragment, writeLocalAdminSession } from "./api";
 import type { ViewKey } from "./types";
-import { ConfigView } from "./views/ConfigView";
 import { ContextPreviewView } from "./views/ContextPreviewView";
 import { ControlView } from "./views/ControlView";
 import { LogsView } from "./views/LogsView";
 import { TracesView } from "./views/TracesView";
 import { WorkspaceView } from "./views/WorkspaceView";
 
-const EMPTY_DRAFT = {};
+const ConfigView = lazy(() => import("./views/ConfigView").then(({ ConfigView }) => ({ default: ConfigView })));
+const localLogin = redeemLocalLoginFragment();
 
 export function App() {
-  const tokenRef = useRef("");
+  const tokenRef = useRef(readLocalAdminSession());
+  const [localLoginPending, setLocalLoginPending] = useState(localLogin !== null);
   const [tokenInput, setTokenInput] = useState("");
   const [authNonce, setAuthNonce] = useState(0);
   const [connState, setConnState] = useState<"connecting" | "online" | "auth">("connecting");
   const [globalError, setGlobalError] = useState("");
   const [view, setView] = useState<ViewKey>("traces");
+  const [configVisited, setConfigVisited] = useState(false);
 
   const [selectedBot, setSelectedBot] = useState("");
   const [traceBotFilter, setTraceBotFilter] = useState("");
   const [traceFocus, setTraceFocus] = useState("");
-  const [draftPatches, setDraftPatches] = useState<Record<string, Record<string, unknown>>>({});
   const [traceCount, setTraceCount] = useState<number>(0);
 
   const api = useMemo(
@@ -38,6 +39,10 @@ export function App() {
       createApiClient(
         () => tokenRef.current,
         (state) => {
+          if (state === "auth") {
+            tokenRef.current = "";
+            writeLocalAdminSession("");
+          }
           setConnState(state);
           if (state === "online") setGlobalError("");
         }
@@ -49,13 +54,30 @@ export function App() {
     setGlobalError(msg);
   }, []);
 
-  const handleDraftChange = useCallback((botId: string, patch: Record<string, unknown>) => {
-    setDraftPatches((prev) => ({ ...prev, [botId]: patch }));
+  useEffect(() => {
+    if (localLogin === null) return;
+    let mounted = true;
+    void localLogin.then((token) => {
+      if (!mounted) return;
+      if (token) {
+        tokenRef.current = token;
+        writeLocalAdminSession(token);
+      } else if (!tokenRef.current) {
+        setGlobalError("本地登录链接已失效，请输入 Admin 访问令牌。");
+      }
+      setLocalLoginPending(false);
+    });
+    return () => { mounted = false; };
   }, []);
+
+  useEffect(() => {
+    if (view === "config") setConfigVisited(true);
+  }, [view]);
 
   const handleAuthSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     tokenRef.current = tokenInput;
+    writeLocalAdminSession("");
     setTokenInput("");
     setGlobalError("");
     setConnState("connecting");
@@ -86,7 +108,7 @@ export function App() {
             K
           </span>
           <span>Kairos 管理台</span>
-          <span className="brand-sub">快慢双脑决策观测与热调优</span>
+          <span className="brand-sub">消息流水线与运行配置</span>
         </div>
         <div className="topbar-right">
           <span className="conn-pill" data-state={connState} role="status">
@@ -134,7 +156,7 @@ export function App() {
                   required
                   value={tokenInput}
                   onChange={(e) => setTokenInput(e.target.value)}
-                  placeholder="输入 config/global.yaml 中配置的 admin_ui.access_token"
+                  placeholder="输入 KAIROS_ADMIN_ACCESS_TOKEN 的值"
                 />
               </label>
               <button type="submit" className="primary">
@@ -152,7 +174,7 @@ export function App() {
             </div>
           )}
 
-          {view === "traces" && (
+          {!localLoginPending && view === "traces" && (
             <TracesView
               api={api}
               authNonce={authNonce}
@@ -163,7 +185,7 @@ export function App() {
             />
           )}
 
-          {view === "logs" && (
+          {!localLoginPending && view === "logs" && (
             <LogsView
               api={api}
               authNonce={authNonce}
@@ -176,30 +198,31 @@ export function App() {
             />
           )}
 
-          {view === "config" && (
-            <ConfigView
-              api={api}
-              authNonce={authNonce}
-              selectedBot={selectedBot}
-              onSelectBot={setSelectedBot}
-              onDraftChange={handleDraftChange}
-              onOpenPreview={() => setView("context")}
-              onError={handleError}
-            />
+          {!localLoginPending && (view === "config" || configVisited) && (
+            <div hidden={view !== "config"}>
+              <Suspense fallback={<div className="panel empty-state" role="status">正在加载配置页…</div>}>
+                <ConfigView
+                  api={api}
+                  authNonce={authNonce}
+                  visible={view === "config"}
+                  onOpenPreview={() => setView("context")}
+                  onError={handleError}
+                />
+              </Suspense>
+            </div>
           )}
 
-          {view === "context" && (
+          {!localLoginPending && view === "context" && (
             <ContextPreviewView
               api={api}
               authNonce={authNonce}
               selectedBot={selectedBot}
-              draftPatch={draftPatches[selectedBot] ?? EMPTY_DRAFT}
               onSelectBot={setSelectedBot}
               onError={handleError}
             />
           )}
 
-          {view === "workspace" && (
+          {!localLoginPending && view === "workspace" && (
             <WorkspaceView
               api={api}
               authNonce={authNonce}
@@ -209,7 +232,7 @@ export function App() {
             />
           )}
 
-          {view === "control" && (
+          {!localLoginPending && view === "control" && (
             <ControlView
               api={api}
               authNonce={authNonce}

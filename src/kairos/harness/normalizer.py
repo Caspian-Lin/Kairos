@@ -5,7 +5,13 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
 
-from kairos.models import MessageSegment, NormalizedMessage, RawGroupEvent
+from kairos.models import (
+    MAX_CHAT_IMAGES,
+    MessageImage,
+    MessageSegment,
+    NormalizedMessage,
+    RawGroupEvent,
+)
 
 _NICKNAME_DECORATIONS = frozenset("【】[]「」『』〖〗《》〈〉〔〕（）(){}꧁꧂༺༻✨★☆✦✧")
 _CQ_CODE = re.compile(r"\[CQ:([^\]]*)(?:\]|\Z)")
@@ -181,6 +187,7 @@ class MessageNormalizer:
         segments = event.segments or _parse_cq_message(event.raw_message)
         parts: list[str] = []
         plain_text: list[str] = []
+        images: list[MessageImage] = []
         is_at_bot = False
         reply_to_msg_id: str | None = None
 
@@ -208,6 +215,11 @@ class MessageNormalizer:
                 case "reply":
                     if reply_to_msg_id is None:
                         reply_to_msg_id = _as_message_id(segment.data.get("id"))
+                case "image" | "mface":
+                    parts.append(_MEDIA_TEXT[segment.type])
+                    url = segment.data.get("url") or segment.data.get("file")
+                    if isinstance(url, str) and url.startswith("https://") and len(url) <= 4096:
+                        images.append(MessageImage(event.msg_id, url))
                 case _:
                     parts.append(_MEDIA_TEXT.get(segment.type, ""))
 
@@ -234,6 +246,7 @@ class MessageNormalizer:
             is_peer_bot=not is_bot and event.sender_qq in hosted_bot_ids,
             created_at=event.timestamp,
             latest_at=event.timestamp,
+            images=tuple(images[-MAX_CHAT_IMAGES:]),
         )
 
 
@@ -271,5 +284,6 @@ def coalesce_message(
             "is_at_bot": last.is_at_bot or incoming.is_at_bot,
             "is_reply_to_bot": last.is_reply_to_bot or incoming.is_reply_to_bot,
             "mentions_bot_name": last.mentions_bot_name or incoming.mentions_bot_name,
+            "images": (last.images + incoming.images)[-MAX_CHAT_IMAGES:],
         }
     ), True

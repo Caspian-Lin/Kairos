@@ -1,7 +1,9 @@
 """Interpret the model's speaking protocol and filter repeated replies."""
 
+import json
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from kairos.models import ActionType, BotAction
@@ -10,6 +12,8 @@ SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:m?(-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
+_EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
+_MAX_REPLY_BUBBLES = 3
 
 
 @dataclass(slots=True)
@@ -33,6 +37,8 @@ def process_llm_output(
     similarity_threshold: float = 0.70,
     *,
     enable_react: bool = True,
+    strict: bool = False,
+    split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
     text = raw_text.strip()
@@ -50,6 +56,10 @@ def process_llm_output(
             )
         if _INVALID_REACT_ACTION.fullmatch(text):
             return PostProcessResult(content="")
+
+    bubbles = split_reply_bubbles(text, strict=strict, split_lines=split_lines)
+    if len(bubbles) > 1 and bubbles == list(recent_bot_replies[-len(bubbles) :]):
+        return PostProcessResult(content="", repeated_dropped=True, max_similarity=1.0)
 
     generated_grams = _character_grams(text)
     max_similarity = 0.0
@@ -71,23 +81,26 @@ def process_llm_output(
     )
 
 
-def split_reply_bubbles(
-    text: str, *, max_bubbles: int = 3, split_paragraphs: bool = True
-) -> list[str]:
+def split_reply_bubbles(text: str, *, strict: bool = False, split_lines: bool = False) -> list[str]:
     """Split a reply into bounded short bubbles without discarding text."""
     stripped = text.strip()
     if not stripped:
         return []
-    if "||" in stripped:
-        raw_parts = stripped.split("||")
-    elif split_paragraphs and "```" not in stripped:
-        raw_parts = _PARAGRAPH_SPLIT.split(stripped)
+    if "```" in stripped or "~~~" in stripped:
+        return [stripped]
+    if stripped.startswith(("{", "[", '"')):
+        with suppress(ValueError, RecursionError):
+            json.loads(stripped)
+            return [stripped]
+    if strict:
+        raw_parts = _EXPLICIT_SPLIT.split(stripped)
     else:
-        raw_parts = [stripped]
+        raw_parts = stripped.split("||") if "||" in stripped else _PARAGRAPH_SPLIT.split(stripped)
+    if split_lines:
+        raw_parts = [line for part in raw_parts for line in part.splitlines()]
     chunks = [part.strip() for part in raw_parts if part.strip()]
     if not chunks:
         return [stripped]
-    limit = max(1, max_bubbles)
-    if len(chunks) > limit:
-        return [*chunks[: limit - 1], "\n".join(chunks[limit - 1 :])]
+    if len(chunks) > _MAX_REPLY_BUBBLES:
+        return [*chunks[: _MAX_REPLY_BUBBLES - 1], "\n".join(chunks[_MAX_REPLY_BUBBLES - 1 :])]
     return chunks

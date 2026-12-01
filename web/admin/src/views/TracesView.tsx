@@ -4,8 +4,8 @@ import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
 import { StageDetailPanel } from "../components/StageDetailPanel";
-import type { PipelineStep, PipelineTrace } from "../types";
-import { OUTCOME_LABELS, formatMs, formatTime } from "../utils";
+import type { PipelineStep, PipelineTrace, StatusPayload } from "../types";
+import { OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
 
 interface TracesViewProps {
   api: ApiClient;
@@ -21,6 +21,7 @@ const OUTCOME_OPTIONS = [
   "SEND_DIRECT",
   "SEND_WITH_REPLY",
   "GATE_REACT",
+  "GATE_REACT_FAILED",
   "MAIN_REACT",
   "GATE_SILENT",
   "VETOED",
@@ -55,25 +56,58 @@ export function TracesView({
   const [searchText, setSearchText] = useState("");
   const [paused, setPaused] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
+  const [status, setStatus] = useState<StatusPayload | null>(null);
 
   const [items, setItems] = useState<PipelineTrace[]>([]);
   const [pinnedId, setPinnedId] = useState(initialTraceId);
   const [selectedId, setSelectedId] = useState<string | null>(initialTraceId || null);
-  const [detail, setDetail] = useState<PipelineTrace | null>(null);
+  const [loadedDetail, setDetail] = useState<PipelineTrace | null>(null);
   const [detailError, setDetailError] = useState("");
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [selectedStage, setSelectedStage] = useState<string>("L0_ingest");
+  const detail = loadedDetail?.trace_id === selectedId ? loadedDetail : null;
 
   useEffect(() => {
     if (initialBotFilter) setBotFilter(initialBotFilter);
   }, [initialBotFilter]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.getStatus(controller.signal).then((data) => {
+      if (!controller.signal.aborted) setStatus(data);
+    }).catch((err: Error) => {
+      if (!controller.signal.aborted) onError(err.message);
+    });
+    return () => controller.abort();
+  }, [api, authNonce, reloadTick, botFilter, groupFilter, onError]);
+
+  const [botOptions, groupOptions] = useMemo(() => {
+    const bots = new Map<string, string>();
+    const groups = new Set<string>();
+    const addGroups = (id: string, groupIds: string[]) => {
+      if (!bots.has(id)) bots.set(id, `Bot ${id}`);
+      if (!botFilter || id === botFilter) groupIds.forEach((groupId) => groups.add(groupId));
+    };
+    for (const bot of status?.bots ?? []) {
+      bots.set(bot.bot_id, `${bot.nickname} · Bot ${bot.bot_id}`);
+      addGroups(bot.bot_id, groupIdsForBot(bot));
+    }
+    for (const [id, groupIds] of Object.entries(status?.trace_group_ids ?? {})) {
+      addGroups(id, groupIds);
+    }
+    for (const item of detail ? [...items, detail] : items) {
+      const id = exactGroupId(item);
+      addGroups(item.bot_id, id ? [id] : []);
+    }
+    if (botFilter && !bots.has(botFilter)) bots.set(botFilter, `Bot ${botFilter}`);
+    if (groupFilter) groups.add(groupFilter);
+    return [bots, [...groups]] as const;
+  }, [status, items, detail, botFilter, groupFilter]);
+
   const queryParams = useMemo(() => {
     const p = new URLSearchParams({ limit: "60" });
-    if (botFilter.trim()) p.set("bot_id", botFilter.trim());
-    if (groupFilter.trim() && /^[0-9]+$/.test(groupFilter.trim())) {
-      p.set("group_id", groupFilter.trim());
-    }
+    if (botFilter) p.set("bot_id", botFilter);
+    if (groupFilter) p.set("group_id", groupFilter);
     if (outcomeFilter) p.set("outcome", outcomeFilter);
     return p;
   }, [botFilter, groupFilter, outcomeFilter]);
@@ -138,6 +172,7 @@ export function TracesView({
     if (!selectedId) {
       setDetail(null);
       setDetailError("");
+      setLoadingDetail(false);
       return;
     }
     const controller = new AbortController();
@@ -169,12 +204,18 @@ export function TracesView({
     );
   }, [detail, selectedStage]);
 
+  const clearSelection = () => {
+    setItems([]);
+    setPinnedId("");
+    setSelectedId(null);
+  };
+
   return (
     <section>
       <div className="view-header">
         <div>
           <h1>消息决策流水线</h1>
-          <p>逐条追踪消息从 L0 聚合、两级门控、热记忆与主脑推理到 L3 过期校验的完整决策过程。</p>
+          <p>选择一条消息，查看执行分支和各阶段耗时。</p>
         </div>
         <div className="actions-row">
           <button type="button" onClick={() => setPaused((p) => !p)}>
@@ -191,25 +232,31 @@ export function TracesView({
       <div className="filter-bar">
         <label className="field">
           <span>Bot ID</span>
-          <input
-            value={botFilter}
-            onChange={(e) => setBotFilter(e.target.value)}
-            placeholder="全部 Bot"
-            inputMode="numeric"
-          />
+          <select value={botFilter} onChange={(e) => {
+            setBotFilter(e.target.value);
+            setGroupFilter("");
+            clearSelection();
+          }}>
+            <option value="">全部 Bot</option>
+            {[...botOptions].map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
         </label>
         <label className="field">
           <span>群号</span>
-          <input
-            value={groupFilter}
-            onChange={(e) => setGroupFilter(e.target.value)}
-            placeholder="全部群"
-            inputMode="numeric"
-          />
+          <select value={groupFilter} onChange={(e) => {
+            setGroupFilter(e.target.value);
+            clearSelection();
+          }}>
+            <option value="">全部群</option>
+            {groupOptions.map((id) => <option key={id} value={id}>{id}</option>)}
+          </select>
         </label>
         <label className="field">
           <span>最终结果</span>
-          <select value={outcomeFilter} onChange={(e) => setOutcomeFilter(e.target.value)}>
+          <select value={outcomeFilter} onChange={(e) => {
+            setOutcomeFilter(e.target.value);
+            clearSelection();
+          }}>
             {OUTCOME_OPTIONS.map((opt) => (
               <option key={opt || "all"} value={opt}>
                 {opt ? `${OUTCOME_LABELS[opt] ?? opt} (${opt})` : "全部结果"}
@@ -232,7 +279,9 @@ export function TracesView({
         <div className="panel trace-list" aria-label="流水线执行记录">
           {visibleItems.length === 0 ? (
             <div className="empty-state">
-              等待消息流水线记录。群里触发消息后，这里会实时展示完整决策链路。
+              {botFilter || groupFilter || outcomeFilter || searchText
+                ? "当前筛选没有匹配记录。"
+                : "暂无执行记录。收到群消息后会在此显示。"}
             </div>
           ) : (
             visibleItems.map((item) => (
@@ -260,10 +309,10 @@ export function TracesView({
                 </div>
                 <div className="trace-item-meta">
                   <span className="mono">
-                    {formatTime(item.started_at)} · 群 {item.group_id} ·{" "}
+                    {formatTime(item.started_at)} · 群 {exactGroupId(item) ?? "—"} ·{" "}
                     {formatMs(item.total_latency_ms)}
                   </span>
-                  <span className="mini-dots" title="9 阶段执行状态缩略">
+                  <span className="mini-dots" title="各阶段执行状态">
                     {item.steps.map((s) => (
                       <span
                         key={s.stage}
@@ -280,13 +329,9 @@ export function TracesView({
         </div>
 
         <div className="trace-detail-stack">
-          {!detail ? (
-            <div className="panel empty-state">
-              {loadingDetail ? "正在加载该次执行的决策详情…" : detailError || "从左侧选择一条消息记录查看完整决策流程图。"}
-            </div>
-          ) : (
-            <>
-              <div className="panel">
+          <div className="panel">
+            {detail && (
+              <>
                 <div className="trace-summary-bar">
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
@@ -300,7 +345,7 @@ export function TracesView({
                     </div>
                     <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)", marginTop: 3 }}>
                       Bot <span className="mono">{detail.bot_id}</span> · 群{" "}
-                      <span className="mono">{detail.group_id}</span> · 发言人{" "}
+                      <span className="mono">{exactGroupId(detail) ?? "—"}</span> · 发言人{" "}
                       <strong>{detail.sender_alias}</strong> ·{" "}
                       <span className="mono">{formatTime(detail.started_at)}</span>
                     </div>
@@ -314,20 +359,27 @@ export function TracesView({
                   {detail.input_preview || "（空内容）"}
                 </div>
 
-                <PipelineFlowchart
-                  trace={detail}
-                  selectedStage={selectedStage}
-                  onSelectStage={setSelectedStage}
-                />
-              </div>
+              </>
+            )}
+            {(detailError || (selectedId && loadingDetail)) && (
+              <div className="panel-pad" role="status">{detailError || "正在加载执行详情…"}</div>
+            )}
+            <PipelineFlowchart
+              trace={detail}
+              selectedStage={selectedStage}
+              onSelectStage={setSelectedStage}
+            />
+          </div>
 
+          {detail && (
+            <>
               {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
 
               {detail.request_context ? (
                 <ContextInspector context={detail.request_context} />
               ) : (
                 <div className="panel panel-pad" style={{ color: "var(--ink-secondary)", fontSize: "0.86rem" }}>
-                  本轮执行在构建主模型 Context 前已分流结束（结果：{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}）。
+                  本轮没有主模型 Context（{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}）。
                 </div>
               )}
             </>

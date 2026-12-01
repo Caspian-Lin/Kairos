@@ -4,6 +4,7 @@ export type StageKey =
   | "L0_ingest"
   | "L1a_rule_gate"
   | "L1b_model_gate"
+  | "L1c_reaction"
   | "hot_memory_and_tools"
   | "L2_context_build"
   | "main_llm"
@@ -28,6 +29,7 @@ export interface ContextTurn {
   role: "user" | "assistant" | "system";
   content: string;
   tokens?: number;
+  image_count?: number;
 }
 
 export interface RequestContext {
@@ -38,13 +40,14 @@ export interface RequestContext {
   tool_tokens?: number;
   total_tokens?: number;
   budget_tokens?: number | null;
-  sample?: boolean;
+  has_session?: boolean;
 }
 
 export interface PipelineTrace {
   trace_id: string;
   bot_id: string;
   group_id: number;
+  group_id_text?: string;
   msg_id: string;
   sender_alias: string;
   input_preview: string;
@@ -138,6 +141,7 @@ export interface BotStatus {
   online: boolean;
   active_sessions: number;
   groups: BotGroupStatus[];
+  configured_group_ids?: string[];
   fsm_state: BotFsmState;
   gate_stats: GateStats;
   workspace_usage: WorkspaceUsage | null;
@@ -147,57 +151,42 @@ export interface BotStatus {
 export interface StatusPayload {
   bots: BotStatus[];
   connected_self_ids: number[];
-  configurable_bots: string[];
+  trace_group_ids?: Record<string, string[]>;
 }
 
-export interface BotConfigFormValues {
+export interface YamlDiagnostic {
+  message: string;
+  line: number | null;
+  column: number | null;
+}
+
+export interface ConfigYaml {
+  source: string;
+  revision: string;
+  diagnostic: YamlDiagnostic | null;
+}
+
+export interface ActiveBotConfig {
+  source: string;
+  bot_id: string;
+  preset: "anya" | "strict" | null;
   nickname: string;
+  trigger_mode: "mention_only" | "all_with_veto";
   trigger_names: string[];
-  poke_reply: string;
-  trigger_mode: "mention_only" | "all_with_veto" | null;
   prompt_style: "companion" | "strict";
   persona_prompt: string;
   instruction_reminder: string;
-  "reply_split.enabled": boolean;
-  "reply_split.split_paragraphs": boolean;
-  "reply_split.max_bubbles": number;
-  "gate.enabled": boolean;
-  "gate.persona_card": string;
-  "gate.energy_max": number;
-  "gate.energy_recover_per_min": number;
-  "gate.energy_cost_reply": number;
-  "gate.energy_cost_react": number;
-  "rate_limit.cooldown_seconds": number;
-  "rate_limit.peer_bot_max_turns": number;
-  "compaction.enabled": boolean;
-  "compaction.input_token_budget": number;
-  "compaction.trigger_tokens": number;
-  "compaction.target_summary_tokens": number;
-  "compaction.max_retries": number;
-  "memory.enabled": boolean;
-  "memory.warm_trigger_messages": number;
-  "memory.max_notes_recalled": number;
-  "schedule.enabled": boolean;
-  "schedule.timezone": string;
-  "schedule.sleep_hours": [number, number];
-  "schedule.wake_on_direct_address": boolean;
-  "schedule.browsing_interval_minutes": number;
-  "workspace.enabled": boolean;
-  "workspace.max_files": number;
-  "workspace.max_file_bytes": number;
-  "workspace.max_total_bytes": number;
-  "activity.enabled": boolean;
-  "activity.max_daily_shares_per_group": number;
-  "activity.min_share_gap_hours": number;
-  "activity.quiet_window_minutes": [number, number];
-  "activity.min_interest_score": number;
-  "activity.default_ttl_hours": number;
-  "image_gen.enabled": boolean;
-  "image_gen.model": string;
-  "image_gen.cooldown_minutes": number;
-  "image_gen.timeout_seconds": number;
+  allowed_group_ids: string[];
+  gate: {
+    enabled: boolean;
+    persona_card: string;
+    decision_prompt: string;
+    recent_messages_limit: number;
+    timeout_seconds: number;
+    fail_open: boolean;
+  };
+  model_roles: { chat: string; gate: string | null; reaction: string | null; worker: string | null };
+  model_slots: { slot: string; provider: string; format: string; model: string }[];
 }
-
-export type SafeBotConfigResponse = Record<string, unknown>;
 
 export type ViewKey = "traces" | "logs" | "config" | "context" | "control" | "workspace";

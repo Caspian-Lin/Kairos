@@ -14,7 +14,6 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 _CONFIG = Path("config/global.yaml")
-_BOTS = Path("config/bots")
 _POLL_INTERVAL = 0.1
 _NAPCAT_UNIT = "kairos-napcat.service"
 _NAPCAT_ENV = {
@@ -77,8 +76,8 @@ def _stop_group(process: subprocess.Popen[bytes]) -> None:
     process.wait()
 
 
-def _try_lock_file(stack: ExitStack, path: Path) -> bool:
-    lock = stack.enter_context(path.open("rb"))
+def _try_lock_file(stack: ExitStack, path: Path, *, create: bool = False) -> bool:
+    lock = stack.enter_context(path.open("ab" if create else "rb"))
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -167,13 +166,12 @@ def _start_napcat(stack: ExitStack, qq: Path) -> subprocess.Popen[bytes]:
 
 
 def _start_kairos(stack: ExitStack, stopping: Callable[[], bool]) -> subprocess.Popen[bytes] | None:
-    from kairos.config import load_bot_profiles, load_global_config
+    from kairos.config import load_bot_profile, load_global_config
 
-    if not _try_lock_file(stack, _CONFIG):
+    if not _try_lock_file(stack, _CONFIG.with_name(".kairos.lock"), create=True):
         raise RuntimeError("Kairos is already running from this launcher")
     config = load_global_config(_CONFIG)
-    if not 1 <= len(load_bot_profiles(_BOTS, config)) <= 3:
-        raise ValueError("Configure between 1 and 3 active bot profiles in config/bots")
+    load_bot_profile(config)
     _require_postgres_socket(config.postgres.dsn)
     host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(config.onebot_ws.host, config.onebot_ws.host)
     port = config.onebot_ws.port

@@ -30,7 +30,6 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
           {context.tool_tokens ? (
             <span className="badge info-blue mono">工具 {context.tool_tokens} tok</span>
           ) : null}
-          {context.sample ? <span className="badge warning">示例对话</span> : null}
         </div>
       </div>
 
@@ -158,6 +157,7 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
                     <span className="mono">
                       #{idx + 1}
                       {typeof turn.tokens === "number" ? ` · ${turn.tokens} tok` : ""}
+                      {turn.image_count ? ` · ${turn.image_count} 张候选图片` : ""}
                     </span>
                   </div>
                   <pre>{turn.content}</pre>

@@ -24,7 +24,6 @@ from kairos.config import (
     OneBotWSConfig,
     PostgresConfig,
     RateLimitConfig,
-    ReplySplitConfig,
     WorkspaceConfig,
 )
 from kairos.gateway.onebot_ws import OneBotSendError, OneBotWSGateway
@@ -400,11 +399,13 @@ async def test_ingress_during_inference_drives_stale_decision(
 
     assert record.stale_action == action
     if delta == 3:
-        case.sender.send_group_msg.assert_awaited_once_with(
-            1, _GROUP, generated, reply_to_msg_id="last-part"
-        )
+        assert case.sender.send_group_msg.await_args_list == [
+            ((1, _GROUP, _REPLY), {"reply_to_msg_id": "last-part"}),
+            ((1, _GROUP, "我还有个想法。"), {"reply_to_msg_id": None}),
+        ]
         assert record.final_reply == generated
-        assert session.buffer[-1].reply_to_msg_id == "last-part"
+        assert session.buffer[-2].reply_to_msg_id == "last-part"
+        assert session.buffer[-1].reply_to_msg_id is None
     else:
         case.sender.send_group_msg.assert_not_called()
         assert record.final_reply is None
@@ -1154,6 +1155,11 @@ async def test_reload_switches_profile_on_same_websocket_and_rolls_back(
             ) as socket,
         ):
             original = case.manager.runtimes[1]
+            status = await socket.receive_json(timeout=1)
+            assert status["action"] == "get_status"
+            await socket.send_json(
+                {"echo": status["echo"], "status": "ok", "data": {"online": True}}
+            )
             greeted, group, _, _ = await asyncio.wait_for(case.sends.get(), timeout=1)
             assert (greeted, group) == (1, _GROUP)
             assert original.background_started and original.slow_brain is None
@@ -1217,9 +1223,6 @@ async def test_three_compaction_failures_reset_the_runtime_context(make_case) ->
 
 async def test_reply_split_sends_multiple_bubbles_and_quotes_only_first(make_case) -> None:
     profile = _gated_profile()
-    profile.reply_split = ReplySplitConfig(
-        enabled=True, min_delay_seconds=0.0, max_delay_seconds=0.0
-    )
     case = make_case([profile])
     inference_started = asyncio.Event()
     release_inference = asyncio.Event()

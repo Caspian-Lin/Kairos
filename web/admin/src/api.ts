@@ -1,17 +1,71 @@
 import type {
+  ActiveBotConfig,
+  ConfigYaml,
   ContextOperationResult,
   LogEntry,
   PipelineTrace,
   RequestContext,
-  SafeBotConfigResponse,
   StatusPayload,
   WorkspacePayload,
+  YamlDiagnostic,
 } from "./types";
 
 export class AuthRequiredError extends Error {
   constructor() {
     super("请输入有效的 Admin 访问令牌。");
     this.name = "AuthRequiredError";
+  }
+}
+
+const LOCAL_SESSION_KEY = "kairos.admin.local-session";
+
+export function readLocalAdminSession(): string {
+  try {
+    return window.sessionStorage.getItem(LOCAL_SESSION_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function writeLocalAdminSession(token: string): void {
+  try {
+    if (token) window.sessionStorage.setItem(LOCAL_SESSION_KEY, token);
+    else window.sessionStorage.removeItem(LOCAL_SESSION_KEY);
+  } catch {
+    // The tab can still use the session in memory when storage is unavailable.
+  }
+}
+
+export function redeemLocalLoginFragment(): Promise<string | null> | null {
+  const ticket = new URLSearchParams(window.location.hash.slice(1)).get("login");
+  if (ticket === null) return null;
+  window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+  return exchangeLocalLogin(ticket);
+}
+
+async function exchangeLocalLogin(ticket: string): Promise<string | null> {
+  try {
+    const response = await fetch("/api/auth/local", {
+      method: "POST",
+      mode: "same-origin",
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket }),
+    });
+    if (!response.ok) return null;
+    const result = (await response.json()) as { access_token?: unknown };
+    return typeof result.access_token === "string" && result.access_token ? result.access_token : null;
+  } catch {
+    return null;
+  }
+}
+
+export class YamlEditError extends Error {
+  constructor(readonly diagnostic: YamlDiagnostic, readonly conflict: boolean) {
+    super(diagnostic.message);
+    this.name = "YamlEditError";
   }
 }
 
@@ -30,14 +84,12 @@ export interface ApiClient {
     signal: AbortSignal,
     onEvent: (trace: PipelineTrace) => void
   ) => Promise<void>;
-  getBotConfig: (botId: string, signal?: AbortSignal) => Promise<SafeBotConfigResponse>;
-  putBotConfig: (
-    botId: string,
-    patch: Record<string, unknown>
-  ) => Promise<SafeBotConfigResponse>;
+  getConfigYaml: (signal?: AbortSignal) => Promise<ConfigYaml>;
+  saveConfigYaml: (source: string, revision: string) => Promise<{ revision: string }>;
+  getBotConfig: (botId: string, signal?: AbortSignal) => Promise<ActiveBotConfig>;
   previewContext: (
     botId: string,
-    payload: { patch: Record<string, unknown>; group_id_text?: string },
+    payload: { group_id_text: string },
     signal?: AbortSignal
   ) => Promise<RequestContext>;
   resetContext: (botId: string, groupId: string, clearHot: boolean) => Promise<ContextOperationResult>;
@@ -52,7 +104,11 @@ export function createApiClient(
   getToken: () => string,
   onAuthChange: (state: "online" | "auth") => void
 ): ApiClient {
-  async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  async function request(
+    path: string,
+    init: RequestInit = {},
+    acceptedErrors: readonly number[] = [],
+  ): Promise<Response> {
     const headers: Record<string, string> = {};
     const token = getToken();
     if (token) {
@@ -67,14 +123,14 @@ export function createApiClient(
       cache: "no-store",
     });
     if (response.status === 401) {
-      onAuthChange("auth");
+      if (token === getToken()) onAuthChange("auth");
       throw new AuthRequiredError();
     }
-    if (!response.ok) {
+    if (!response.ok && !acceptedErrors.includes(response.status)) {
       const text = await response.text();
       throw new Error(text || `请求失败（HTTP ${response.status}）`);
     }
-    onAuthChange("online");
+    if (token === getToken()) onAuthChange("online");
     return response;
   }
 
@@ -129,13 +185,19 @@ export function createApiClient(
       getJson<PipelineTrace>(`/api/traces/${encodeURIComponent(traceId)}`, { signal }),
     streamTraces: (params, signal, onEvent) =>
       streamEvents<PipelineTrace>(`/api/traces/stream?${params.toString()}`, signal, onEvent),
-    getBotConfig: (botId, signal) =>
-      getJson<SafeBotConfigResponse>(`/api/bots/${encodeURIComponent(botId)}/config`, { signal }),
-    putBotConfig: (botId, patch) =>
-      getJson<SafeBotConfigResponse>(`/api/bots/${encodeURIComponent(botId)}/config`, {
+    getConfigYaml: (signal) => getJson<ConfigYaml>("/api/config/yaml", { signal }),
+    saveConfigYaml: async (source, revision) => {
+      const response = await request("/api/config/yaml", {
         method: "PUT",
-        body: JSON.stringify(patch),
-      }),
+        body: JSON.stringify({ source, revision }),
+      }, [409, 422]);
+      if (!response.ok) {
+        throw new YamlEditError(await response.json() as YamlDiagnostic, response.status === 409);
+      }
+      return (await response.json()) as { revision: string };
+    },
+    getBotConfig: (botId, signal) =>
+      getJson<ActiveBotConfig>(`/api/bots/${encodeURIComponent(botId)}/config`, { signal }),
     previewContext: (botId, payload, signal) =>
       getJson<RequestContext>(`/api/bots/${encodeURIComponent(botId)}/context-preview`, {
         method: "POST",

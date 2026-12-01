@@ -11,14 +11,14 @@ function GateSummary({ stats }: { stats: GateStats }) {
   const counts = [
     { label: "放行", count: stats.pass_count },
     { label: "沉默", count: stats.silent_count },
-    { label: "贴表情", count: stats.react_count },
+    { label: "转反馈", count: stats.react_count },
   ];
   return (
     <div className="gate-stats">
       {total > 0 && counts.map(({ label, count }) => (
-        <div key={label}>{label} {count} · {Math.round(count * 100 / total)}%</div>
+        <div key={label}>{label} {count}</div>
       ))}
-      <div>主脑 Veto {stats.veto_count}{stats.pass_count > 0 && ` · 占放行 ${Math.round(stats.veto_count * 100 / stats.pass_count)}%`}</div>
+      {stats.veto_count > 0 && <div>主模型沉默 {stats.veto_count}</div>}
       {stats.fallback_count > 0 && <div>门控兜底 {stats.fallback_count}</div>}
     </div>
   );
@@ -72,7 +72,7 @@ export function ControlView({
     try {
       await api.reloadProfiles();
       await refresh();
-      setFeedback({ text: "磁盘上的 Bot 配置已热重载到运行中实例。", tone: "ok" });
+      setFeedback({ text: "YAML 中的 Bot 预设和模型配置已生效。", tone: "ok" });
     } catch (err) {
       setFeedback({ text: (err as Error).message || "热重载失败。", tone: "error" });
     } finally {
@@ -95,7 +95,7 @@ export function ControlView({
       <div className="view-header">
         <div>
           <h1>运行控制</h1>
-          <p>检查多 Bot 实例的 OneBot 连接状态、群精力水位与运行特性，支持热重载与优雅重启。</p>
+          <p>查看当前 Bot 的 OneBot 连接、群上下文和运行特性。</p>
         </div>
         <button type="button" onClick={() => void refresh()}>
           <RefreshCw size={14} />
@@ -134,7 +134,6 @@ export function ControlView({
                     <span className={`badge ${bot.online ? "ok" : "skipped"}`}>
                       {bot.online ? "在线" : "离线"}
                     </span>
-                    <div className="gate-stats"><span className={`badge mono ${bot.fsm_state === "SLEEPING" ? "skipped" : "info-blue"}`}>{bot.fsm_state}</span></div>
                   </td>
                   <td>
                     <div className="mono" style={{ fontWeight: 600 }}>
@@ -147,7 +146,7 @@ export function ControlView({
                           return (
                             <div key={groupId ?? `missing:${index}`} className="group-controls-item">
                               <div className="mono">
-                                {groupId ? `群 ${groupId}` : "群号无法精确读取"} · 精力 {g.energy} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
+                                {groupId ? `群 ${groupId}` : "群号无法精确读取"} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
                               </div>
                               {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={() => void refresh()} />}
                             </div>
@@ -164,13 +163,7 @@ export function ControlView({
                       <span className={`badge ${bot.features.compaction ? "ok" : "skipped"}`}>
                         压缩 {bot.features.compaction ? "开" : "关"}
                       </span>
-                      <span className={`badge ${bot.features.memory ? "ok" : "skipped"}`}>
-                        记忆 {bot.features.memory ? "开" : "关"}
-                      </span>
                       <span className="badge mono">{bot.features.prompt_style}</span>
-                      {bot.features.tools > 0 && (
-                        <span className="badge info-blue mono">工具×{bot.features.tools}</span>
-                      )}
                     </div>
                     <GateSummary stats={bot.gate_stats} />
                     {bot.workspace_usage && (

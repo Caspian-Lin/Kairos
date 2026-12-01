@@ -1,5 +1,6 @@
 """Data exchanged by the gateway, harness, runtime, and persistence layers."""
 
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Literal
@@ -8,6 +9,13 @@ from pydantic import BaseModel, Field
 
 GROUP_SILENCE_NOTICE = "这条触发成功但是模型选择沉默"
 GROUP_ERROR_PREFIX = "【Kairos 错误】"
+MAX_CHAT_IMAGES = 4
+
+
+@dataclass(frozen=True, slots=True)
+class MessageImage:
+    msg_id: str
+    url: str = field(repr=False)
 
 
 class MessageSegment(BaseModel):
@@ -48,10 +56,15 @@ class NormalizedMessage(BaseModel):
     is_peer_bot: bool
     created_at: datetime
     latest_at: datetime
+    images: tuple[MessageImage, ...] = Field(default=(), exclude=True, repr=False)
 
     @property
     def addresses_bot(self) -> bool:
-        return self.is_at_bot or self.is_reply_to_bot or self.mentions_bot_name
+        return self.is_direct_trigger or self.is_reply_to_bot
+
+    @property
+    def is_direct_trigger(self) -> bool:
+        return self.is_at_bot or self.mentions_bot_name
 
     @property
     def is_kairos_notice(self) -> bool:
@@ -64,6 +77,7 @@ class NormalizedMessage(BaseModel):
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
     content: str
+    images: tuple[MessageImage, ...] = Field(default=(), exclude=True, repr=False)
 
 
 class ToolDefinition(BaseModel):
@@ -120,6 +134,23 @@ class GateDecision(BaseModel):
     reason: str = ""
     latency_ms: int = 0
     need_tools: list[str] = Field(default_factory=list)
+    error_type: str | None = None
+
+
+class GateReactionChoice(BaseModel):
+    target_msg_id: str
+    emoji_id: str
+    preview: str
+
+
+class GateReactionReceipt(BaseModel):
+    round: int
+    status: Literal["sent", "failed", "invalid", "duplicate"]
+    target_msg_id: str | None = None
+    emoji_id: str | None = None
+    preview: str | None = None
+    summary: str
+    latency_ms: int = 0
 
 
 class PipelineStep(BaseModel):

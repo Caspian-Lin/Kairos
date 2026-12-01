@@ -2,7 +2,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from kairos.config import BotProfile, ReplySplitConfig
+from kairos.config import BotProfile
 from kairos.harness.compactor import estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, format_relative_time
 from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
@@ -442,16 +442,23 @@ def test_split_reply_bubbles_handles_delimiters_paragraphs_code_and_caps() -> No
     assert split_reply_bubbles("  ") == []
     assert split_reply_bubbles("第一句 || 第二句 || ") == ["第一句", "第二句"]
     assert split_reply_bubbles("第一段\n\n第二段") == ["第一段", "第二段"]
-    assert split_reply_bubbles("第一段\n\n第二段", split_paragraphs=False) == ["第一段\n\n第二段"]
-    code = "看看这个：\n\n```python\na = 1\n\nb = 2\n```"
+    code = "看看这个：\n\n```sh\nbuild || exit 1\n\nrun\n```"
     assert split_reply_bubbles(code) == [code]
-    assert split_reply_bubbles("1 || 2 || 3 || 4", max_bubbles=3) == ["1", "2", "3\n4"]
+    payload = '{\n  "value": "one || two"\n\n}'
+    assert split_reply_bubbles(payload) == [payload]
+    assert split_reply_bubbles("1 || 2 || 3 || 4") == ["1", "2", "3\n4"]
+    strict_payload = "command: a || b\n\nbody: |\n  line 1\n\n  ||\n  line 2"
+    assert split_reply_bubbles(strict_payload, strict=True) == [strict_payload]
+    assert split_reply_bubbles("第一句\n||\n第二句", strict=True) == ["第一句", "第二句"]
+    recent = ["较早的回复", "第一句", "第二句", "第三句"]
+    repeat = process_llm_output("第一句 || 第二句 || 第三句", recent)
+    assert repeat.repeated_dropped and repeat.max_similarity == 1.0
 
 
-def test_context_includes_split_hint_only_when_reply_split_enabled(profile: BotProfile) -> None:
-    disabled = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
-    assert "||" not in disabled[0].content
-
-    profile.reply_split = ReplySplitConfig(enabled=True)
-    enabled = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
-    assert "用 || 分隔" in enabled[0].content
+@pytest.mark.parametrize(
+    ("style", "hint"), [("companion", "用 || 分隔"), ("strict", "用 || 单独一行分隔")]
+)
+def test_context_always_includes_split_hint(profile: BotProfile, style, hint: str) -> None:
+    profile.prompt_style = style
+    messages = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
+    assert hint in messages[0].content

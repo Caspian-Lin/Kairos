@@ -1,304 +1,110 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Eye, RefreshCw, Save } from "lucide-react";
-import type { ApiClient } from "../api";
-import type { BotConfigFormValues } from "../types";
-
-export const CONFIG_DEFAULTS: BotConfigFormValues = {
-  nickname: "",
-  trigger_names: [],
-  poke_reply: "QAQ",
-  trigger_mode: null,
-  prompt_style: "companion",
-  persona_prompt: "",
-  instruction_reminder: "",
-  "reply_split.enabled": false,
-  "reply_split.split_paragraphs": true,
-  "reply_split.max_bubbles": 3,
-  "gate.enabled": false,
-  "gate.persona_card": "",
-  "gate.energy_max": 100,
-  "gate.energy_recover_per_min": 5,
-  "gate.energy_cost_reply": 25,
-  "gate.energy_cost_react": 5,
-  "rate_limit.cooldown_seconds": 3,
-  "rate_limit.peer_bot_max_turns": 2,
-  "compaction.enabled": false,
-  "compaction.input_token_budget": 65536,
-  "compaction.trigger_tokens": 65536,
-  "compaction.target_summary_tokens": 16384,
-  "compaction.max_retries": 3,
-  "memory.enabled": false,
-  "memory.warm_trigger_messages": 6,
-  "memory.max_notes_recalled": 5,
-  "schedule.enabled": false,
-  "schedule.timezone": "Asia/Shanghai",
-  "schedule.sleep_hours": [1, 8],
-  "schedule.wake_on_direct_address": true,
-  "schedule.browsing_interval_minutes": 45,
-  "workspace.enabled": false,
-  "workspace.max_files": 500,
-  "workspace.max_file_bytes": 5 * 1024 * 1024,
-  "workspace.max_total_bytes": 128 * 1024 * 1024,
-  "activity.enabled": false,
-  "activity.max_daily_shares_per_group": 2,
-  "activity.min_share_gap_hours": 4,
-  "activity.quiet_window_minutes": [15, 45],
-  "activity.min_interest_score": 8.5,
-  "activity.default_ttl_hours": 8,
-  "image_gen.enabled": false,
-  "image_gen.model": "",
-  "image_gen.cooldown_minutes": 60,
-  "image_gen.timeout_seconds": 30,
-};
-
-type NumberField = {
-  [Key in keyof BotConfigFormValues]: BotConfigFormValues[Key] extends number ? Key : never;
-}[keyof BotConfigFormValues];
-type ToggleField = {
-  [Key in keyof BotConfigFormValues]: BotConfigFormValues[Key] extends boolean ? Key : never;
-}[keyof BotConfigFormValues];
-type IntervalField = "schedule.sleep_hours" | "activity.quiet_window_minutes";
-
-export function extractFormValues(data: Record<string, unknown>): BotConfigFormValues {
-  const getPath = (path: keyof BotConfigFormValues) => {
-    const [root, key] = path.split(".");
-    if (!key) return data[root];
-    const nested = data[root];
-    if (nested && typeof nested === "object") {
-      return (nested as Record<string, unknown>)[key];
-    }
-    return undefined;
-  };
-  const next = { ...CONFIG_DEFAULTS };
-  (Object.keys(CONFIG_DEFAULTS) as (keyof BotConfigFormValues)[]).forEach((k) => {
-    const v = getPath(k);
-    if (v !== undefined && v !== null) {
-      if (k === "trigger_names") {
-        next.trigger_names = Array.isArray(v)
-          ? v.filter((item): item is string => typeof item === "string")
-          : [];
-      } else if (k === "schedule.sleep_hours" || k === "activity.quiet_window_minutes") {
-        if (Array.isArray(v) && v.length === 2 && v.every((item) => typeof item === "number")) {
-          next[k] = [v[0], v[1]];
-        }
-      } else {
-        (next as Record<string, unknown>)[k] = v;
-      }
-    }
-  });
-  return next;
-}
-
-function valuesEqual(a: unknown, b: unknown): boolean {
-  if (Array.isArray(a) && Array.isArray(b)) {
-    return a.length === b.length && a.every((item, idx) => item === b[idx]);
-  }
-  return a === b;
-}
-
-export function buildConfigPatch(
-  current: BotConfigFormValues,
-  baseline: BotConfigFormValues
-): Record<string, unknown> {
-  const patch: Record<string, unknown> = {};
-  (Object.keys(CONFIG_DEFAULTS) as (keyof BotConfigFormValues)[]).forEach((path) => {
-    if (!valuesEqual(current[path], baseline[path])) {
-      const [root, key] = path.split(".");
-      if (key) {
-        const group = (patch[root] as Record<string, unknown> | undefined) ?? {};
-        group[key] = current[path];
-        patch[root] = group;
-      } else {
-        patch[root] = current[path];
-      }
-    }
-  });
-  return patch;
-}
-
-function parseTriggerNames(raw: string): string[] {
-  const seen = new Set<string>();
-  const parsed: string[] = [];
-  for (const part of raw.split(/[,，]+/)) {
-    const trimmed = part.trim();
-    const folded = trimmed.toLowerCase();
-    if (trimmed && !seen.has(folded)) {
-      seen.add(folded);
-      parsed.push(trimmed);
-    }
-  }
-  return parsed;
-}
+import { YamlEditError, type ApiClient } from "../api";
+import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
+import { YamlFieldReference } from "../components/YamlFieldReference";
+import type { ActiveBotConfig, ConfigYaml } from "../types";
 
 interface ConfigViewProps {
   api: ApiClient;
   authNonce: number;
-  selectedBot: string;
-  onSelectBot: (botId: string) => void;
-  onDraftChange: (botId: string, patch: Record<string, unknown>) => void;
+  visible: boolean;
   onOpenPreview: () => void;
   onError: (msg: string) => void;
 }
 
-export function ConfigView({
-  api,
-  authNonce,
-  selectedBot,
-  onSelectBot,
-  onDraftChange,
-  onOpenPreview,
-  onError,
-}: ConfigViewProps) {
-  const [botIds, setBotIds] = useState<string[]>([]);
-  const [baseline, setBaseline] = useState<BotConfigFormValues | null>(null);
-  const [form, setForm] = useState<BotConfigFormValues>(CONFIG_DEFAULTS);
-  const [triggerNamesText, setTriggerNamesText] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [reloading, setReloading] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; tone: "ok" | "error" | "" }>({
-    text: "",
-    tone: "",
-  });
+const MODEL_ROLES = [
+  ["chat", "主模型"],
+  ["gate", "模型门控"],
+  ["reaction", "表情反馈"],
+] as const;
 
-  const loadConfig = useCallback(
-    async (id: string, signal?: AbortSignal) => {
-      if (!id) {
-        setBaseline(null);
-        return;
-      }
-      try {
-        const raw = await api.getBotConfig(id, signal);
-        if (signal?.aborted) return;
-        const parsed = extractFormValues(raw);
-        setBaseline(parsed);
-        setForm(parsed);
-        setTriggerNamesText(parsed.trigger_names.join(", "));
-        onDraftChange(id, {});
-        setFeedback({ text: "", tone: "" });
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          onError((err as Error).message || "读取 Bot 配置失败。");
-        }
-      }
-    },
-    [api, onDraftChange, onError]
-  );
+interface EditorState extends ConfigYaml {
+  savedSource: string;
+  conflict: boolean;
+}
+
+export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: ConfigViewProps) {
+  const [config, setConfig] = useState<ActiveBotConfig | null>();
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [reading, setReading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const yamlEditor = useRef<YamlEditorHandle>(null);
+  const dirty = editor !== null && editor.source !== editor.savedSource;
+  const diagnostic = editor?.diagnostic;
+  const busy = reading || saving;
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const status = await api.getStatus(signal);
+    const active = status.bots[0];
+    const current = active ? await api.getBotConfig(active.bot_id, signal) : null;
+    if (!signal?.aborted) setConfig(current);
+  }, [api]);
+
+  const readYaml = useCallback(async (preserveEdits: boolean, signal?: AbortSignal) => {
+    setReading(true);
+    setFeedback(null);
+    try {
+      const file = await api.getConfigYaml(signal);
+      if (signal?.aborted) return;
+      setEditor((current) => {
+        if (preserveEdits && current && current.source !== current.savedSource) return current;
+        return { ...file, savedSource: file.source, conflict: false };
+      });
+    } catch (err) {
+      if (!signal?.aborted) setFeedback({ kind: "error", text: (err as Error).message });
+    } finally {
+      if (!signal?.aborted) setReading(false);
+    }
+  }, [api]);
 
   useEffect(() => {
+    if (!visible) return;
     const controller = new AbortController();
-    (async () => {
-      try {
-        const status = await api.getStatus(controller.signal);
-        if (controller.signal.aborted) return;
-        setBotIds(status.configurable_bots);
-        const target =
-          selectedBot && status.configurable_bots.includes(selectedBot)
-            ? selectedBot
-            : status.configurable_bots[0] ?? "";
-        if (target !== selectedBot) {
-          onSelectBot(target);
-        }
-        if (target) {
-          await loadConfig(target, controller.signal);
-        }
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          onError((err as Error).message || "无法获取可配置 Bot 列表。");
-        }
+    void readYaml(true, controller.signal);
+    void refresh(controller.signal).catch((err: Error) => {
+      if (!controller.signal.aborted) {
+        setConfig(null);
+        onError(err.message);
       }
-    })();
+    });
     return () => controller.abort();
-  }, [api, authNonce, selectedBot, onSelectBot, loadConfig, onError]);
+  }, [authNonce, onError, readYaml, refresh, visible]);
 
-  const patch = useMemo(
-    () => (baseline ? buildConfigPatch(form, baseline) : {}),
-    [form, baseline]
-  );
-  const dirtyCount = Object.keys(patch).length;
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editor || editor.conflict || busy) return;
 
-  const updateField = <K extends keyof BotConfigFormValues>(
-    key: K,
-    value: BotConfigFormValues[K]
-  ) => {
-    const next = { ...form, [key]: value };
-    setForm(next);
-    if (baseline && selectedBot) onDraftChange(selectedBot, buildConfigPatch(next, baseline));
-  };
-
-  const numberField = (
-    key: NumberField,
-    label: string,
-    options: { min?: number; max?: number; step?: number | "any" } = {},
-  ) => (
-    <label className="field">
-      <span>{label}</span>
-      <input
-        type="number"
-        min={options.min ?? 0}
-        max={options.max}
-        step={options.step ?? 1}
-        required
-        value={Number.isFinite(form[key]) ? form[key] : ""}
-        onChange={(e) => updateField(key, e.target.valueAsNumber)}
-      />
-    </label>
-  );
-
-  const toggleField = (key: ToggleField, label: string) => (
-    <label className="toggle-row">
-      <input type="checkbox" checked={form[key]} onChange={(e) => updateField(key, e.target.checked)} />
-      {label}
-    </label>
-  );
-
-  const intervalField = (key: IntervalField, index: 0 | 1, label: string, max?: number) => (
-    <label className="field">
-      <span>{label}</span>
-      <input
-        type="number"
-        min={0}
-        max={max}
-        required
-        value={Number.isFinite(form[key][index]) ? form[key][index] : ""}
-        onChange={(e) => {
-          const next: [number, number] = [...form[key]];
-          next[index] = e.target.valueAsNumber;
-          updateField(key, next);
-        }}
-      />
-    </label>
-  );
-
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBot || !baseline) return;
-    if (form["compaction.target_summary_tokens"] >= form["compaction.trigger_tokens"]) {
-      setFeedback({ text: "摘要 Token 上限必须小于压缩触发 Token。", tone: "error" });
-      return;
-    }
     setSaving(true);
-    setFeedback({ text: "", tone: "" });
+    setFeedback(null);
+    let saved = false;
     try {
-      await api.putBotConfig(selectedBot, patch);
-      await loadConfig(selectedBot);
-      setFeedback({ text: "已保存到 Bot YAML，点击「热重载生效」即可应用到运行中实例。", tone: "ok" });
+      const { revision } = await api.saveConfigYaml(editor.source, editor.revision);
+      saved = true;
+      setEditor({ ...editor, revision, savedSource: editor.source, diagnostic: null });
+      await api.reloadProfiles();
+      setFeedback({ kind: "ok", text: "YAML 已保存，Bot 配置已热重载。" });
+      await refresh().catch((err: Error) => onError(err.message));
     } catch (err) {
-      setFeedback({ text: (err as Error).message || "保存配置失败。", tone: "error" });
+      if (err instanceof YamlEditError) {
+        setEditor({ ...editor, diagnostic: err.diagnostic, conflict: err.conflict });
+      } else {
+        const prefix = saved ? "YAML 已保存，热重载失败。 " : "";
+        setFeedback({ kind: "error", text: prefix + (err as Error).message });
+      }
     } finally {
       setSaving(false);
     }
   };
 
-  const handleReload = async () => {
-    setReloading(true);
-    try {
-      await api.reloadProfiles();
-      setFeedback({ text: "Bot 配置已热重载生效。", tone: "ok" });
-    } catch (err) {
-      setFeedback({ text: (err as Error).message || "热重载失败。", tone: "error" });
-    } finally {
-      setReloading(false);
-    }
+  const readFromDisk = () => {
+    if (dirty && !window.confirm("从磁盘读取会丢弃当前未保存的改动。继续读取？")) return;
+    void readYaml(false);
+  };
+
+  const jumpToDiagnostic = () => {
+    if (diagnostic?.line) yamlEditor.current?.jumpTo(diagnostic.line, diagnostic.column ?? 1);
   };
 
   return (
@@ -306,360 +112,150 @@ export function ConfigView({
       <div className="view-header">
         <div>
           <h1>Bot 配置</h1>
-          <p>编辑非敏感字段并安全写回 Bot YAML（保留注释和密钥占位符）。</p>
+          <p>
+            直接编辑 <code className="config-path">{config?.source ?? "config/global.yaml"}</code>。
+            Bot 预设、群白名单、门控和模型共用此文件。
+          </p>
         </div>
-        <label className="field" style={{ minWidth: 160 }}>
-          <span>选择 Bot ID</span>
-          <select value={selectedBot} onChange={(e) => onSelectBot(e.target.value)}>
-            {botIds.map((id) => (
-              <option key={id} value={id}>
-                Bot {id}
-              </option>
-            ))}
-          </select>
-        </label>
       </div>
 
-      {!baseline ? (
-        <div className="panel empty-state">选择要编辑的 Bot。</div>
-      ) : (
-        <form className="panel panel-pad" onSubmit={handleSave}>
-          <div className="form-grid">
-            <label className="field">
-              <span>群聊显示名</span>
-              <input
-                required
-                value={form.nickname}
-                onChange={(e) => updateField("nickname", e.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span>触发词别名（逗号分隔，大小写不敏感）</span>
-              <input
-                placeholder="例如：anya, 安雅"
-                value={triggerNamesText}
-                onChange={(e) => {
-                  const text = e.target.value;
-                  setTriggerNamesText(text);
-                  updateField("trigger_names", parseTriggerNames(text));
-                }}
-              />
-            </label>
-            <label className="field">
-              <span>控制面风格 (prompt_style)</span>
-              <select
-                value={form.prompt_style}
-                onChange={(e) =>
-                  updateField("prompt_style", e.target.value as "companion" | "strict")
-                }
-              >
-                <option value="companion">Companion（群友伴聊）</option>
-                <option value="strict">Strict（严格格式遵循）</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>群聊触发模式</span>
-              <select
-                value={form.trigger_mode ?? "mention_only"}
-                onChange={(e) => updateField("trigger_mode", e.target.value as "mention_only" | "all_with_veto")}
-              >
-                <option value="mention_only">仅响应直接提及</option>
-                <option value="all_with_veto">普通群聊也参与门控</option>
-              </select>
-            </label>
-            <label className="field">
-              <span>戳一戳回复（留空则忽略）</span>
-              <input
-                maxLength={80}
-                placeholder="留空表示不回复"
-                value={form.poke_reply}
-                onChange={(e) => updateField("poke_reply", e.target.value)}
-              />
-            </label>
-            <label className="field span-all">
-              <span>人设提示词 (persona_prompt)</span>
-              <textarea
-                rows={5}
-                required
-                value={form.persona_prompt}
-                onChange={(e) => updateField("persona_prompt", e.target.value)}
-              />
-            </label>
-            <label className="field span-all">
-              <span>瞬态指令提醒 (instruction_reminder，附加在末条 user 消息)</span>
-              <textarea
-                rows={2}
-                maxLength={500}
-                value={form.instruction_reminder}
-                onChange={(e) => updateField("instruction_reminder", e.target.value)}
-              />
-            </label>
-          </div>
-
-          <div style={{ display: "grid", gap: "0.7rem", marginTop: "0.9rem" }}>
-            <details className="section-box">
-              <summary>短句分段发送 (Reply Split)</summary>
-              <div className="section-box-body">
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={form["reply_split.enabled"]}
-                    onChange={(e) => updateField("reply_split.enabled", e.target.checked)}
-                  />
-                  启用短句分段发送 (reply_split.enabled)
-                </label>
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={form["reply_split.split_paragraphs"]}
-                    onChange={(e) => updateField("reply_split.split_paragraphs", e.target.checked)}
-                  />
-                  无 || 时按空行分段 (reply_split.split_paragraphs)
-                </label>
-                <div className="form-grid">
-                  <label className="field">
-                    <span>单轮最大气泡数 (1~5)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={5}
-                      required
-                      value={form["reply_split.max_bubbles"]}
-                      onChange={(e) =>
-                        updateField("reply_split.max_bubbles", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <details className="section-box">
-              <summary>门控与限流 (L1-a / L1-b)</summary>
-              <div className="section-box-body">
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={form["gate.enabled"]}
-                    onChange={(e) => updateField("gate.enabled", e.target.checked)}
-                  />
-                  启用轻量模型门控 (gate.enabled)
-                </label>
-                <div className="form-grid">
-                  <label className="field span-all">
-                    <span>门控精简人设卡 (gate.persona_card，限 200 字)</span>
-                    <textarea
-                      rows={2}
-                      maxLength={200}
-                      value={form["gate.persona_card"]}
-                      onChange={(e) => updateField("gate.persona_card", e.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>普通回复冷却（秒）</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step={0.1}
-                      required
-                      value={form["rate_limit.cooldown_seconds"]}
-                      onChange={(e) =>
-                        updateField("rate_limit.cooldown_seconds", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>同群 Bot 连续互聊上限</span>
-                    <input
-                      type="number"
-                      min={0}
-                      required
-                      value={form["rate_limit.peer_bot_max_turns"]}
-                      onChange={(e) =>
-                        updateField("rate_limit.peer_bot_max_turns", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  {numberField("gate.energy_max", "精力上限", { step: "any" })}
-                  {numberField("gate.energy_recover_per_min", "每分钟恢复精力", { step: "any" })}
-                  {numberField("gate.energy_cost_reply", "回复消耗精力", { step: "any" })}
-                  {numberField("gate.energy_cost_react", "贴表情消耗精力", { step: "any" })}
-                </div>
-              </div>
-            </details>
-
-            <details className="section-box">
-              <summary>Bot 作息</summary>
-              <div className="section-box-body">
-                {toggleField("schedule.enabled", "启用休眠时段")}
-                {toggleField("schedule.wake_on_direct_address", "休眠时允许直接提及唤醒")}
-                <div className="form-grid">
-                  <label className="field">
-                    <span>作息时区（IANA）</span>
-                    <input required value={form["schedule.timezone"]} onChange={(e) => updateField("schedule.timezone", e.target.value)} />
-                  </label>
-                  {numberField("schedule.browsing_interval_minutes", "浏览间隔（分钟）", { min: 1 })}
-                  {intervalField("schedule.sleep_hours", 0, "休眠开始小时", 23)}
-                  {intervalField("schedule.sleep_hours", 1, "休眠结束小时", 23)}
-                </div>
-              </div>
-            </details>
-
-            <details className="section-box">
-              <summary>慢脑活动与工作区</summary>
-              <div className="section-box-body">
-                {toggleField("workspace.enabled", "启用 Bot 沙箱工作区")}
-                {toggleField("activity.enabled", "启用慢脑活动与潜伏灵感分享")}
-                <div className="form-grid">
-                  {numberField("workspace.max_files", "工作区文件数上限", { min: 1 })}
-                  {numberField("workspace.max_file_bytes", "单文件大小上限（B）", { min: 1 })}
-                  {numberField("workspace.max_total_bytes", "工作区容量上限（B）", { min: 1 })}
-                  {numberField("activity.max_daily_shares_per_group", "每群每日分享上限")}
-                  {numberField("activity.min_share_gap_hours", "最短分享间隔（小时）", { step: "any" })}
-                  {numberField("activity.min_interest_score", "最低兴趣分", { max: 10, step: "any" })}
-                  {intervalField("activity.quiet_window_minutes", 0, "群静默窗口下限（分钟）")}
-                  {intervalField("activity.quiet_window_minutes", 1, "群静默窗口上限（分钟）")}
-                  {numberField("activity.default_ttl_hours", "灵感有效期（小时）", { min: 1 })}
-                </div>
-                {toggleField("image_gen.enabled", "启用异步生图")}
-                <div className="form-grid">
-                  <label className="field">
-                    <span>生图模型</span>
-                    <input value={form["image_gen.model"]} onChange={(e) => updateField("image_gen.model", e.target.value)} />
-                  </label>
-                  {numberField("image_gen.cooldown_minutes", "生图冷却（分钟）")}
-                  {numberField("image_gen.timeout_seconds", "生图请求超时（秒）", { step: "any" })}
-                </div>
-                <p className="note">RSS 地址、生图 API 地址和密钥、工作区根目录在 Bot YAML 中配置。</p>
-              </div>
-            </details>
-
-            <details className="section-box" open>
-              <summary>上下文压缩 (Compaction)</summary>
-              <div className="section-box-body">
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={form["compaction.enabled"]}
-                    onChange={(e) => updateField("compaction.enabled", e.target.checked)}
-                  />
-                  启用后台上下文压缩
-                </label>
-                <div className="form-grid">
-                  <label className="field">
-                    <span>输入预算 (input_token_budget)</span>
-                    <input
-                      type="number"
-                      min={512}
-                      required
-                      value={form["compaction.input_token_budget"]}
-                      onChange={(e) =>
-                        updateField("compaction.input_token_budget", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>触发压缩 Token (trigger_tokens)</span>
-                    <input
-                      type="number"
-                      min={512}
-                      required
-                      value={form["compaction.trigger_tokens"]}
-                      onChange={(e) =>
-                        updateField("compaction.trigger_tokens", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>摘要上限 (target_summary_tokens)</span>
-                    <input
-                      type="number"
-                      min={128}
-                      required
-                      value={form["compaction.target_summary_tokens"]}
-                      onChange={(e) =>
-                        updateField("compaction.target_summary_tokens", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>最大重试次数 (max_retries)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={5}
-                      required
-                      value={form["compaction.max_retries"]}
-                      onChange={(e) =>
-                        updateField("compaction.max_retries", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                </div>
-              </div>
-            </details>
-
-            <details className="section-box">
-              <summary>后台热记忆 (Memory)</summary>
-              <div className="section-box-body">
-                <label className="toggle-row">
-                  <input
-                    type="checkbox"
-                    checked={form["memory.enabled"]}
-                    onChange={(e) => updateField("memory.enabled", e.target.checked)}
-                  />
-                  启用群友画像与事件笔记召回
-                </label>
-                <div className="form-grid">
-                  <label className="field">
-                    <span>预热触发消息数</span>
-                    <input
-                      type="number"
-                      min={1}
-                      required
-                      value={form["memory.warm_trigger_messages"]}
-                      onChange={(e) =>
-                        updateField("memory.warm_trigger_messages", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                  <label className="field">
-                    <span>召回笔记条数上限</span>
-                    <input
-                      type="number"
-                      min={0}
-                      required
-                      value={form["memory.max_notes_recalled"]}
-                      onChange={(e) =>
-                        updateField("memory.max_notes_recalled", Number(e.target.value))
-                      }
-                    />
-                  </label>
-                </div>
-              </div>
-            </details>
-          </div>
-
-          <div className="sticky-footer">
-            <div className="actions-row">
-              <button type="submit" className="primary" disabled={saving}>
-                <Save size={14} />
-                {saving ? "保存中…" : dirtyCount > 0 ? `保存配置 (${dirtyCount} 项变更)` : "保存配置"}
+      <form className="panel panel-pad config-editor" onSubmit={(event) => void save(event)}>
+        <div className="config-heading">
+          <h2 id="config-yaml-label">YAML 配置</h2>
+          <button type="button" onClick={readFromDisk} disabled={busy}>
+            <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
+          </button>
+        </div>
+        <p id="config-yaml-help" className="config-hint">
+          用空格缩进。模型槽在 <code>llm_models</code> 下定义，密钥用 <code>{"${变量名}"}</code> 引用环境变量。
+        </p>
+        <YamlFieldReference />
+        {editor ? (
+          <YamlEditor
+            ref={yamlEditor}
+            readOnly={busy}
+            invalid={Boolean(diagnostic && !editor.conflict)}
+            describedBy={diagnostic ? "config-yaml-help config-yaml-diagnostic" : "config-yaml-help"}
+            source={editor.source}
+            onChange={(source) => {
+              setEditor({ ...editor, source, diagnostic: editor.conflict ? editor.diagnostic : null });
+              setFeedback(null);
+            }}
+          />
+        ) : (
+          <p className="empty-state" role="status">{reading ? "正在读取 YAML…" : "无法打开 YAML 文件。"}</p>
+        )}
+        {diagnostic && (
+          <div className="alert-banner config-diagnostic" id="config-yaml-diagnostic" role="alert">
+            <div>
+              <strong>{editor.conflict ? "磁盘上的 YAML 已变更" : "YAML 校验未通过"}</strong>
+              <pre>{diagnostic.message}</pre>
+              {editor.conflict ? (
+                <p>编辑内容已保留。复制要保留的改动，再从磁盘读取最新版本。</p>
+              ) : diagnostic.line !== null ? (
+                <p>检查标记位置附近的缩进、冒号、引号和括号。</p>
+              ) : (
+                <p>按提示检查字段层级、值类型和模型槽引用。</p>
+              )}
+            </div>
+            {diagnostic.line !== null && (
+              <button type="button" onClick={jumpToDiagnostic}>
+                跳到第 {diagnostic.line} 行{diagnostic.column !== null && `，第 ${diagnostic.column} 列`}
               </button>
+            )}
+          </div>
+        )}
+        <div className="actions-row">
+          <button type="submit" className="primary" disabled={!editor || editor.conflict || busy}>
+            <Save size={14} aria-hidden="true" /> {saving ? "正在保存并热重载…" : "保存并热重载"}
+          </button>
+          <span className={`feedback-line ${feedback?.kind ?? ""}`} role={feedback?.kind === "error" ? "alert" : "status"}>
+            {feedback?.text ?? (dirty ? "有未保存的改动" : "")}
+          </span>
+        </div>
+      </form>
+
+      {config ? (
+        <div className="config-overview">
+          <section className="panel panel-pad config-section" aria-labelledby="config-preset">
+            <div className="config-heading">
+              <h2 id="config-preset">当前预设</h2>
               <button type="button" onClick={onOpenPreview}>
-                <Eye size={14} />
-                用草稿预览 Context
-              </button>
-              <button type="button" onClick={handleReload} disabled={reloading}>
-                <RefreshCw size={14} />
-                {reloading ? "重载中…" : "热重载生效"}
+                <Eye size={14} /> Context 预览
               </button>
             </div>
-            <div className={`feedback-line ${feedback.tone}`} role="status">
-              {feedback.text}
+            <p>
+              <strong>{config.nickname}</strong> · Bot {config.bot_id} · {config.prompt_style === "strict" ? "严格指令" : "群聊伙伴"}
+              {config.preset && <> · <code>{config.preset}</code></>}
+            </p>
+            <p className="config-hint">
+              修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
+            </p>
+            <details className="section-box">
+              <summary>预设提示词</summary>
+              <div className="section-box-body">
+                <p className="config-prompt">{config.persona_prompt}</p>
+                {config.instruction_reminder && <p className="config-prompt">{config.instruction_reminder}</p>}
+              </div>
+            </details>
+          </section>
+
+          <section className="panel panel-pad config-section" aria-labelledby="config-gate">
+            <h2 id="config-gate">群聊接入与门控</h2>
+            <dl className="config-facts">
+              <dt>允许接入的群</dt>
+              <dd className="config-value">
+                {config.allowed_group_ids.length ? config.allowed_group_ids.join("、") : "全部群（白名单为空）"}
+              </dd>
+              <dt>必回触发</dt>
+              <dd>{config.trigger_names?.length ? `@ Bot 或命中触发词 ${config.trigger_names.join("、")}` : "@ Bot"}</dd>
+              <dt>L1-b 模型门控</dt>
+              <dd>普通群消息进入门控</dd>
+              <dt>门控窗口</dt>
+              <dd>最近 {config.gate.recent_messages_limit} 条 · {config.gate.timeout_seconds} 秒超时</dd>
+              <dt>门控失败策略</dt>
+              <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
+              {config.gate.decision_prompt && (
+                <>
+                  <dt>门控判断提示词</dt>
+                  <dd className="config-prompt">{config.gate.decision_prompt}</dd>
+                </>
+              )}
+            </dl>
+          </section>
+
+          <section className="panel config-models" aria-labelledby="config-models">
+            <div className="panel-header">
+              <h2 id="config-models">模型槽</h2>
+              <code>llm_models</code>
             </div>
-          </div>
-        </form>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th scope="col">模型槽</th><th scope="col">当前用途</th><th scope="col">服务商</th><th scope="col">协议</th><th scope="col">模型</th></tr>
+                </thead>
+                <tbody>
+                  {config.model_slots.map((slot) => {
+                    const roles = MODEL_ROLES.filter(([key]) => config.model_roles[key] === slot.slot);
+                    return (
+                      <tr key={slot.slot}>
+                        <td className="mono">{slot.slot}</td>
+                        <td>{roles.map(([, label]) => label).join(" / ") || "未绑定"}</td>
+                        <td className="mono">{slot.provider}</td>
+                        <td className="mono">{slot.format}</td>
+                        <td className="mono">{slot.model}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="panel empty-state" role="status">
+          {config === undefined ? "正在读取生效配置…" : "暂无运行中的 Bot 配置。"}
+        </div>
       )}
     </section>
   );

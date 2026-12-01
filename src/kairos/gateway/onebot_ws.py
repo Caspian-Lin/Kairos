@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from secrets import compare_digest
-from typing import Any
+from typing import Any, Never
 from uuid import uuid4
 
 import structlog
@@ -19,10 +19,15 @@ from aiohttp import WSCloseCode, WSMsgType, web
 
 from kairos.config import OneBotWSConfig
 from kairos.models import MessageSegment, RawGroupEvent
+from kairos.telemetry.log_buffer import redact_payload
 
 _log = structlog.get_logger()
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024
 _IMAGE_SUFFIXES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
+_NAPCAT_SEND_CHECK_FAILED = (
+    "EventChecker Failed: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+    "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:"
+)
 
 
 class OneBotSendError(RuntimeError):
@@ -30,7 +35,7 @@ class OneBotSendError(RuntimeError):
 
 
 class BotOfflineError(OneBotSendError):
-    """The bot has no live connection for this action."""
+    """The bot's OneBot connection or QQ account is offline."""
 
 
 @dataclass(slots=True)
@@ -140,7 +145,7 @@ class OneBotWSGateway:
             self._fail_pending(self_id, old_socket)
             self._track(_close_socket(old_socket))
         if (callback := self.on_bot_online) is not None:
-            self._track(self._dispatch_status(self_id, socket, lambda: callback(self_id)))
+            self._track(self._dispatch_online(self_id, socket, callback))
 
     def _unregister(self, self_id: int, socket: web.WebSocketResponse) -> None:
         if self._connections.get(self_id) is socket:
@@ -260,6 +265,24 @@ class OneBotWSGateway:
                 "onebot_status_callback_failed", self_id=self_id, error_type=type(exc).__name__
             )
 
+    async def _dispatch_online(
+        self,
+        self_id: int,
+        socket: web.WebSocketResponse,
+        callback: Callable[[int], Awaitable[None]],
+    ) -> None:
+        online = await self._qq_online(socket)
+        if self._connections.get(self_id) is not socket or socket.closed:
+            return
+        if online is False:
+            _log.warning(
+                "onebot_qq_offline",
+                self_id=self_id,
+                reason="QQ 账号离线，请在 NapCat 重新登录",
+            )
+            return
+        await self._dispatch_status(self_id, socket, lambda: callback(self_id))
+
     async def send_group_msg(
         self, self_id: int, group_id: int, text: str, reply_to_msg_id: str | None = None
     ) -> str | None:
@@ -306,6 +329,20 @@ class OneBotWSGateway:
                 f"Bot {self_id} returned a receipt without a message ID"
             ) from None
 
+    async def _qq_online(self, socket: web.WebSocketResponse) -> bool | None:
+        try:
+            async with asyncio.timeout(min(self.config.send_timeout_seconds, 1.0)):
+                response = await self._exchange_action(socket, "get_status", {})
+        except (TimeoutError, OSError, RuntimeError):
+            return None
+        if (
+            response.get("status") == "ok"
+            and isinstance(data := response.get("data"), dict)
+            and isinstance(online := data.get("online"), bool)
+        ):
+            return online
+        return None
+
     async def set_msg_emoji_like(
         self, self_id: int, message_id: str, emoji_id: str, *, set_like: bool = True
     ) -> None:
@@ -335,13 +372,9 @@ class OneBotWSGateway:
             _log.warning("onebot_send_offline", self_id=self_id, **log_fields)
             raise BotOfflineError(f"Bot {self_id} is offline")
 
-        echo = uuid4().hex
-        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self.pending_echoes[echo] = _PendingEcho(socket, future)
         try:
             async with asyncio.timeout(self.config.send_timeout_seconds):
-                await socket.send_json({"action": action, "params": params, "echo": echo})
-                response = await future
+                response = await self._exchange_action(socket, action, params)
         except BotOfflineError:
             _log.warning("onebot_send_disconnected", self_id=self_id, **log_fields)
             raise
@@ -351,6 +384,20 @@ class OneBotWSGateway:
         except (OSError, RuntimeError):
             _log.warning("onebot_send_transport_failed", self_id=self_id, **log_fields)
             raise OneBotSendError(f"Could not {operation} through bot {self_id}") from None
+
+        if response.get("status") != "ok":
+            await self._reject_action(self_id, socket, action, response, **log_fields)
+        return response
+
+    async def _exchange_action(
+        self, socket: web.WebSocketResponse, action: str, params: dict[str, Any]
+    ) -> dict[str, Any]:
+        echo = uuid4().hex
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self.pending_echoes[echo] = _PendingEcho(socket, future)
+        try:
+            await socket.send_json({"action": action, "params": params, "echo": echo})
+            return await future
         finally:
             self.pending_echoes.pop(echo, None)
             if not future.done():
@@ -359,10 +406,66 @@ class OneBotWSGateway:
                 # A disconnect can fail the receipt while send_json is still in progress.
                 future.exception()
 
-        if response.get("status") != "ok":
-            _log.warning("onebot_send_rejected", self_id=self_id, **log_fields)
-            raise OneBotSendError(f"Bot {self_id} rejected the {action} action")
-        return response
+    async def _reject_action(
+        self,
+        self_id: int,
+        socket: web.WebSocketResponse,
+        action: str,
+        response: dict[str, Any],
+        **log_fields: Any,
+    ) -> Never:
+        retcode, wording = _response_error(response)
+        qq_online = None
+        if (
+            action == "send_group_msg"
+            and retcode == 1200
+            and wording.startswith(_NAPCAT_SEND_CHECK_FAILED)
+        ):
+            if self._connections.get(self_id) is socket and not socket.closed:
+                qq_online = await self._qq_online(socket)
+                log_fields["qq_online"] = qq_online
+            details = _napcat_send_error(wording)
+            if type(result := details.get("result")) is int:
+                log_fields["qq_result"] = result
+            if detail := _text(details.get("errMsg")).strip():
+                log_fields["qq_error"] = self._log_detail(detail)
+            if qq_online is False:
+                log_fields["hint"] = "QQ 账号离线，请在 NapCat 重新登录"
+        reason = None
+        if wording:
+            reason = self._log_detail(wording.splitlines()[0])
+        _log.warning(
+            "onebot_send_rejected",
+            self_id=self_id,
+            action=action,
+            retcode=retcode,
+            reason=reason,
+            **log_fields,
+        )
+        if qq_online is False:
+            raise BotOfflineError(f"QQ account {self_id} is offline")
+        raise OneBotSendError(f"Bot {self_id} rejected the {action} action")
+
+    def _log_detail(self, text: str) -> str:
+        detail = redact_payload(text, secrets=(self.config.access_token or "",), max_chars=512)
+        return "".join(char if char.isprintable() else " " for char in detail)
+
+
+def _response_error(response: dict[str, Any]) -> tuple[int | None, str]:
+    try:
+        retcode: int | None = _integer(response.get("retcode"))
+    except ValueError:
+        retcode = None
+    wording = _text(response.get("wording")).strip() or _text(response.get("message")).strip()
+    return retcode, wording
+
+
+def _napcat_send_error(wording: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(wording.removeprefix(_NAPCAT_SEND_CHECK_FAILED).strip())
+    except (ValueError, RecursionError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def _workspace_image_payload(file_path: Path, workspace_root: Path) -> str:

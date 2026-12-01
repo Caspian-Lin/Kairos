@@ -2,7 +2,10 @@ import { useState } from "react";
 import { Code2, Layers } from "lucide-react";
 import type { ApiClient } from "../api";
 import type { PipelineStep } from "../types";
-import { STAGE_META, emojiLabel, formatMs, prettyJson, reasonLabel, OUTCOME_LABELS } from "../utils";
+import {
+  OUTCOME_LABELS, REACTION_STATUS_LABELS, STAGE_META,
+  emojiLabel, errorLabel, formatMs, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
+} from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
 
 interface StageDetailPanelProps {
@@ -27,6 +30,12 @@ function asStringArray(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
+function asRecords(v: unknown): Record<string, unknown>[] {
+  return Array.isArray(v)
+    ? v.filter((x): x is Record<string, unknown> => x !== null && typeof x === "object" && !Array.isArray(x))
+    : [];
+}
+
 function Kv({ label, value, mono = false }: { label: string; value: string | number; mono?: boolean }) {
   return (
     <div className="kv-item">
@@ -46,10 +55,10 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
   const d = step.detail || {};
 
   const renderStructured = () => {
-    if (step.status === "error") {
+    if (step.status === "error" && !Array.isArray(d.rounds) && !Array.isArray(d.reactions)) {
       return (
         <div className="kv-grid">
-          <Kv label="异常类型" value={asString(d.error_type) || "UnknownError"} mono />
+          {asString(d.error_type) && <Kv label="异常代号" value={asString(d.error_type)} mono />}
           <Kv label="失败前耗时" value={formatMs(step.latency_ms)} mono />
         </div>
       );
@@ -96,84 +105,24 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
       }
 
       case "L1a_rule_gate": {
-        const energy = asNumber(d.energy);
-        const energyMax = asNumber(d.energy_max);
-        const minCost = asNumber(d.min_energy_cost);
-        const cooldown = asNumber(d.cooldown_seconds);
-        const sinceLast = asNumber(d.since_last_reply_s);
-        const peerTurns = asNumber(d.peer_bot_turns);
-        const peerMax = asNumber(d.peer_bot_max_turns);
-        const reason = asString(d.reason);
-        const fsmState = asString(d.fsm_state);
-
-        const checks = [
-          ...(fsmState ? [{
-            name: "Bot 作息",
-            detail: fsmState,
-            pass: reason !== "fsm_sleeping",
-          }] : []),
-          {
-            name: "触发模式 / 直接提及",
-            detail: `${asString(d.trigger_mode) || "mention_only"} · addresses_bot=${String(Boolean(d.addresses_bot))}`,
-            pass: reason !== "mention_only" && reason !== "not_addressed",
-          },
-          {
-            name: "群精力值检查",
-            detail: d.gate_enabled
-              ? `${energy ?? "—"} / ${energyMax ?? "—"}（最低消耗 ${minCost ?? "—"}）`
-              : "未启用精力限制（gate.enabled=false）",
-            pass: reason !== "low_energy",
-          },
-          {
-            name: "发言冷却检查",
-            detail:
-              cooldown !== null
-                ? `间隔 ${sinceLast !== null ? `${sinceLast}s` : "首次发言"} / 冷却阈值 ${cooldown}s`
-                : "—",
-            pass: reason !== "cooldown",
-          },
-          {
-            name: "同群同伴 Bot 轮次",
-            detail:
-              peerTurns !== null && peerMax !== null ? `已连续 ${peerTurns} / 上限 ${peerMax}` : "—",
-            pass: reason !== "peer_bot_limit",
-          },
-        ];
-
-        return (
-          <>
+        const forcedReply = d.forced_reply;
+        if (typeof forcedReply !== "boolean") {
+          return (
             <div className="kv-grid">
-              <Kv label="规则裁决" value={asBool(d.allowed) ? "放行（PASS）" : "拦截（FILTERED）"} />
-              <Kv label="裁决理由" value={reasonLabel(reason)} />
-              {energy !== null && energyMax !== null && (
-                <Kv label="当前群精力" value={`${energy} / ${energyMax}`} mono />
-              )}
+              <Kv label="规则裁决" value={step.status === "skipped" ? "已跳过" : asBool(d.allowed) ? "放行" : "拦截"} />
+              <Kv label="裁决理由" value={reasonLabel(d.reason)} />
             </div>
-            {energy !== null && energyMax !== null && energyMax > 0 && (
-              <div>
-                <div className="kv-label">群精力水位</div>
-                <div className="progress-track">
-                  <div
-                    className={`progress-fill ${reason === "low_energy" ? "warn" : ""}`}
-                    style={{ width: `${Math.min(100, (energy / energyMax) * 100)}%` }}
-                  />
-                </div>
-              </div>
-            )}
-            <div className="check-list">
-              {checks.map((c, index) => (
-                <div key={c.name} className="check-row" data-pass={c.pass}>
-                  <div>
-                    <strong>{c.name}</strong>
-                    <div style={{ fontSize: "0.78rem", color: "var(--ink-secondary)" }}>{c.detail}</div>
-                  </div>
-                  <span className={`badge ${reason === "fsm_sleeping" && index > 0 ? "skipped" : c.pass ? "ok" : "filtered"}`}>
-                    {reason === "fsm_sleeping" && index > 0 ? "未执行" : c.pass ? "通过" : "命中拦截"}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </>
+          );
+        }
+        const names = asStringArray(d.trigger_names);
+        return (
+          <div className="kv-grid">
+            <Kv label="本次路径" value={forcedReply ? "直达 L2 · 要求回复" : "进入 L1-b 模型门控"} />
+            <Kv label="裁决理由" value={reasonLabel(d.reason)} />
+            <Kv label="@ Bot" value={asBool(d.is_at_bot) ? "命中" : "未命中"} />
+            <Kv label="触发词匹配" value={asBool(d.mentions_bot_name) ? "命中" : "未命中"} />
+            <Kv label="当前触发词" value={names.join("、") || "未配置"} />
+          </div>
         );
       }
 
@@ -182,38 +131,107 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
           return (
             <div className="kv-grid">
               <Kv label="状态" value="已跳过" />
-              <Kv label="原因" value={reasonLabel(d.skip_reason || "gate_disabled")} />
+              <Kv
+                label="原因"
+                value={d.skip_reason ? reasonLabel(d.skip_reason) : "前置阶段分流或流水线已结束"}
+              />
             </div>
           );
         }
+        const rounds = asRecords(d.rounds);
         const needTools = asStringArray(d.need_tools);
+
         return (
           <>
             <div className="kv-grid">
-              <Kv label="初筛动作" value={asString(d.action).toUpperCase() || "—"} mono />
-              <Kv label="建议目标消息" value={d.candidate_target ? `m${String(d.candidate_target)}` : "无"} mono />
-              <Kv label="建议表情" value={emojiLabel(d.emoji_id)} />
-              <Kv label="门控模型槽位" value={asString(d.model_slot) || "—"} mono />
-              <Kv label="直接提及直通" value={asBool(d.direct_bypass) ? "是（跳过小模型）" : "否"} />
-              <Kv label="活跃线程数" value={asNumber(d.threads_count) ?? "—"} mono />
+              <Kv label="最终门控动作" value={gateActionLabel(d.action)} />
+              <Kv label="门控模型槽" value={asString(d.model_slot) || "—"} mono />
+              {typeof d.timeout_seconds === "number" && <Kv label="单次门控时限" value={`${d.timeout_seconds} 秒`} />}
+              <Kv label="判断理由" value={reasonLabel(d.reason)} />
+              {asNumber(d.reaction_count) !== null && (
+                <Kv label="已成功反馈" value={asNumber(d.reaction_count) ?? 0} mono />
+              )}
+              {d.candidate_target ? (
+                <Kv label="建议目标消息" value={`m${String(d.candidate_target)}`} mono />
+              ) : null}
+              {d.emoji_id ? <Kv label="建议表情" value={emojiLabel(d.emoji_id)} /> : null}
+              {d.direct_bypass ? <Kv label="直接提及" value="跳过门控模型" /> : null}
+              {needTools.length > 0 && <Kv label="建议挂载工具" value={needTools.join("、")} mono />}
             </div>
-            {asString(d.reason) && (
-              <div className="kv-item">
-                <div className="kv-label">初筛判断理由</div>
-                <div className="kv-val">{asString(d.reason)}</div>
-              </div>
-            )}
-            {needTools.length > 0 && (
-              <div>
-                <div className="kv-label" style={{ marginBottom: 4 }}>初筛请求挂载的工具</div>
-                <div className="chips-row">
-                  {needTools.map((t) => (
-                    <span key={t} className="badge info-blue mono">{t}</span>
-                  ))}
-                </div>
+            {rounds.length > 0 && (
+              <div className="table-wrap panel" tabIndex={0} aria-label="各轮门控结果">
+                <table>
+                  <caption>各轮门控结果</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">轮次</th>
+                      <th scope="col">决定</th>
+                      <th scope="col">理由</th>
+                      <th scope="col">剩余反馈次数</th>
+                      <th scope="col">耗时</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rounds.map((round, index) => (
+                      <tr key={index}>
+                        <td className="mono">{asNumber(round.round) ?? index + 1}</td>
+                        <td>{gateActionLabel(round.action)}</td>
+                        <td>
+                          {reasonLabel(round.reason)}
+                          {asString(round.error_type) && <div>{errorLabel(round.error_type)}</div>}
+                        </td>
+                        <td className="mono">{asNumber(round.remaining_reactions) ?? "—"}</td>
+                        <td className="mono">{formatMs(asNumber(round.latency_ms))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
           </>
+        );
+      }
+
+      case "L1c_reaction": {
+        const reactions = asRecords(d.reactions);
+        if (step.status === "skipped") return <div className="note">本轮未触发表情反馈。</div>;
+        if (reactions.length === 0) return <div className="note">暂无表情反馈结果。</div>;
+        return (
+          <div className="table-wrap panel" tabIndex={0} aria-label="每轮表情反馈执行结果">
+            <table>
+              <caption>每轮表情反馈执行结果{d.model_slot ? ` · 模型槽 ${String(d.model_slot)}` : ""}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">门控轮次</th>
+                  <th scope="col">执行结果</th>
+                  <th scope="col">目标消息</th>
+                  <th scope="col">表情</th>
+                  <th scope="col">耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                {reactions.map((item, index) => {
+                  const status = asString(item.status);
+                  const preview = asString(item.preview);
+                  const summary = asString(item.summary);
+                  return (
+                    <tr key={index}>
+                      <td className="mono">{asNumber(item.round) ?? "—"}</td>
+                      <td>
+                        <span className={`badge ${status === "sent" ? "ok" : status === "failed" ? "error" : "filtered"}`}>
+                          {REACTION_STATUS_LABELS[status] ?? (status || "—")}
+                        </span>
+                        {summary && <div>{summary}</div>}
+                      </td>
+                      <td className="mono">{item.target_msg_id ? `m${String(item.target_msg_id)}` : "—"}</td>
+                      <td>{preview && item.emoji_id ? `${preview} · #${String(item.emoji_id)}` : emojiLabel(item.emoji_id)}</td>
+                      <td className="mono">{formatMs(asNumber(item.latency_ms))}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         );
       }
 
@@ -331,7 +349,14 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
               />
               <Kv label="控制面风格" value={asString(d.prompt_style) || "companion"} mono />
               <Kv label="瞬态指令提醒" value={asBool(d.has_reminder) ? "已注入 <system-reminder>" : "未设置"} />
-              <Kv label="允许主脑贴表情" value={asBool(d.enable_react) ? "是" : "否"} />
+              {typeof d.forced_reply === "boolean" ? (
+                <Kv label="回复要求" value={d.forced_reply ? "命中必回触发" : "由门控放行"} />
+              ) : typeof d.enable_react === "boolean" && (
+                <Kv label="允许主模型贴表情" value={d.enable_react ? "是" : "否"} />
+              )}
+              {asNumber(d.reaction_count) !== null && (
+                <Kv label="带入成功反馈" value={asNumber(d.reaction_count) ?? 0} mono />
+              )}
             </div>
 
             {est !== null && budget !== null && budget > 0 && (
@@ -439,13 +464,18 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
           <>
             <div className="kv-grid">
               <Kv label="解析动作" value={asString(d.action).toUpperCase() || "—"} mono />
-              <Kv label="主脑 Veto 沉默" value={asBool(d.vetoed) ? "是（主动放弃发言）" : "否"} />
+              <Kv label="主模型选择沉默" value={asBool(d.vetoed) ? "是" : "否"} />
               <Kv label="防复读拦截" value={asBool(d.repeated) ? "是（相似度超阈值）" : "否"} />
               <Kv label="最高二元组相似度" value={`${sim.toFixed(3)} / ${threshold.toFixed(2)}`} mono />
               {d.target_msg_id ? (
                 <Kv label="表情目标" value={`m${String(d.target_msg_id)}`} mono />
               ) : null}
               {d.emoji_id ? <Kv label="表情 ID" value={emojiLabel(d.emoji_id)} /> : null}
+              {asBool(d.forced_reply) && (
+                <Kv label="必回处理" value={
+                  d.forced_reply_fallback ? "已采用兜底回复" : d.forced_reply_retried ? "已重新生成" : "正常生成"
+                } />
+              )}
             </div>
             <div>
               <div className="kv-label">
@@ -519,15 +549,22 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
         }
         const act = asString(d.action);
         const mediaPath = asString(d.media_relpath);
+        const messageIds = asStringArray(d.message_ids);
+        const planned = asNumber(d.planned_bubbles);
+        const confirmed = asNumber(d.sent_bubbles);
         return (
           <>
             <div className="kv-grid">
               <Kv label="最终派发动作" value={OUTCOME_LABELS[act] || act || "—"} />
               <Kv label="决策来源" value={asString(d.source) || "—"} />
-              {asNumber(d.sent_bubbles) !== null && (asNumber(d.sent_bubbles) ?? 0) > 1 && (
-                <Kv label="拆分发送气泡数" value={String(d.sent_bubbles)} mono />
+              {confirmed !== null && (planned !== null || confirmed > 1) && (
+                <Kv label="确认发送的气泡" value={planned === null ? String(confirmed) : `${confirmed} / ${planned}`} mono />
               )}
-              {d.message_id ? <Kv label="OneBot 回执 ID" value={`m${String(d.message_id)}`} mono /> : null}
+              {messageIds.length > 0 ? (
+                <Kv label="OneBot 回执 ID" value={messageIds.map((id) => `m${id}`).join("、")} mono />
+              ) : d.message_id ? (
+                <Kv label="OneBot 回执 ID" value={`m${String(d.message_id)}`} mono />
+              ) : null}
               {d.reply_to_msg_id ? (
                 <Kv label="引用消息 ID" value={`m${String(d.reply_to_msg_id)}`} mono />
               ) : null}
@@ -535,12 +572,6 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
                 <Kv label="表情目标 ID" value={`m${String(d.target_msg_id)}`} mono />
               ) : null}
               {d.emoji_id ? <Kv label="表情 ID" value={emojiLabel(d.emoji_id)} /> : null}
-              {asNumber(d.energy_cost) !== null && (
-                <Kv label="本次消耗精力" value={String(d.energy_cost)} mono />
-              )}
-              {asNumber(d.energy_after) !== null && (
-                <Kv label="剩余群精力" value={String(d.energy_after)} mono />
-              )}
             </div>
             {mediaPath && (
               <figure className="dispatch-preview">
@@ -577,7 +608,7 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
             <Layers size={15} />
             <span className="mono">{meta.code}</span>
             <span>{meta.title}</span>
-            <span className={`badge ${step.status}`}>{step.status}</span>
+            <span className={`badge ${step.status}`}>{({ ok: "完成", error: "失败", skipped: "跳过", filtered: "结束" })[step.status] ?? step.status}</span>
             <span className="badge mono">{formatMs(step.latency_ms)}</span>
           </div>
           {meta.subtitle && (
@@ -596,6 +627,7 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
         </button>
       </div>
       <div className="stage-detail-body">
+        {step.status === "error" && <div className="alert-banner" role="alert">{stepErrorSummary(step)}</div>}
         {showRaw ? (
           <pre className="code-block">{prettyJson(step)}</pre>
         ) : (

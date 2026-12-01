@@ -11,6 +11,7 @@ import httpx
 
 from kairos.config import LLMModelConfig
 from kairos.llm.formats import CompletionRequest, build_request, parse_response
+from kairos.llm.vision import prepare_images
 from kairos.models import ChatMessage, LLMResult
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
@@ -51,6 +52,7 @@ class LLMRouter:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         client: httpx.AsyncClient | None = None,
+        _image_slots: Semaphore | None = None,
     ) -> None:
         if client is not None and transport is not None:
             raise ValueError("Choose either a shared client or a transport")
@@ -58,6 +60,7 @@ class LLMRouter:
             logging.getLogger(name).addFilter(_hide_debug_wire_logs)
         self._models = models.copy()
         self._slots = {key: Semaphore(cfg.max_concurrency) for key, cfg in self._models.items()}
+        self._image_slots = _image_slots if _image_slots is not None else Semaphore(2)
         self._go_sessions = {
             key: f"ses_{uuid4().hex}"
             for key, cfg in self._models.items()
@@ -76,7 +79,7 @@ class LLMRouter:
 
     def for_models(self, models: dict[str, LLMModelConfig]) -> "LLMRouter":
         """Use independent model slots and concurrency limits with the same HTTP pool."""
-        return LLMRouter(models, client=self._client)
+        return LLMRouter(models, client=self._client, _image_slots=self._image_slots)
 
     async def aclose(self) -> None:
         """Close the HTTP pool owned by this router."""
@@ -94,18 +97,19 @@ class LLMRouter:
         cfg = self._models.get(model_key)
         if cfg is None:
             raise LLMConfigError("Unknown model_key")
-        try:
-            request = build_request(
-                cfg,
-                messages,
-                overrides,
-                session_id=session_id or self._go_sessions.get(model_key),
-            )
-        except ValueError as exc:
-            raise LLMConfigError(str(exc)) from None
-
         started = time.perf_counter()
         async with self._slots[model_key]:
+            images = await prepare_images(self._client, cfg, messages, self._image_slots)
+            try:
+                request = build_request(
+                    cfg,
+                    messages,
+                    overrides,
+                    session_id=session_id or self._go_sessions.get(model_key),
+                    images=images,
+                )
+            except ValueError as exc:
+                raise LLMConfigError(str(exc)) from None
             response = await self._request_completion(cfg, request)
         latency_ms = int((time.perf_counter() - started) * 1000)
         try:
