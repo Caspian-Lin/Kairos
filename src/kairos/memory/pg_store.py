@@ -45,7 +45,7 @@ _SELECT_RECENT_MESSAGES_AFTER_RESET = """
            reply_to_msg_id, is_bot, created_at
     FROM group_messages
     WHERE bot_id = $1 AND group_id = $2
-      AND ($4::text IS NULL OR COALESCE(id > (SELECT id FROM anchor), created_at > $5))
+      AND ($5::timestamptz IS NULL OR COALESCE(id > (SELECT id FROM anchor), created_at > $5))
     ORDER BY id DESC
     LIMIT $3
 """
@@ -71,9 +71,10 @@ _INSERT_AUDIT_LOG = """
 _INSERT_SUMMARY = """
     INSERT INTO context_summaries (
         bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
-        token_estimate, created_at
+        token_estimate, created_at, uses_receipt_order
     )
-    SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::integer, $7::timestamptz
+    SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::integer, $7::timestamptz,
+           $8::boolean
     WHERE NOT EXISTS (
         SELECT 1 FROM context_summaries
         WHERE bot_id = $1 AND group_id = $2 AND summary_text = '' AND created_at >= $7
@@ -84,12 +85,13 @@ _INSERT_SUMMARY = """
 _INSERT_RESET_SUMMARY = """
     INSERT INTO context_summaries (
         bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
-        token_estimate, created_at
+        token_estimate, created_at, uses_receipt_order
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
     ON CONFLICT (bot_id, group_id, covered_until_msg_id) DO UPDATE
     SET summary_text = '', token_estimate = 0,
-        covered_until_at = EXCLUDED.covered_until_at, created_at = EXCLUDED.created_at
+        covered_until_at = EXCLUDED.covered_until_at, created_at = EXCLUDED.created_at,
+        uses_receipt_order = EXCLUDED.uses_receipt_order
     WHERE EXCLUDED.created_at >= context_summaries.created_at
 """
 
@@ -107,7 +109,7 @@ _SELECT_RECENT_SUMMARIES = """
         LIMIT $3
     )
     SELECT bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
-           token_estimate, created_at
+           token_estimate, created_at, uses_receipt_order
     FROM (
         SELECT * FROM recent
         UNION ALL
@@ -297,11 +299,12 @@ class PgStore:
             _SELECT_RESET_ANCHOR, watermark.bot_id, watermark.group_id
         )
         if anchor is None:
-            return watermark
+            return watermark.model_copy(update={"uses_receipt_order": False})
         return watermark.model_copy(
             update={
                 "covered_until_msg_id": anchor["msg_id"],
                 "covered_until_at": max(watermark.covered_until_at, anchor["latest_source_at"]),
+                "uses_receipt_order": True,
             }
         )
 
@@ -320,7 +323,11 @@ class PgStore:
             bot_id,
             group_id,
             limit,
-            watermark.covered_until_msg_id if watermark is not None else None,
+            (
+                watermark.covered_until_msg_id
+                if watermark is not None and watermark.uses_receipt_order
+                else None
+            ),
             watermark.covered_until_at if watermark is not None else None,
         )
         return _restored_messages(rows)
@@ -353,6 +360,7 @@ class PgStore:
             summary.covered_until_at,
             summary.token_estimate,
             summary.created_at,
+            summary.uses_receipt_order,
         )
 
     async def load_recent_summaries(

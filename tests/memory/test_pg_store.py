@@ -309,6 +309,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     assert "ON decision_audit_logs (bot_id, group_id, created_at DESC)" in upgrade_sql
     assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in upgrade_sql
     assert "CREATE TABLE context_summaries" in upgrade_sql
+    assert "ADD COLUMN uses_receipt_order BOOLEAN DEFAULT false NOT NULL" in upgrade_sql
     assert "CREATE TABLE user_impressions" in upgrade_sql
     assert "CREATE TABLE memory_notes" in upgrade_sql
     assert "USING gin (summary_text gin_trgm_ops)" in upgrade_sql
@@ -323,6 +324,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     assert "DROP INDEX idx_group_messages_bot_group_ts" in downgrade_sql
     assert "DROP TABLE group_messages" in downgrade_sql
     assert "ALTER TABLE decision_audit_logs DROP COLUMN action_type" in downgrade_sql
+    assert "ALTER TABLE context_summaries DROP COLUMN uses_receipt_order" in downgrade_sql
     assert "DROP TABLE context_summaries" in downgrade_sql
     assert "DROP TABLE user_impressions" in downgrade_sql
     assert "DROP TABLE memory_notes" in downgrade_sql
@@ -737,7 +739,14 @@ async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_dis
             await store.save_message(old_reply)
             cold = GroupSession(profile, 200)
             cold.warmup(await store.load_recent_messages_after_reset(bot_id, 200))
-            marker = await cold.reset_context_durably(store.save_summary)
+
+            async def save_marker(candidate: ContextSummary) -> ContextSummary:
+                resolved = await store.resolve_reset_watermark(candidate)
+                await store.save_summary(resolved)
+                return resolved
+
+            marker = await cold.reset_context_durably(save_marker)
+            assert marker.uses_receipt_order
             assert marker.covered_until_msg_id == old_reply.msg_id
             assert marker.covered_until_at == first.created_at
 
@@ -800,6 +809,7 @@ async def test_real_postgres_reset_resolves_latest_unique_receipt_after_duplicat
                 return resolved
 
             marker = await session.reset_context_durably(save_marker)
+            assert marker.uses_receipt_order
             assert marker.covered_until_msg_id == second.msg_id
             assert marker.covered_until_at == first.created_at
             assert await store.load_recent_summaries(bot_id, 200) == [marker]
@@ -810,6 +820,47 @@ async def test_real_postgres_reset_resolves_latest_unique_receipt_after_duplicat
             cold = GroupSession(profile, 200)
             cold.warmup(restored, [marker], history_after_reset=True)
             assert list(cold.buffer) == [fresh]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_receipt() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_auto_reset_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("a", bot_id=bot_id)
+    second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
+    repeated = first.model_copy(update={"content": "retry"})
+    fresh = _message("c", bot_id=bot_id, created_at=_NOW + timedelta(seconds=2))
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            for message in (first, second, repeated):
+                await store.save_message(message)
+
+            session = GroupSession(profile, 200)
+            session.warmup([first, second, repeated])
+            marker = session.reset_context()
+            assert marker is not None
+            assert not marker.uses_receipt_order
+            assert marker.covered_until_msg_id == first.msg_id
+            await store.save_summary(marker)
+            (restored_marker,) = await store.load_recent_summaries(bot_id, 200)
+            assert restored_marker == marker
+
+            await store.save_message(fresh)
+            restored = await store.load_recent_messages_after_reset(bot_id, 200, restored_marker)
+            assert restored == [fresh]
         finally:
             await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
             await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)

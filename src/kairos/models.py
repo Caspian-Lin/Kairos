@@ -161,6 +161,7 @@ class ContextSummary(BaseModel):
     covered_until_at: datetime
     token_estimate: int
     created_at: datetime
+    uses_receipt_order: bool = False
 
 
 class CompactionOutcome(BaseModel):
