@@ -1,0 +1,1 @@
+"""Per-bot workspace storage."""

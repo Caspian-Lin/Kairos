@@ -1,0 +1,903 @@
+"""Stage 1-C replay across OneBot, provider HTTP, Admin, and persistence."""
+
+import asyncio
+import base64
+import json
+import os
+from collections import defaultdict, deque
+from collections.abc import AsyncIterator, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from itertools import count
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import aiohttp
+import asyncpg
+import httpx
+import pytest
+import yaml
+from aiohttp import web
+from structlog.processors import TimeStamper
+from structlog.testing import capture_logs
+
+from kairos.admin.server import AdminServer
+from kairos.config import (
+    BotProfile,
+    GlobalConfig,
+    PostgresConfig,
+    load_bot_profile,
+    load_global_config,
+)
+from kairos.gateway.onebot_ws import OneBotWSGateway
+from kairos.harness.tool_registry import ToolRegistry
+from kairos.harness.tool_sandbox import EphemeralToolSandbox
+from kairos.llm.router import LLMRouter
+from kairos.main import MultiBotManager
+from kairos.memory.pg_store import PgStore
+from kairos.models import (
+    BotFsmState,
+    ContextSummary,
+    InspirationItem,
+    InspirationStatus,
+    ToolDefinition,
+    ToolSpec,
+)
+from kairos.runtime.bot_instance import BotRuntime
+from kairos.telemetry.audit_logger import AuditLogger
+from kairos.telemetry.log_buffer import LogRingBuffer
+from kairos.telemetry.trace_store import PipelineTraceStore
+
+from .test_e2e_pipeline import _GROUP, MemoryStore, OneBotPeer, _cancel
+
+_SELF_ID = 32_001
+_ADMIN_TOKEN = "m3-loopback-admin"
+_MODEL_TOKEN = "m3-loopback-model"
+_IMAGE_TOKEN = "m3-loopback-image"
+_TOOL_SECRET = "m3-synthetic-fact-secret"
+_TIMEOUT = 4
+_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
+)
+_PNG = base64.b64decode(_PNG_BASE64)
+_RSS = """<rss version="2.0"><channel><title>本地资讯</title>
+<item><guid>brick-building</guid><title>青砖老楼</title><description>雨后青砖的颜色</description></item>
+<item><guid>low-interest</guid><title>超市折扣</title><description>本周折扣信息</description></item>
+</channel></rss>"""
+
+
+class _MemoryStore(MemoryStore):
+    """Match PgStore's summary upsert and inspiration deduplication for offline replays."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._inspiration_ids = count(1)
+        self._inspirations: dict[tuple[str, str, str], InspirationItem] = {}
+
+    async def save_summary(self, summary: ContextSummary) -> None:
+        self.summaries[(summary.bot_id, summary.group_id, summary.covered_until_msg_id)] = summary
+
+    async def save_inspirations(self, items: Sequence[InspirationItem]) -> None:
+        for item in items:
+            key = (item.bot_id, item.source, item.external_id)
+            if key not in self._inspirations:
+                self._inspirations[key] = item.model_copy(
+                    update={"id": next(self._inspiration_ids)}
+                )
+
+    async def recall_latent_inspirations(
+        self, bot_id: str, topics: Sequence[str], limit: int = 5
+    ) -> list[InspirationItem]:
+        now = datetime.now(UTC)
+        return [
+            item
+            for item in self._inspirations.values()
+            if item.bot_id == bot_id
+            and item.status is InspirationStatus.LATENT
+            and now < item.expires_at
+            and set(topics).intersection(item.topics)
+        ][:limit]
+
+    async def pick_shareable_inspiration(
+        self, bot_id: str, min_score: float
+    ) -> InspirationItem | None:
+        return max(
+            (
+                item
+                for item in self._inspirations.values()
+                if item.bot_id == bot_id
+                and item.status is InspirationStatus.LATENT
+                and item.score >= min_score
+                and datetime.now(UTC) < item.expires_at
+            ),
+            key=lambda item: item.score,
+            default=None,
+        )
+
+    async def mark_inspiration_status(
+        self, bot_id: str, inspiration_id: int, status: InspirationStatus
+    ) -> bool:
+        for key, item in self._inspirations.items():
+            if item.bot_id == bot_id and item.id == inspiration_id:
+                self._inspirations[key] = item.model_copy(update={"status": status})
+                return True
+        return False
+
+    async def expire_inspirations(self, bot_id: str) -> int:
+        expired = 0
+        for key, item in self._inspirations.items():
+            if (
+                item.bot_id == bot_id
+                and item.status is InspirationStatus.LATENT
+                and item.expires_at <= datetime.now(UTC)
+            ):
+                self._inspirations[key] = item.model_copy(
+                    update={"status": InspirationStatus.EXPIRED}
+                )
+                expired += 1
+        return expired
+
+
+@pytest.fixture
+def bot_id() -> str:
+    return str(uuid4().int)
+
+
+@pytest.fixture
+async def store(bot_id: str) -> AsyncIterator[_MemoryStore | PgStore]:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        yield _MemoryStore()
+        return
+
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        assert await observer.fetchval("SELECT to_regclass('inspiration_queue') IS NOT NULL"), (
+            "Run Alembic upgrade head on the disposable test database first."
+        )
+        pg = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+        await pg.connect()
+        resources.push_async_callback(pg.close)
+        try:
+            yield pg
+        finally:
+            for table in (
+                "inspiration_queue",
+                "context_summaries",
+                "decision_audit_logs",
+                "group_messages",
+                "memory_notes",
+                "user_impressions",
+            ):
+                await observer.execute(f"DELETE FROM {table} WHERE bot_id = $1", bot_id)
+
+
+@dataclass
+class _Completion:
+    message: dict[str, Any]
+    release: asyncio.Event | None = None
+
+
+class _Providers:
+    def __init__(self) -> None:
+        self.responses: dict[str, deque[_Completion]] = defaultdict(deque)
+        self.requests: list[dict[str, Any]] = []
+        self.rss_started = asyncio.Event()
+        self.release_rss: asyncio.Event | None = None
+        self.image_requests: list[dict[str, Any]] = []
+
+    def plan(self, model: str, *contents: str) -> None:
+        self.responses[model].extend(_Completion({"content": content}) for content in contents)
+
+    async def complete(self, request: web.Request) -> web.Response:
+        assert request.headers.get("Authorization") == f"Bearer {_MODEL_TOKEN}"
+        payload = await request.json()
+        self.requests.append(payload)
+        assert self.responses[payload["model"]], f"Unexpected {payload['model']} request"
+        completion = self.responses[payload["model"]].popleft()
+        if completion.release is not None:
+            await asyncio.wait_for(completion.release.wait(), _TIMEOUT)
+        return web.json_response({"choices": [{"message": completion.message}]})
+
+    async def rss(self, _request: web.Request) -> web.Response:
+        self.rss_started.set()
+        if self.release_rss is not None:
+            await asyncio.wait_for(self.release_rss.wait(), _TIMEOUT)
+        return web.Response(text=_RSS, content_type="application/rss+xml")
+
+    async def generate(self, request: web.Request) -> web.Response:
+        assert request.headers.get("Authorization") == f"Bearer {_IMAGE_TOKEN}"
+        self.image_requests.append(await request.json())
+        return web.json_response({"data": [{"b64_json": _PNG_BASE64}]})
+
+    async def wait_requests(self, count: int) -> None:
+        async with asyncio.timeout(_TIMEOUT):
+            while len(self.requests) < count:
+                await asyncio.sleep(0.01)
+
+
+@dataclass
+class _Replay:
+    bot_id: str
+    store: _MemoryStore | PgStore
+    providers: _Providers
+    peer: OneBotPeer
+    runtime: BotRuntime
+    logs: LogRingBuffer
+    client: aiohttp.ClientSession
+    admin_url: str
+
+    async def message(self, msg_id: int, text: str) -> None:
+        await self.peer.group_message(msg_id, text, sender=40_000 + msg_id)
+
+    async def decision(self, msg_id: int) -> dict[str, Any]:
+        async with asyncio.timeout(_TIMEOUT):
+            while True:
+                for entry in self.logs.recent():
+                    fields = entry["fields"]
+                    if entry["event"] == "pipeline_decision" and fields["msg_id"] == str(msg_id):
+                        return fields
+                await asyncio.sleep(0.01)
+
+    async def wait_saved(self, *ids: int) -> None:
+        async with asyncio.timeout(_TIMEOUT):
+            while True:
+                history = await self.store.load_recent_messages(self.bot_id, _GROUP)
+                if set(map(str, ids)) <= {message.msg_id for message in history}:
+                    return
+                await asyncio.sleep(0.01)
+
+    async def api(self, path: str, *, method: str = "GET", **kwargs: Any) -> aiohttp.ClientResponse:
+        return await self.client.request(
+            method,
+            self.admin_url + path,
+            headers={"Authorization": f"Bearer {_ADMIN_TOKEN}"},
+            **kwargs,
+        )
+
+    async def json(self, path: str, *, method: str = "GET", **kwargs: Any) -> Any:
+        async with await self.api(path, method=method, **kwargs) as response:
+            assert response.status == 200, await response.text()
+            return await response.json()
+
+
+@asynccontextmanager
+async def _replay(
+    tmp_path: Path,
+    bot_id: str,
+    store: _MemoryStore | PgStore,
+    *,
+    use_preset: bool = False,
+    slow: bool = False,
+    image: bool = False,
+    tool_registry: ToolRegistry | None = None,
+    tool_sandbox: EphemeralToolSandbox | None = None,
+    **options: Any,
+) -> AsyncIterator[_Replay]:
+    providers = _Providers()
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", providers.complete)
+    app.router.add_get("/feed.xml", providers.rss)
+    app.router.add_post("/v1/images/generations", providers.generate)
+    logs = LogRingBuffer(secrets=[_TOOL_SECRET])
+    traces = PipelineTraceStore(secrets=[_TOOL_SECRET])
+
+    async with AsyncExitStack() as resources:
+        resources.enter_context(capture_logs(processors=[TimeStamper(fmt="iso"), logs.processor]))
+        runner = web.AppRunner(app, shutdown_timeout=1)
+        await runner.setup()
+        resources.push_async_callback(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        provider_url = f"http://127.0.0.1:{runner.addresses[0][1]}"
+        config_path = tmp_path / "global.yaml"
+        config_path.write_text(
+            yaml.safe_dump(
+                {
+                    "postgres": {"dsn": "postgresql://unused"},
+                    "onebot_ws": {"port": 0, "send_timeout_seconds": _TIMEOUT},
+                    "admin_ui": {"enabled": True, "port": 0, "access_token": _ADMIN_TOKEN},
+                    "llm_models": {
+                        model: {
+                            "model": model,
+                            "base_url": provider_url + "/v1",
+                            "api_key": _MODEL_TOKEN,
+                            "max_retries": 0,
+                        }
+                        for model in ("chat", "gate", "worker")
+                    },
+                    "bot": {
+                        "preset": "anya",
+                        "self_id": _SELF_ID,
+                        "allowed_groups": [_GROUP],
+                        "anya": {
+                            "nickname": "安雅",
+                            "persona_prompt": "我是安雅，平时画插画，说话像群友。",
+                            "trigger_mode": "all_with_veto",
+                            "worker_model_key": "worker",
+                            "debounce": {
+                                "normal_seconds": 0,
+                                "mention_seconds": 0,
+                                "max_wait_seconds": 0,
+                            },
+                            "rate_limit": {"cooldown_seconds": 0},
+                            "schedule": {"enabled": True, "sleep_hours": [0, 0]},
+                            "workspace": {"enabled": slow, "root_dir": str(tmp_path / "bots-data")},
+                            "activity": {
+                                "enabled": slow,
+                                "rss_feeds": [provider_url + "/feed.xml"],
+                                "max_daily_shares_per_group": 0 if image else 2,
+                                "min_share_gap_hours": 0,
+                                "quiet_window_minutes": [0, 120],
+                            },
+                            "image_gen": {
+                                "enabled": image,
+                                "model": "m3-image",
+                                "base_url": provider_url + "/v1",
+                                "api_key": _IMAGE_TOKEN,
+                            },
+                            **options,
+                        },
+                    },
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+
+        def replay_profile(config: GlobalConfig) -> BotProfile:
+            if use_preset:
+                return load_bot_profile(config).model_copy(update={"bot_id": bot_id})
+            # Exercise the dormant M3 features directly while deployed presets focus on L1.
+            assert config.bot is not None
+            return BotProfile(
+                **dict(config.bot.anya),
+                bot_id=bot_id,
+                self_id=config.bot.self_id,
+                llm=config.llm_models,
+                allowed_groups=config.bot.allowed_groups,
+            )
+
+        config = load_global_config(config_path)
+        profile = replay_profile(config)
+        llm = LLMRouter(
+            config.llm_models, transport=httpx.AsyncHTTPTransport(http2=True, trust_env=False)
+        )
+        resources.push_async_callback(llm.aclose)
+        activity_http = await resources.enter_async_context(httpx.AsyncClient(trust_env=False))
+        audit = AuditLogger(store)
+        resources.push_async_callback(audit.drain)
+        gateway = OneBotWSGateway(config.onebot_ws)
+        manager = MultiBotManager(
+            [profile],
+            store,
+            llm,
+            gateway,
+            audit,
+            bot_llm_clients={bot_id: llm.for_models(profile.llm)},
+            summary_store=store,
+            memory_store=store,
+            inspiration_store=store,
+            activity_http_client=activity_http,
+            trace_store=traces,
+            tool_registry=tool_registry,
+            tool_sandbox=tool_sandbox,
+        )
+        resources.push_async_callback(manager.shutdown)
+        gateway.on_group_event = manager.handle_group_event
+        gateway.on_group_poke = manager.handle_group_poke
+        await gateway.start()
+        resources.push_async_callback(gateway.stop)
+
+        async def reload_profiles() -> None:
+            updated = replay_profile(load_global_config(config_path))
+            await manager.reload_profiles([updated], {bot_id: llm.for_models(updated.llm)})
+
+        admin = AdminServer(
+            config.admin_ui,
+            manager,
+            gateway,
+            logs,
+            traces,
+            reload_profiles=reload_profiles,
+            request_restart=lambda: None,
+            config_path=config_path,
+        )
+        await admin.start()
+        resources.push_async_callback(admin.stop)
+        client = await resources.enter_async_context(aiohttp.ClientSession())
+        socket = await resources.enter_async_context(
+            client.ws_connect(
+                f"http://127.0.0.1:{gateway.port}{config.onebot_ws.path}",
+                headers={"X-Self-ID": str(_SELF_ID)},
+            )
+        )
+        peer = OneBotPeer(_SELF_ID, socket)
+        resources.push_async_callback(_cancel, asyncio.create_task(peer.receive_actions()))
+        yield _Replay(
+            bot_id,
+            store,
+            providers,
+            peer,
+            manager.runtimes[_SELF_ID],
+            logs,
+            client,
+            f"http://127.0.0.1:{admin.port}",
+        )
+
+
+def _texts(segments: list[dict[str, Any]]) -> list[str]:
+    return [segment["data"]["text"] for segment in segments if segment["type"] == "text"]
+
+
+async def test_e2e_gate_and_fsm_branches(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(
+        tmp_path,
+        bot_id,
+        store,
+        gate_model_key="gate",
+        gate={"enabled": True, "energy_max": 55, "energy_recover_per_min": 0},
+        rate_limit={"cooldown_seconds": 60},
+    ) as case:
+        case.runtime.fsm.override(BotFsmState.SLEEPING)
+        await case.message(101, "随便聊几句")
+        asleep = await case.decision(101)
+        assert asleep["fsm_state"] == "SLEEPING"
+        assert "L1a:fsm_sleeping" in asleep["decision_branch"]
+        assert asleep["outcome"] == "FILTERED"
+        await case.peer.expect_no_send()
+        assert case.providers.requests == []
+
+        case.runtime.fsm.override(BotFsmState.CHATTING)
+        case.providers.plan(
+            "gate",
+            '{"action":"silent"}',
+            '{"action":"react","emoji_id":"76"}',
+            '{"action":"pass"}',
+            '{"action":"pass"}',
+        )
+        case.providers.plan("chat", "<|act:silent|>", "那条小巷挺好看", "我有空就去")
+        await case.message(102, "纯水群")
+        assert (await case.decision(102))["outcome"] == "GATE_SILENT"
+        await case.message(103, "今天画完了")
+        reaction = await case.peer.next_reaction()
+        assert reaction["params"]["message_id"] == "103"
+        assert reaction["params"]["emoji_id"] == "76"
+        assert (await case.decision(103))["outcome"] == "GATE_REACT"
+        await case.message(104, "这题不想说")
+        veto = await case.decision(104)
+        assert veto["outcome"] == "VETOED" and veto["vetoed"]
+        await case.message(105, "青砖小巷")
+        assert _texts((await case.peer.next_send()).segments) == ["那条小巷挺好看"]
+        assert (await case.decision(105))["outcome"] == "SEND_DIRECT"
+        await case.message(106, "刚才那句继续")
+        assert "L1a:cooldown" in (await case.decision(106))["decision_branch"]
+        await case.message(107, f"[CQ:at,qq={_SELF_ID}]周末有空吗")
+        assert _texts((await case.peer.next_send()).segments) == ["我有空就去"]
+        assert "L1b:direct_address" in (await case.decision(107))["decision_branch"]
+        await case.message(108, "又下雨了")
+        assert "L1a:low_energy" in (await case.decision(108))["decision_branch"]
+        await case.peer.expect_no_send()
+
+
+async def test_e2e_ephemeral_tool_sandbox_loop(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    registry = ToolRegistry(
+        [
+            ToolSpec(
+                definition=ToolDefinition(
+                    name="status", description="查询画室状态", parameters={"type": "object"}
+                ),
+                catalog_hint="查画室有没有开门",
+            )
+        ]
+    )
+    sandbox = EphemeralToolSandbox(registry, secrets=lambda: [_TOOL_SECRET])
+
+    async def status(arguments: dict[str, Any]) -> object:
+        assert arguments == {"place": "画室"}
+        return {"开放时间": "晚上九点关门", "note": _TOOL_SECRET, "api_key": "m3-fake-key"}
+
+    sandbox.register("status", status)
+    async with _replay(
+        tmp_path,
+        bot_id,
+        store,
+        gate_model_key="gate",
+        gate={"enabled": True},
+        enabled_tools=["status"],
+        tool_registry=registry,
+        tool_sandbox=sandbox,
+    ) as case:
+        case.providers.plan("gate", '{"action":"need_tools","need_tools":["status"]}')
+        case.providers.responses["chat"].append(
+            _Completion(
+                {
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "status_1",
+                            "type": "function",
+                            "function": {"name": "status", "arguments": '{"place":"画室"}'},
+                        }
+                    ],
+                }
+            )
+        )
+        case.providers.plan("chat", "画室开到九点，来得及")
+        await case.message(201, "画室今天几点关门")
+        assert _texts((await case.peer.next_send()).segments) == ["画室开到九点，来得及"]
+        decision = await case.decision(201)
+        assert "L1b:need_tools" in decision["decision_branch"]
+        assert "Tool:1" in decision["decision_branch"]
+        gate, request, follow_up = case.providers.requests
+        assert gate["model"] == "gate"
+        assert request["tools"][0]["function"]["name"] == "status"
+        fact_context = json.dumps(follow_up["messages"], ensure_ascii=False)
+        assert "晚上九点关门" in fact_context and "[REDACTED]" in fact_context
+        assert _TOOL_SECRET not in fact_context and "m3-fake-key" not in fact_context
+        trace = await case.json(f"/api/traces/{decision['trace_id']}")
+        main = next(stage for stage in trace["steps"] if stage["stage"] == "main_llm")
+        assert main["detail"]["tool_results"][0]["ok"] is True
+        telemetry = json.dumps([trace, await case.json("/api/logs")], ensure_ascii=False)
+        assert _TOOL_SECRET not in telemetry and "m3-fake-key" not in telemetry
+
+
+async def test_e2e_slow_brain_workspace_rss_image_and_sticker(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(tmp_path, bot_id, store, slow=True, image=True) as case:
+        workspace, slow_brain = case.runtime.workspace, case.runtime.slow_brain
+        assert workspace is not None and slow_brain is not None
+        workspace.write_file("stickers/wave.png", _PNG, tags=["挥手"])
+        case.providers.plan(
+            "worker",
+            '{"score":9.5,"summary":"青砖老楼","inner_thought":"这雨色适合画下来","topics":["青砖"]}',
+            '{"score":2,"summary":"超市折扣","inner_thought":"路过","topics":["折扣"]}',
+        )
+        case.runtime.fsm.override(BotFsmState.BROWSING)
+        await asyncio.wait_for(slow_brain.run_cycle(), _TIMEOUT)
+        assert case.providers.rss_started.is_set()
+        assert (
+            len([request for request in case.providers.requests if request["model"] == "worker"])
+            == 2
+        )
+        notes = workspace.list_files("notes")
+        assert len(notes) == 1 and "青砖老楼" in workspace.read_file(notes[0].rel_path).decode()
+        items = await store.recall_latent_inspirations(bot_id, ["青砖"])
+        assert any(item.source == "twitter_rss" and item.summary == "青砖老楼" for item in items)
+        assert not await store.recall_latent_inspirations(bot_id, ["折扣"])
+        [art] = workspace.list_files("artworks")
+        assert workspace.read_file(art.rel_path) == _PNG
+        assert case.providers.image_requests[0]["model"] == "m3-image"
+
+        case.providers.plan(
+            "chat", f"刚画的<|act:image:{art.rel_path}|>", "<|act:sticker:stickers/wave.png|>"
+        )
+        for msg_id, prompt in [(301, "看看你刚画的"), (302, "来个挥手表情包")]:
+            await case.message(msg_id, f"[CQ:at,qq={_SELF_ID}]{prompt}")
+            sent = await case.peer.next_send()
+            [segment] = [segment for segment in sent.segments if segment["type"] == "image"]
+            assert segment["data"]["file"] == f"base64://{_PNG_BASE64}"
+            assert (await case.decision(msg_id))["outcome"] == "SEND_DIRECT"
+
+        with pytest.raises(ValueError):
+            workspace.resolve_path("../outside.png")
+        workspace_url = f"/api/bots/{bot_id}/workspace"
+        listing = await case.json(workspace_url)
+        assert {entry["category"] for entry in listing["files"]} == {
+            "artworks",
+            "notes",
+            "stickers",
+        }
+        assert listing["usage"]["files"] == 3
+        async with await case.api(f"{workspace_url}/file/{art.rel_path}") as response:
+            assert response.status == 200
+            assert await response.read() == _PNG
+        outside = tmp_path / "outside.png"
+        outside.write_bytes(_PNG)
+        (workspace.resolve_path(art.rel_path).parent / "unavailable.png").symlink_to(outside)
+        async with await case.api(f"{workspace_url}/file/artworks/unavailable.png") as response:
+            assert response.status in {400, 404}
+
+
+async def test_e2e_fast_slow_isolation_nonblocking(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(tmp_path, bot_id, store, slow=True) as case:
+        slow_brain = case.runtime.slow_brain
+        assert slow_brain is not None
+        now = datetime.now(UTC)
+        await store.save_inspirations(
+            [
+                InspirationItem(
+                    bot_id=bot_id,
+                    source="test",
+                    external_id="eligible",
+                    summary="可主动分享的话题",
+                    inner_thought="这个有意思",
+                    score=10,
+                    topics=["灵感"],
+                    created_at=now,
+                    expires_at=now + timedelta(hours=1),
+                )
+            ]
+        )
+        release = asyncio.Event()
+        case.providers.release_rss = release
+        case.providers.plan("chat", "我在，刚好忙完")
+        case.providers.plan(
+            "worker",
+            '{"score":2,"summary":"测试一","inner_thought":"路过","topics":[]}',
+            '{"score":2,"summary":"测试二","inner_thought":"路过","topics":[]}',
+        )
+        case.runtime.fsm.override(BotFsmState.BROWSING)
+        async with asyncio.TaskGroup() as tasks:
+            cycle = tasks.create_task(slow_brain.run_cycle())
+            try:
+                await asyncio.wait_for(case.providers.rss_started.wait(), _TIMEOUT)
+                await case.message(401, f"[CQ:at,qq={_SELF_ID}]还在吗")
+                assert _texts((await case.peer.next_send(timeout=1)).segments) == ["我在，刚好忙完"]
+                assert not cycle.done()
+                assert (await case.decision(401))["fsm_state"] == "BROWSING"
+                case.runtime.fsm.override(BotFsmState.SLEEPING)
+            finally:
+                release.set()
+        await case.message(402, "看看谁还醒着")
+        assert "L1a:fsm_sleeping" in (await case.decision(402))["decision_branch"]
+        await case.peer.expect_no_send()
+        assert (
+            len([request for request in case.providers.requests if request["model"] == "chat"]) == 1
+        )
+        assert await store.pick_shareable_inspiration(bot_id, 9.5) is not None
+
+
+async def test_e2e_admin_manual_compact_reset_and_decision_logs(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    options = {"compaction": {"enabled": True, "keep_recent_messages": 1}}
+    ctx = f"/api/bots/{bot_id}/groups/{_GROUP}/context"
+    async with _replay(tmp_path, bot_id, store, **options) as case:
+        case.providers.plan("chat", "在窗边", "晚点吃", "准备好了", "这个好看")
+        for msg_id in range(501, 505):
+            await case.message(msg_id, f"重置前的青柠笔记 {msg_id}。今天聊了很久。")
+            await case.peer.next_send()
+            await case.decision(msg_id)
+        case.providers.plan("worker", "群友把青柠记在了笔记里")
+        compact = await case.json(f"{ctx}/compact", method="POST", json={})
+        assert compact["status"] == "succeeded" and compact["attempts"] == 1
+        assert compact["before_tokens"] > compact["after_tokens"]
+        assert compact["summary_preview"] == "群友把青柠记在了笔记里"
+        [saved] = await store.load_recent_summaries(bot_id, _GROUP, limit=1)
+        assert saved.summary_text == compact["summary_preview"]
+
+        reset = await case.json(f"{ctx}/reset", method="POST", json={"clear_hot_memory": True})
+        assert reset["status"] == "succeeded" and reset["cleared_messages"] >= 1
+        assert reset["context_generation"] > compact["context_generation"]
+        [marker] = await store.load_recent_summaries(bot_id, _GROUP, limit=1)
+        assert marker.summary_text == "" and marker.token_estimate == 0
+        assert any(
+            "重置前的青柠笔记" in msg.content
+            for msg in await store.load_recent_messages(bot_id, _GROUP)
+        )
+
+    async with _replay(tmp_path, bot_id, store, **options) as cold:
+        cold.providers.plan("chat", "从这一条开始聊")
+        await cold.peer.group_message(
+            505,
+            f"[CQ:at,qq={_SELF_ID}]刚才有什么话题",
+            timestamp=int(datetime.now(UTC).timestamp()) + 1,
+        )
+        assert _texts((await cold.peer.next_send()).segments) == ["从这一条开始聊"]
+        [request] = cold.providers.requests
+        content = json.dumps(request["messages"], ensure_ascii=False)
+        assert "刚才有什么话题" in content and "青柠" not in content
+        decision = await cold.decision(505)
+        logs = await cold.json("/api/logs")
+        assert any(
+            entry["event"] == "pipeline_decision" and entry["fields"] == decision for entry in logs
+        )
+        trace = await cold.json(f"/api/traces/{decision['trace_id']}")
+        assert trace["trace_id"] == decision["trace_id"]
+        assert trace["outcome"] == decision["outcome"] == "SEND_DIRECT"
+        assert len(trace["steps"]) == 9
+
+
+async def test_e2e_reply_split_trigger_names_and_poke(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(
+        tmp_path,
+        bot_id,
+        store,
+        trigger_mode="mention_only",
+        trigger_names=["anya", "安雅"],
+        poke_reply="",
+    ) as case:
+        release = asyncio.Event()
+        case.providers.responses["chat"].append(
+            _Completion({"content": "今天在画画||是雨里的小巷"}, release)
+        )
+        try:
+            await case.message(601, "ANYA 在做什么")
+            await case.providers.wait_requests(1)
+            await case.message(602, "tanya今天真冷")
+            await case.message(603, "banyan的叶子绿了")
+            await case.wait_saved(602, 603)
+        finally:
+            release.set()
+        first, second = await case.peer.next_send(), await case.peer.next_send()
+        assert first.segments == [
+            {"type": "reply", "data": {"id": "601"}},
+            {"type": "text", "data": {"text": "今天在画画"}},
+        ]
+        assert second.segments == [{"type": "text", "data": {"text": "是雨里的小巷"}}]
+        split = await case.decision(601)
+        assert split["sent_bubbles"] == 2 and split["outcome"] == "SEND_WITH_REPLY"
+        trace = await case.json(f"/api/traces/{split['trace_id']}")
+        dispatch = next(step for step in trace["steps"] if step["stage"] == "dispatch")
+        assert dispatch["latency_ms"] >= 450
+
+        case.providers.plan("chat", "这就来", "刚把画放下")
+        await case.message(604, "安雅看看")
+        assert _texts((await case.peer.next_send()).segments) == ["这就来"]
+        await case.decision(604)
+        await case.message(605, "anya 你好")
+        assert _texts((await case.peer.next_send()).segments) == ["刚把画放下"]
+        await case.decision(605)
+        await case.peer.send_event(
+            {
+                "post_type": "notice",
+                "notice_type": "notify",
+                "sub_type": "poke",
+                "group_id": _GROUP,
+                "target_id": _SELF_ID,
+                "user_id": 32_002,
+            }
+        )
+        await case.peer.expect_no_send()
+        assert len(case.providers.requests) == 3
+
+
+async def test_preset_reactions_loop_back_to_gate_and_reach_main_model(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(tmp_path, bot_id, store, use_preset=True, slow=True) as case:
+        assert not case.runtime.profile.schedule.enabled
+        assert not case.runtime.profile.activity.enabled
+        assert case.runtime.slow_brain is None
+
+        case.providers.plan(
+            "gate",
+            '{"action":"react","reason":"画得好"}',
+            '{"target_msg_id":"m701","emoji_id":"76"}',
+            '{"action":"react","reason":"再给一个喜欢的反馈"}',
+            '{"target_msg_id":"m701","emoji_id":"66"}',
+            '{"action":"pass","reason":"门控模型的自由文本理由"}',
+        )
+        case.providers.plan("chat", "刚看到这张图\n颜色处理得真好")
+        await case.message(701, "今天画了雨里的街道")
+        for emoji_id in ("76", "66"):
+            reaction = await case.peer.next_reaction()
+            assert reaction["params"]["message_id"] == "701"
+            assert reaction["params"]["emoji_id"] == emoji_id
+        assert _texts((await case.peer.next_send()).segments) == ["刚看到这张图"]
+        second = await case.peer.next_send()
+        assert _texts(second.segments) == ["颜色处理得真好"]
+        decision = await case.decision(701)
+        trace = await case.json(f"/api/traces/{decision['trace_id']}")
+        steps = {step["stage"]: step for step in trace["steps"]}
+        assert steps["L1a_rule_gate"]["detail"]["next_step"] == "L1b_model_gate"
+        assert [turn["action"] for turn in steps["L1b_model_gate"]["detail"]["rounds"]] == [
+            "react",
+            "react",
+            "pass",
+        ]
+        receipts = steps["L1c_reaction"]["detail"]["reactions"]
+        assert [(item["status"], item["emoji_id"]) for item in receipts] == [
+            ("sent", "76"),
+            ("sent", "66"),
+        ]
+        assert len(steps["dispatch"]["detail"]["message_ids"]) == 2
+        main = case.providers.requests[-1]
+        assert main["model"] == "chat"
+        assert "门控模型的自由文本理由" not in repr(main["messages"])
+        assert any("L1-b 放行" in message["content"] for message in main["messages"])
+        for receipt in receipts:
+            assert any(receipt["preview"] in message["content"] for message in main["messages"])
+        assert receipts[0]["preview"] in repr(case.providers.requests[2]["messages"])
+
+        case.providers.plan(
+            "gate",
+            '{"action":"react","reason":"贴表情回应"}',
+            '{"target_msg_id":"702","emoji_id":"76"}',
+            '{"action":"silent","reason":"反馈足够"}',
+        )
+        await case.wait_saved(second.msg_id)
+        await case.message(702, f"[CQ:reply,id={second.msg_id}]改好了")
+        assert (await case.peer.next_reaction())["params"]["message_id"] == "702"
+        assert (await case.decision(702))["outcome"] == "GATE_REACT"
+        assert "reply_to_bot" in repr(case.providers.requests[-3]["messages"])
+        await case.peer.expect_no_send()
+
+
+async def test_preset_explicit_trigger_has_required_reply_but_model_route_can_veto(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(
+        tmp_path,
+        bot_id,
+        store,
+        use_preset=True,
+        debounce={"normal_seconds": 0.12, "mention_seconds": 0.08, "max_wait_seconds": 0.12},
+    ) as case:
+        case.providers.plan(
+            "chat", "<|act:silent|>", "<|act:silent|>", "听到了", "这里", "<|act:silent|>"
+        )
+        await case.message(711, "ANYA 你在吗")
+        first_reply = await case.peer.next_send()
+        assert _texts(first_reply.segments) == ["我在。"]
+        decision = await case.decision(711)
+        first = await case.json(f"/api/traces/{decision['trace_id']}")
+        steps = {step["stage"]: step for step in first["steps"]}
+        assert steps["L1a_rule_gate"]["detail"]["forced_reply"] is True
+        assert steps["L1b_model_gate"]["status"] == "skipped"
+        assert steps["postprocess"]["detail"]["forced_reply_retried"] is True
+        assert steps["postprocess"]["detail"]["forced_reply_fallback"] is True
+        assert "上一次没有给出可发送的正文" in first["request_context"]["reminder"]
+        assert [request["model"] for request in case.providers.requests] == ["chat", "chat"]
+        assert "必须输出群聊回复正文" in case.providers.requests[0]["messages"][-1]["content"]
+
+        for msg_id, text, reply in (
+            (712, "安雅看看", "听到了"),
+            (713, f"[CQ:at,qq={_SELF_ID}]看看这条", "这里"),
+        ):
+            await case.message(msg_id, text)
+            assert _texts((await case.peer.next_send()).segments) == [reply]
+            assert "L1a:forced_trigger" in (await case.decision(msg_id))["decision_branch"]
+
+        case.providers.plan("gate", '{"action":"pass","reason":"话题相关"}', "invalid JSON")
+        await case.message(714, "tanya 的画真漂亮")
+        veto = await case.decision(714)
+        assert veto["outcome"] == "VETOED" and "L1a:model_gate" in veto["decision_branch"]
+        assert "可以仅输出" in case.providers.requests[-1]["messages"][-1]["content"]
+        await case.peer.expect_no_send()
+
+        await case.message(715, "继续聊那幅画")
+        rejected = await case.decision(715)
+        assert rejected["outcome"] == "GATE_SILENT"
+        trace = await case.json(f"/api/traces/{rejected['trace_id']}")
+        gate = next(item for item in trace["steps"] if item["stage"] == "L1b_model_gate")
+        assert gate["detail"]["rounds"][0]["error_type"] == "invalid_json"
+        await case.peer.expect_no_send()
+
+        case.providers.plan("chat", "先回答点名的问题")
+        await case.message(716, "Anya 听我说")
+        await case.message(717, f"[CQ:reply,id={first_reply.msg_id}]跟着引用一句")
+        assert _texts((await case.peer.next_send()).segments) == ["先回答点名的问题"]
+        assert "L1a:forced_trigger" in (await case.decision(716))["decision_branch"]
+
+
+async def test_preset_reset_records_only_the_confirmed_bubbles(
+    tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
+) -> None:
+    async with _replay(tmp_path, bot_id, store, use_preset=True) as case:
+        case.providers.plan("chat", "发出的第一句\n等待的第二句")
+        await case.message(721, "Anya 看一下")
+        first = await case.peer.next_send()
+        assert _texts(first.segments) == ["发出的第一句"]
+        await case.wait_saved(first.msg_id)
+        await case.json(f"/api/bots/{bot_id}/groups/{_GROUP}/context/reset", method="POST", json={})
+        decision = await case.decision(721)
+        trace = await case.json(f"/api/traces/{decision['trace_id']}")
+        dispatch = next(step for step in trace["steps"] if step["stage"] == "dispatch")
+        assert dispatch["detail"]["planned_bubbles"] == 2
+        assert dispatch["detail"]["message_ids"] == [str(first.msg_id)]
+        assert dispatch["detail"]["sent_preview"] == "发出的第一句"
+        assert dispatch["detail"]["reason"] == "context_reset"
+        await case.peer.expect_no_send()

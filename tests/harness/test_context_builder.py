@@ -5,7 +5,7 @@ import pytest
 from kairos.config import BotProfile
 from kairos.harness.compactor import estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, format_relative_time
-from kairos.harness.postprocess import process_llm_output
+from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
 from kairos.models import (
     ActionType,
     ContextSummary,
@@ -436,3 +436,29 @@ def test_reminder_and_structure_remain_bounded_by_token_budget(profile: BotProfi
     assert request[-1].content.endswith("</system-reminder>")
     assert profile.instruction_reminder not in request[-1].content
     assert "<system-reminder>" not in messages[0].content
+
+
+def test_split_reply_bubbles_handles_delimiters_paragraphs_code_and_caps() -> None:
+    assert split_reply_bubbles("  ") == []
+    assert split_reply_bubbles("第一句 || 第二句 || ") == ["第一句", "第二句"]
+    assert split_reply_bubbles("第一段\n\n第二段") == ["第一段", "第二段"]
+    code = "看看这个：\n\n```sh\nbuild || exit 1\n\nrun\n```"
+    assert split_reply_bubbles(code) == [code]
+    payload = '{\n  "value": "one || two"\n\n}'
+    assert split_reply_bubbles(payload) == [payload]
+    assert split_reply_bubbles("1 || 2 || 3 || 4") == ["1", "2", "3\n4"]
+    strict_payload = "command: a || b\n\nbody: |\n  line 1\n\n  ||\n  line 2"
+    assert split_reply_bubbles(strict_payload, strict=True) == [strict_payload]
+    assert split_reply_bubbles("第一句\n||\n第二句", strict=True) == ["第一句", "第二句"]
+    recent = ["较早的回复", "第一句", "第二句", "第三句"]
+    repeat = process_llm_output("第一句 || 第二句 || 第三句", recent)
+    assert repeat.repeated_dropped and repeat.max_similarity == 1.0
+
+
+@pytest.mark.parametrize(
+    ("style", "hint"), [("companion", "用 || 分隔"), ("strict", "用 || 单独一行分隔")]
+)
+def test_context_always_includes_split_hint(profile: BotProfile, style, hint: str) -> None:
+    profile.prompt_style = style
+    messages = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
+    assert hint in messages[0].content

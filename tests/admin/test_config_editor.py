@@ -1,187 +1,146 @@
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
-import yaml
 
-from kairos.admin.config_editor import BotConfigEditor
-from kairos.config import GlobalConfig, PostgresConfig
-from kairos.telemetry.log_buffer import redact_payload
+from kairos.admin.config_editor import ConfigConflict, YamlConfigFile
+from kairos.config import ConfigSyntaxError, load_bot_profile, load_global_config
 
-_YAML = """# profile heading
-nickname: original # keep inline
-self_id: 10000001
-persona_prompt: | # keep persona header
-  hello # this belongs to the instruction
-  world
-llm:
+_YAML = """# configuration heading
+postgres:
+  dsn: postgresql://unused
+llm_models:
   chat:
     provider: openai
-    model: old-model # model note
+    model: old-model # model comment
     api_key: "${KAIROS_TEST_ADMIN_KEY}" # keep placeholder
-  worker: {provider: openai, model: worker-model, api_key: literal-api-secret}
-gate: # gate heading
-  # default gate note
-compaction:
-memory:
-debounce:
-rate_limit:
-stale_check:
-allowed_groups:
-- 10001 # group note
-- 10002
-debug_groups: []
+bot:
+  preset: anya
+  self_id: 10000001
+  allowed_groups: [10002]
+  anya:
+    persona_prompt: | # persona comment
+      大家好
+      我是安雅
+  strict:
+    instruction_reminder: 核对格式
 # end of file
 """
 
 
 @pytest.fixture
-def editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[BotConfigEditor, Path]:
-    path = tmp_path / "1.yaml"
-    monkeypatch.setenv("KAIROS_TEST_ADMIN_KEY", "expanded-api-secret")
+def editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[YamlConfigFile, Path]:
+    path = tmp_path / "config.yaml"
+    monkeypatch.setenv("KAIROS_TEST_ADMIN_KEY", "expanded-test-key")
     path.write_text(_YAML, encoding="utf-8")
     path.chmod(0o640)
-    config = GlobalConfig(postgres=PostgresConfig(dsn="postgresql://test"))
-    return BotConfigEditor(tmp_path, config), path
+    return YamlConfigFile(path), path
 
 
-def test_safe_view_returns_only_public_fields_and_placeholder(editor) -> None:
-    tool, _ = editor
-    view = tool.read_safe("1")
-    assert view["llm"]["chat"]["api_key"] == "${KAIROS_TEST_ADMIN_KEY}"
-    assert view["llm"]["worker"]["api_key"] == "***"
-    assert view["gate"] == {}
-    assert "self_id" not in view
-    assert "literal-api-secret" not in repr(view)
-    assert "expanded-api-secret" not in repr(view)
-
-
-def test_update_preserves_comments_empty_heads_and_file_permissions(editor) -> None:
+def test_save_keeps_exact_yaml_and_file_permissions(editor: tuple[YamlConfigFile, Path]) -> None:
     tool, path = editor
-    view = tool.update_safe(
-        "1",
-        {
-            "nickname": "林小满",
-            "persona_prompt": "new persona\nwith two lines",
-            "gate": {"timeout_seconds": 2.0},
-            "compaction": {"trigger_tokens": 4096, "target_summary_tokens": 1024},
-            "allowed_groups": [10003],
-            "llm": {"chat": {"model": "updated-model"}, "worker": {"max_tokens": 300}},
-        },
-    )
-    source = path.read_text(encoding="utf-8")
-    for comment in (
-        "# profile heading",
-        "# keep inline",
-        "# keep persona header",
-        "# model note",
-        "# keep placeholder",
-        "# gate heading",
-        "# default gate note",
-        "# group note",
-        "# end of file",
-    ):
-        assert comment in source
-    for block in (
-        "gate: # gate heading",
-        "compaction:",
-        "memory:",
-        "debounce:",
-        "rate_limit:",
-        "stale_check:",
-    ):
-        assert f"\n{block}\n" in source
-    raw = yaml.safe_load(source)
-    assert raw["llm"]["worker"]["api_key"] == "literal-api-secret"
-    assert raw["llm"]["chat"]["api_key"] == "${KAIROS_TEST_ADMIN_KEY}"
-    assert "expanded-api-secret" not in source
-    assert view["compaction"]["target_summary_tokens"] == 1024
-    assert view["llm"]["worker"]["max_tokens"] == 300
-    assert view["allowed_groups"] == [10003]
+    source, revision = tool.read()
+    assert (source, revision) == (_YAML, sha256(_YAML.encode()).hexdigest())
+
+    updated = source.replace("old-model", "updated-model").replace("preset: anya", "preset: strict")
+    new_revision = tool.save(updated, revision)
+    assert tool.read() == (updated, new_revision)
+    assert new_revision == sha256(updated.encode()).hexdigest()
+    assert path.read_bytes() == updated.encode()
     assert path.stat().st_mode & 0o777 == 0o640
+    assert list(path.parent.iterdir()) == [path]
+
+    profile = load_bot_profile(load_global_config(path))
+    assert profile.prompt_style == "strict" and profile.instruction_reminder == "核对格式"
+    assert profile.llm["chat"].model == "updated-model"
+    assert profile.llm["chat"].api_key == "expanded-test-key"
+    assert "expanded-test-key" not in updated
+
+
+def test_same_source_is_a_noop(editor: tuple[YamlConfigFile, Path]) -> None:
+    tool, path = editor
+    source, revision = tool.read()
+    original = path.stat()
+
+    assert tool.save(source, revision) == revision
+    current = path.stat()
+    assert (current.st_ino, current.st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
+
+
+def test_stale_revision_preserves_the_external_edit(editor: tuple[YamlConfigFile, Path]) -> None:
+    tool, path = editor
+    source, revision = tool.read()
+    external = source.replace("old-model", "external-model")
+    path.write_text(external, encoding="utf-8")
+
+    with pytest.raises(ConfigConflict):
+        tool.save(source.replace("old-model", "editor-model"), revision)
+    assert path.read_bytes() == external.encode()
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_syntax_diagnostic_includes_source_location(editor: tuple[YamlConfigFile, Path]) -> None:
+    tool, path = editor
+    _, revision = tool.read()
+    with pytest.raises(ConfigSyntaxError) as error:
+        tool.save("postgres: {dsn: broken\nbot: [", revision)
+    assert error.value.line is not None and error.value.line > 0
+    assert error.value.column is not None and error.value.column > 0
+    assert path.read_text(encoding="utf-8") == _YAML
 
 
 @pytest.mark.parametrize(
-    "patch",
+    "invalid",
     [
-        {"bot_id": "2"},
-        {"self_id": 5},
-        {"gate": {"enabled": True}},
-        {"debounce": {"mention_seconds": -1}},
-        {"llm": {"chat": {"api_key": "overwrite-secret"}}},
-        {"llm": {"chat": {"base_url": "https://account:secret@host.example"}}},
-        {"llm": {"unknown": {"model": "unused"}}},
-        {"persona_prompt": {"api_key": "hidden"}},
+        _YAML.replace("preset: anya", "preset: missing"),
+        _YAML.replace("persona_prompt:", "chat_model_key: missing\n    persona_prompt:"),
+        _YAML.replace("provider: openai", "provider: unsupported"),
+        _YAML.replace("KAIROS_TEST_ADMIN_KEY", "KAIROS_TEST_UNSET_EDITOR_KEY"),
+        _YAML + "logging: {level: INOF}\n",
+        _YAML + "admin_ui: {enabled: true, host: localhost}\n",
+        _YAML.replace(
+            "    persona_prompt:", "    reply_split: {enabled: false}\n    persona_prompt:"
+        ),
+        _YAML + "recursive: &repeat [*repeat]\n",
+        "#" * (256 * 1024 + 1),
+    ],
+    ids=[
+        "unknown-preset",
+        "missing-active-model",
+        "unknown-provider",
+        "missing-environment-variable",
+        "unknown-logging-level",
+        "invalid-admin-host",
+        "removed-split-settings",
+        "recursive-alias",
+        "oversized-yaml",
     ],
 )
-def test_invalid_patch_leaves_original_bytes_and_no_temp_files(editor, patch) -> None:
+def test_invalid_yaml_leaves_original_file_untouched(
+    editor: tuple[YamlConfigFile, Path], invalid: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tool, path = editor
+    monkeypatch.delenv("KAIROS_TEST_UNSET_EDITOR_KEY", raising=False)
     before = path.read_bytes()
-    with pytest.raises(ValueError) as err:
-        tool.update_safe("1", patch)
-    assert "secret" not in str(err.value)
+    _, revision = tool.read()
+
+    with pytest.raises(ValueError) as error:
+        tool.save(invalid, revision)
+    assert "expanded-test-key" not in str(error.value)
     assert path.read_bytes() == before
     assert list(path.parent.iterdir()) == [path]
 
 
-def test_path_traversal_and_symlink_are_rejected(editor) -> None:
+def test_rejects_symlink_to_another_file(editor: tuple[YamlConfigFile, Path]) -> None:
     tool, path = editor
-    (path.parent / "2.yaml").symlink_to(path)
-    (path.parent / "3_strict.yaml").write_text(_YAML, encoding="utf-8")
-    assert tool.list_bot_ids() == ["1"]
-    for bad in ("..", "../1", "1.yaml", "１", "2"):
-        with pytest.raises(ValueError):
-            tool.read_safe(bad)
-        with pytest.raises(ValueError):
-            tool.update_safe(bad, {"nickname": "escaped"})
-    assert path.read_text(encoding="utf-8") == _YAML
+    source, revision = tool.read()
+    link = path.parent / "other.yaml"
+    link.symlink_to(path)
+    linked = YamlConfigFile(link)
 
-
-def test_preview_resolves_environment_without_writing_file(editor, monkeypatch) -> None:
-    tool, path = editor
-    monkeypatch.setenv("KAIROS_TEST_ADMIN_OTHER", "unrelated-credential")
-    draft = {"instruction_reminder": "private ${KAIROS_TEST_ADMIN_OTHER}", "prompt_style": "strict"}
-    profile = tool.build_preview_profile("1", draft)
-    assert profile.prompt_style == "strict"
-    assert profile.instruction_reminder == "private unrelated-credential"
-    assert (
-        redact_payload(profile.instruction_reminder, secrets=tool.preview_secrets("1", draft))
-        == "private [REDACTED]"
-    )
-    assert path.read_text(encoding="utf-8") == _YAML
-
-
-def test_alias_edit_cannot_accidentally_modify_other_fields(editor) -> None:
-    tool, path = editor
-    source = _YAML.replace("debug_groups: []", "debug_groups: *groups").replace(
-        "allowed_groups:\n", "allowed_groups: &groups\n"
-    )
-    path.write_text(source, encoding="utf-8")
-    with pytest.raises(ValueError):
-        tool.update_safe("1", {"debug_groups": [99999]})
-    assert path.read_text(encoding="utf-8") == source
-
-
-def test_empty_patch_is_a_noop_and_additions_keep_indentation(editor) -> None:
-    tool, path = editor
-    source = _YAML.rstrip() + "\n"
-    source = source.replace("\nstale_check:\n", "\n") + "stale_check:"
-    path.write_text(source, encoding="utf-8")
-    tool.update_safe(
-        "1", {"gate": {}, "stale_check": {"reply_max_delta": 7}, "prompt_style": "strict"}
-    )
-    final = path.read_text(encoding="utf-8")
-    assert "\ngate: # gate heading\n  # default gate note\n" in final
-    assert "\nstale_check:\n  reply_max_delta: 7\n" in final
-    assert yaml.safe_load(final)["prompt_style"] == "strict"
-
-
-def test_updates_preserve_flow_comments_and_support_small_float(editor) -> None:
-    tool, path = editor
-    source = _YAML.replace(
-        "gate: # gate heading\n  # default gate note",
-        "gate: { timeout_seconds: 2, # flow comment\n}",
-    )
-    path.write_text(source, encoding="utf-8")
-    info = tool.update_safe("1", {"gate": {"energy_recover_per_min": 1e-7}})
-    assert info["gate"]["energy_recover_per_min"] == 1e-7
-    assert "# flow comment" in path.read_text(encoding="utf-8")
+    with pytest.raises(OSError):
+        linked.read()
+    with pytest.raises(OSError):
+        linked.save(source.replace("old-model", "updated-model"), revision)
+    assert link.is_symlink()
+    assert tool.read() == (source, revision)

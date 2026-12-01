@@ -3,11 +3,20 @@
 import asyncio
 import json
 from collections.abc import Sequence
+from datetime import datetime, timedelta
 
 import asyncpg
 
 from kairos.config import PostgresConfig
-from kairos.models import AuditRecord, ContextSummary, MemoryNote, NormalizedMessage, UserImpression
+from kairos.models import (
+    AuditRecord,
+    ContextSummary,
+    InspirationItem,
+    InspirationStatus,
+    MemoryNote,
+    NormalizedMessage,
+    UserImpression,
+)
 
 _INSERT_MESSAGE = """
     INSERT INTO group_messages (
@@ -27,6 +36,30 @@ _SELECT_RECENT_MESSAGES = """
     LIMIT $3
 """
 
+_SELECT_RECENT_MESSAGES_AFTER_RESET = """
+    WITH anchor AS (
+        SELECT id FROM group_messages
+        WHERE bot_id = $1 AND group_id = $2 AND msg_id = $4
+    )
+    SELECT bot_id, group_id, msg_id, sender_qq, sender_alias, content,
+           reply_to_msg_id, is_bot, created_at
+    FROM group_messages
+    WHERE bot_id = $1 AND group_id = $2
+      AND ($5::timestamptz IS NULL OR COALESCE(id > (SELECT id FROM anchor), created_at > $5))
+    ORDER BY id DESC
+    LIMIT $3
+"""
+
+_SELECT_RESET_ANCHOR = """
+    SELECT msg_id, (
+        SELECT max(created_at) FROM group_messages WHERE bot_id = $1 AND group_id = $2
+    ) AS latest_source_at
+    FROM group_messages
+    WHERE bot_id = $1 AND group_id = $2
+    ORDER BY id DESC
+    LIMIT 1
+"""
+
 _INSERT_AUDIT_LOG = """
     INSERT INTO decision_audit_logs (
         bot_id, group_id, context_snapshot, gate_output, main_vetoed, final_reply,
@@ -38,19 +71,51 @@ _INSERT_AUDIT_LOG = """
 _INSERT_SUMMARY = """
     INSERT INTO context_summaries (
         bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
-        token_estimate, created_at
+        token_estimate, created_at, uses_receipt_order
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    SELECT $1::text, $2::bigint, $3::text, $4::text, $5::timestamptz, $6::integer, $7::timestamptz,
+           $8::boolean
+    WHERE NOT EXISTS (
+        SELECT 1 FROM context_summaries
+        WHERE bot_id = $1 AND group_id = $2 AND summary_text = '' AND created_at >= $7
+    )
     ON CONFLICT (bot_id, group_id, covered_until_msg_id) DO NOTHING
 """
 
+_INSERT_RESET_SUMMARY = """
+    INSERT INTO context_summaries (
+        bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
+        token_estimate, created_at, uses_receipt_order
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    ON CONFLICT (bot_id, group_id, covered_until_msg_id) DO UPDATE
+    SET summary_text = '', token_estimate = 0,
+        covered_until_at = EXCLUDED.covered_until_at, created_at = EXCLUDED.created_at,
+        uses_receipt_order = EXCLUDED.uses_receipt_order
+    WHERE EXCLUDED.created_at >= context_summaries.created_at
+"""
+
 _SELECT_RECENT_SUMMARIES = """
+    WITH latest_reset AS (
+        SELECT * FROM context_summaries
+        WHERE bot_id = $1 AND group_id = $2 AND summary_text = ''
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+    ), recent AS (
+        SELECT * FROM context_summaries
+        WHERE bot_id = $1 AND group_id = $2 AND summary_text <> ''
+          AND created_at > COALESCE((SELECT created_at FROM latest_reset), '-infinity')
+        ORDER BY covered_until_at DESC, id DESC
+        LIMIT $3
+    )
     SELECT bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
-           token_estimate, created_at
-    FROM context_summaries
-    WHERE bot_id = $1 AND group_id = $2
+           token_estimate, created_at, uses_receipt_order
+    FROM (
+        SELECT * FROM recent
+        UNION ALL
+        SELECT * FROM latest_reset
+    ) AS history
     ORDER BY covered_until_at DESC, id DESC
-    LIMIT $3
 """
 
 _UPSERT_IMPRESSION = """
@@ -114,8 +179,69 @@ _RECALL_NOTES = """
 """
 
 
+_INSERT_INSPIRATION = """
+    INSERT INTO inspiration_queue (
+        bot_id, source, external_id, summary, inner_thought, url, media_relpath,
+        score, topics, status, created_at, expires_at
+    )
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    ON CONFLICT (bot_id, source, external_id) DO NOTHING
+"""
+
+_RECALL_INSPIRATIONS = """
+    SELECT * FROM inspiration_queue
+    WHERE bot_id = $1 AND status = 'latent' AND expires_at > statement_timestamp()
+      AND topics && $2::text[]
+    ORDER BY score DESC, created_at DESC, id DESC
+    LIMIT $3
+"""
+
+_PICK_INSPIRATION = """
+    SELECT * FROM inspiration_queue
+    WHERE bot_id = $1 AND status = 'latent' AND expires_at > statement_timestamp()
+      AND score >= $2
+    ORDER BY score DESC, created_at DESC, id DESC
+    LIMIT 1
+"""
+
+_MARK_INSPIRATION = """
+    UPDATE inspiration_queue SET status = $3
+    WHERE bot_id = $1 AND id = $2 AND status = 'latent'
+      AND (
+          ($3 IN ('shared', 'mentioned') AND expires_at > statement_timestamp())
+          OR ($3 = 'expired' AND expires_at <= statement_timestamp())
+      )
+    RETURNING id
+"""
+
+_EXPIRE_INSPIRATIONS = """
+    WITH purged AS (
+        DELETE FROM inspiration_queue
+        WHERE bot_id = $1 AND expires_at <= statement_timestamp() - INTERVAL '7 days'
+        RETURNING id
+    ), expired AS (
+        UPDATE inspiration_queue SET status = 'expired'
+        WHERE bot_id = $1 AND status = 'latent'
+          AND expires_at <= statement_timestamp()
+          AND expires_at > statement_timestamp() - INTERVAL '7 days'
+        RETURNING id
+    )
+    SELECT (SELECT count(*) FROM expired) + (SELECT count(*) FROM purged)
+"""
+
+
+_LOCK_PROACTIVE_SHARE = "SELECT pg_advisory_xact_lock(hashtextextended($1::text, $2::bigint))"
+
+_COUNT_PROACTIVE_SHARES = """
+    SELECT count(*) FILTER (WHERE created_at >= $4) AS daily_count, max(created_at) AS latest
+    FROM decision_audit_logs
+    WHERE bot_id = $1 AND group_id = $2
+      AND stale_action = 'PROACTIVE_SHARE_RESERVATION' AND created_at >= $3
+"""
+
+
 class PgStore:
-    """Implement MessageStore, SummaryStore and MemoryStore with one pool."""
+    """Persist messages, context, group memories, and inspirations with one pool."""
 
     def __init__(self, config: PostgresConfig) -> None:
         self._config = config
@@ -163,25 +289,48 @@ class PgStore:
     ) -> list[NormalizedMessage]:
         """Restore individual arrivals in chronological order for session warmup."""
         rows = await self._connected_pool().fetch(_SELECT_RECENT_MESSAGES, bot_id, group_id, limit)
-        return [
-            NormalizedMessage(
-                bot_id=row["bot_id"],
-                group_id=row["group_id"],
-                msg_id=row["msg_id"],
-                last_msg_id=row["msg_id"],
-                sender_qq=row["sender_qq"],
-                sender_alias=row["sender_alias"],
-                content=row["content"],
-                reply_to_msg_id=row["reply_to_msg_id"],
-                is_bot=row["is_bot"],
-                is_at_bot=False,
-                is_reply_to_bot=False,
-                is_peer_bot=False,
-                created_at=row["created_at"],
-                latest_at=row["created_at"],
-            )
-            for row in reversed(rows)
-        ]
+        return _restored_messages(rows)
+
+    async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary:
+        """Anchor on the last saved receipt after the caller has paused this group's writes."""
+        if watermark.summary_text:
+            raise ValueError("Only an empty reset marker can be resolved")
+        anchor = await self._connected_pool().fetchrow(
+            _SELECT_RESET_ANCHOR, watermark.bot_id, watermark.group_id
+        )
+        if anchor is None:
+            return watermark.model_copy(update={"uses_receipt_order": False})
+        return watermark.model_copy(
+            update={
+                "covered_until_msg_id": anchor["msg_id"],
+                "covered_until_at": max(watermark.covered_until_at, anchor["latest_source_at"]),
+                "uses_receipt_order": True,
+            }
+        )
+
+    async def load_recent_messages_after_reset(
+        self, bot_id: str, group_id: int, watermark: ContextSummary | None = None, limit: int = 40
+    ) -> list[NormalizedMessage]:
+        """Restore receipt order, applying a persisted reset boundary when supplied."""
+        if watermark is not None and (
+            watermark.bot_id != bot_id or watermark.group_id != group_id or watermark.summary_text
+        ):
+            raise ValueError("A reset marker for the requested group is required")
+        if limit <= 0:
+            return []
+        rows = await self._connected_pool().fetch(
+            _SELECT_RECENT_MESSAGES_AFTER_RESET,
+            bot_id,
+            group_id,
+            limit,
+            (
+                watermark.covered_until_msg_id
+                if watermark is not None and watermark.uses_receipt_order
+                else None
+            ),
+            watermark.covered_until_at if watermark is not None else None,
+        )
+        return _restored_messages(rows)
 
     async def save_audit_log(self, record: AuditRecord) -> None:
         await self._connected_pool().execute(
@@ -203,7 +352,7 @@ class PgStore:
 
     async def save_summary(self, summary: ContextSummary) -> None:
         await self._connected_pool().execute(
-            _INSERT_SUMMARY,
+            _INSERT_SUMMARY if summary.summary_text else _INSERT_RESET_SUMMARY,
             summary.bot_id,
             summary.group_id,
             summary.summary_text,
@@ -211,6 +360,7 @@ class PgStore:
             summary.covered_until_at,
             summary.token_estimate,
             summary.created_at,
+            summary.uses_receipt_order,
         )
 
     async def load_recent_summaries(
@@ -273,6 +423,101 @@ class PgStore:
         )
         return [MemoryNote.model_validate(dict(row)) for row in rows]
 
+    async def save_inspirations(self, items: Sequence[InspirationItem]) -> None:
+        if not items:
+            return
+        await self._connected_pool().executemany(
+            _INSERT_INSPIRATION,
+            [
+                (
+                    item.bot_id,
+                    item.source,
+                    item.external_id,
+                    item.summary,
+                    item.inner_thought,
+                    item.url,
+                    item.media_relpath,
+                    item.score,
+                    list(
+                        dict.fromkeys(
+                            topic.strip().casefold() for topic in item.topics if topic.strip()
+                        )
+                    ),
+                    item.status.value,
+                    item.created_at,
+                    item.expires_at,
+                )
+                for item in items
+            ],
+        )
+
+    async def recall_latent_inspirations(
+        self, bot_id: str, topics: Sequence[str], limit: int = 5
+    ) -> list[InspirationItem]:
+        normalized = list(
+            dict.fromkeys(topic.strip().casefold() for topic in topics if topic.strip())
+        )
+        if limit <= 0 or not normalized:
+            return []
+        rows = await self._connected_pool().fetch(_RECALL_INSPIRATIONS, bot_id, normalized, limit)
+        return [InspirationItem.model_validate(dict(row)) for row in rows]
+
+    async def pick_shareable_inspiration(
+        self, bot_id: str, min_score: float = 8.5
+    ) -> InspirationItem | None:
+        row = await self._connected_pool().fetchrow(_PICK_INSPIRATION, bot_id, min_score)
+        return InspirationItem.model_validate(dict(row)) if row is not None else None
+
+    async def mark_inspiration_status(
+        self, bot_id: str, inspiration_id: int, status: InspirationStatus
+    ) -> bool:
+        updated = await self._connected_pool().fetchval(
+            _MARK_INSPIRATION, bot_id, inspiration_id, status.value
+        )
+        return updated is not None
+
+    async def expire_inspirations(self, bot_id: str) -> int:
+        return int(await self._connected_pool().fetchval(_EXPIRE_INSPIRATIONS, bot_id))
+
+    async def reserve_proactive_share(
+        self,
+        bot_id: str,
+        group_id: int,
+        *,
+        day_start: datetime,
+        at: datetime,
+        daily_limit: int,
+        min_gap: timedelta,
+    ) -> bool:
+        if daily_limit <= 0:
+            return False
+        gap_start = at - min_gap
+        async with self._connected_pool().acquire() as connection, connection.transaction():
+            await connection.execute(_LOCK_PROACTIVE_SHARE, bot_id, group_id)
+            counts = await connection.fetchrow(
+                _COUNT_PROACTIVE_SHARES, bot_id, group_id, min(day_start, gap_start), day_start
+            )
+            latest = counts["latest"]
+            if counts["daily_count"] >= daily_limit or (latest is not None and latest >= gap_start):
+                return False
+            await connection.execute(
+                _INSERT_AUDIT_LOG,
+                bot_id,
+                group_id,
+                "[]",
+                "{}",
+                False,
+                None,
+                "PROACTIVE_SHARE_RESERVATION",
+                0,
+                None,
+                at,
+                None,
+                None,
+                None,
+            )
+            return True
+
     async def health_check(self) -> bool:
         pool = self._pool
         if pool is None:
@@ -282,3 +527,25 @@ class PgStore:
             return result == 1
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
             return False
+
+
+def _restored_messages(rows: Sequence[asyncpg.Record]) -> list[NormalizedMessage]:
+    return [
+        NormalizedMessage(
+            bot_id=row["bot_id"],
+            group_id=row["group_id"],
+            msg_id=row["msg_id"],
+            last_msg_id=row["msg_id"],
+            sender_qq=row["sender_qq"],
+            sender_alias=row["sender_alias"],
+            content=row["content"],
+            reply_to_msg_id=row["reply_to_msg_id"],
+            is_bot=row["is_bot"],
+            is_at_bot=False,
+            is_reply_to_bot=False,
+            is_peer_bot=False,
+            created_at=row["created_at"],
+            latest_at=row["created_at"],
+        )
+        for row in reversed(rows)
+    ]

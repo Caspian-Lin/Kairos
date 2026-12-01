@@ -19,9 +19,18 @@ from alembic.config import Config
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from kairos.config import PostgresConfig
+from kairos.config import BotProfile, PostgresConfig
 from kairos.memory.pg_store import PgStore
-from kairos.models import AuditRecord, ContextSummary, MemoryNote, NormalizedMessage, UserImpression
+from kairos.models import (
+    AuditRecord,
+    ContextSummary,
+    InspirationItem,
+    InspirationStatus,
+    MemoryNote,
+    NormalizedMessage,
+    UserImpression,
+)
+from kairos.runtime.group_session import GroupSession
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _MOCK_DSN = "postgresql://example.invalid/kairos"
@@ -300,6 +309,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     assert "ON decision_audit_logs (bot_id, group_id, created_at DESC)" in upgrade_sql
     assert "CREATE EXTENSION IF NOT EXISTS pg_trgm" in upgrade_sql
     assert "CREATE TABLE context_summaries" in upgrade_sql
+    assert "ADD COLUMN uses_receipt_order BOOLEAN DEFAULT false NOT NULL" in upgrade_sql
     assert "CREATE TABLE user_impressions" in upgrade_sql
     assert "CREATE TABLE memory_notes" in upgrade_sql
     assert "USING gin (summary_text gin_trgm_ops)" in upgrade_sql
@@ -314,6 +324,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     assert "DROP INDEX idx_group_messages_bot_group_ts" in downgrade_sql
     assert "DROP TABLE group_messages" in downgrade_sql
     assert "ALTER TABLE decision_audit_logs DROP COLUMN action_type" in downgrade_sql
+    assert "ALTER TABLE context_summaries DROP COLUMN uses_receipt_order" in downgrade_sql
     assert "DROP TABLE context_summaries" in downgrade_sql
     assert "DROP TABLE user_impressions" in downgrade_sql
     assert "DROP TABLE memory_notes" in downgrade_sql
@@ -544,3 +555,312 @@ async def test_real_postgres_m2_upgrade_and_downgrade() -> None:
             await connection.execute(sa.schema.DropSchema(schema, cascade=True))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.pg
+async def test_real_postgres_m3_inspiration_queue_and_reset_watermark() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+    bot_id = f"m3_{uuid4().hex}"
+    other_bot = f"{bot_id}_other"
+    now = datetime.now(UTC)
+    first = InspirationItem(
+        bot_id=bot_id,
+        source="rss",
+        external_id="1",
+        summary="Old railway station",
+        score=9.5,
+        topics=[" Architecture ", "architecture", "railway"],
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    second = first.model_copy(update={"external_id": "2", "score": 9.0})
+    expired = first.model_copy(
+        update={"external_id": "3", "expires_at": now - timedelta(minutes=1)}
+    )
+    out_of_retention = first.model_copy(
+        update={"external_id": "4", "expires_at": now - timedelta(days=8)}
+    )
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            await store.save_inspirations(
+                [
+                    first,
+                    second,
+                    expired,
+                    out_of_retention,
+                    first.model_copy(update={"bot_id": other_bot}),
+                ]
+            )
+            await store.save_inspirations([first.model_copy(update={"summary": "Duplicate"})])
+            recalled = await store.recall_latent_inspirations(bot_id, [" ARCHITECTURE "])
+            assert [item.external_id for item in recalled] == ["1", "2"]
+            assert recalled[0].topics == ["architecture", "railway"]
+            assert recalled[0].summary == first.summary
+            assert await store.recall_latent_inspirations(bot_id, ["landscape"]) == []
+            best = await store.pick_shareable_inspiration(bot_id, 9.5)
+            assert best == recalled[0] and best.id is not None
+            assert not await store.mark_inspiration_status(
+                other_bot, best.id, InspirationStatus.SHARED
+            )
+            assert await store.mark_inspiration_status(bot_id, best.id, InspirationStatus.MENTIONED)
+            assert not await store.mark_inspiration_status(
+                bot_id, best.id, InspirationStatus.SHARED
+            )
+            assert await store.pick_shareable_inspiration(bot_id, 9.5) is None
+            assert await store.expire_inspirations(bot_id) == 2
+            states = dict(
+                await observer.fetch(
+                    "SELECT external_id, status FROM inspiration_queue WHERE bot_id = $1", bot_id
+                )
+            )
+            assert states == {"1": "mentioned", "2": "latent", "3": "expired"}
+
+            summary = _summary(bot_id, at=now)
+            marker = summary.model_copy(
+                update={
+                    "summary_text": "",
+                    "token_estimate": 0,
+                    "created_at": now + timedelta(seconds=2),
+                }
+            )
+            await store.save_summary(summary)
+            await store.save_summary(marker)
+            await store.save_summary(_summary(bot_id, "late_old", at=now + timedelta(seconds=1)))
+            assert await store.load_recent_summaries(bot_id, 200) == [marker]
+            fresh = _summary(bot_id, "fresh", at=now + timedelta(seconds=3))
+            await store.save_summary(fresh)
+            assert await store.load_recent_summaries(bot_id, 200) == [marker, fresh]
+        finally:
+            await observer.execute(
+                "DELETE FROM inspiration_queue WHERE bot_id = ANY($1::text[])", [bot_id, other_bot]
+            )
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_proactive_share_quota_serializes_and_survives_new_pool() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+    bot_id = f"m3_quota_{uuid4().hex}"
+    config = PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=4)
+    store, next_store = PgStore(config), PgStore(config)
+    first_day = datetime(2026, 12, 1, tzinfo=UTC)
+    next_day = first_day + timedelta(days=1)
+
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        for instance in (store, next_store):
+            await instance.connect()
+            resources.push_async_callback(instance.close)
+        try:
+            reservations = await asyncio.gather(
+                *(
+                    instance.reserve_proactive_share(
+                        bot_id,
+                        200,
+                        day_start=first_day,
+                        at=next_day - timedelta(minutes=30),
+                        daily_limit=1,
+                        min_gap=timedelta(hours=2),
+                    )
+                    for instance in (store, next_store)
+                )
+            )
+            assert sorted(reservations) == [False, True]
+            assert not await next_store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(minutes=30),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert await next_store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(hours=3),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert not await store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(hours=9),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert await store.reserve_proactive_share(
+                bot_id,
+                201,
+                day_start=next_day,
+                at=next_day + timedelta(hours=9),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+        finally:
+            await observer.execute("DELETE FROM decision_audit_logs WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_disagree() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_reset_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("first", bot_id=bot_id, created_at=_NOW + timedelta(seconds=3))
+    old_reply = _message(
+        "old_reply", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=750_000)
+    ).model_copy(update={"is_bot": True})
+    new = _message("new", bot_id=bot_id, created_at=_NOW)
+    following = _message("following", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            await store.save_message(first)
+            await store.save_message(old_reply)
+            cold = GroupSession(profile, 200)
+            cold.warmup(await store.load_recent_messages_after_reset(bot_id, 200))
+
+            async def save_marker(candidate: ContextSummary) -> ContextSummary:
+                resolved = await store.resolve_reset_watermark(candidate)
+                await store.save_summary(resolved)
+                return resolved
+
+            marker = await cold.reset_context_durably(save_marker)
+            assert marker.uses_receipt_order
+            assert marker.covered_until_msg_id == old_reply.msg_id
+            assert marker.covered_until_at == first.created_at
+
+            await store.save_message(new)
+            await store.save_message(following)
+            # The fallback time is later than both arrivals, so receiving both proves
+            # that the stored reset anchor is used and applied before the history limit.
+            rows = await store.load_recent_messages_after_reset(bot_id, 200, marker, limit=2)
+            assert rows == [new, following]
+            restored = GroupSession(profile, 200)
+            restored.warmup(rows, [marker], history_after_reset=True)
+            assert [message.last_msg_id for message in restored.buffer] == [following.msg_id]
+            assert len(restored.buffer) == 1 and restored.buffer[-1].msg_id == new.msg_id
+
+            summary = _summary(bot_id, "covered", at=marker.created_at + timedelta(seconds=1))
+            await store.save_summary(summary)
+            assert await store.load_recent_summaries(bot_id, 200, limit=1) == [marker, summary]
+
+            unknown = marker.model_copy(
+                update={"covered_until_msg_id": "missing", "covered_until_at": _NOW}
+            )
+            assert await store.load_recent_messages_after_reset(bot_id, 200, unknown, limit=1) == [
+                following
+            ]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_reset_resolves_latest_unique_receipt_after_duplicate() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_retry_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("a", bot_id=bot_id, created_at=_NOW + timedelta(seconds=2))
+    second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=500_000))
+    repeated = first.model_copy(update={"content": "retry"})
+    fresh = _message("c", bot_id=bot_id, created_at=_NOW)
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            for message in (first, second, repeated, second.model_copy(update={"group_id": 201})):
+                await store.save_message(message)
+
+            session = GroupSession(profile, 200)
+            session.warmup([first, second, repeated])
+
+            async def save_marker(candidate: ContextSummary) -> ContextSummary:
+                assert candidate.covered_until_msg_id == repeated.msg_id
+                resolved = await store.resolve_reset_watermark(candidate)
+                await store.save_summary(resolved)
+                return resolved
+
+            marker = await session.reset_context_durably(save_marker)
+            assert marker.uses_receipt_order
+            assert marker.covered_until_msg_id == second.msg_id
+            assert marker.covered_until_at == first.created_at
+            assert await store.load_recent_summaries(bot_id, 200) == [marker]
+
+            await store.save_message(fresh)
+            restored = await store.load_recent_messages_after_reset(bot_id, 200, marker)
+            assert restored == [fresh]
+            cold = GroupSession(profile, 200)
+            cold.warmup(restored, [marker], history_after_reset=True)
+            assert list(cold.buffer) == [fresh]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_receipt() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_auto_reset_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("a", bot_id=bot_id)
+    second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
+    repeated = first.model_copy(update={"content": "retry"})
+    fresh = _message("c", bot_id=bot_id, created_at=_NOW + timedelta(seconds=2))
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            for message in (first, second, repeated):
+                await store.save_message(message)
+
+            session = GroupSession(profile, 200)
+            session.warmup([first, second, repeated])
+            marker = session.reset_context()
+            assert marker is not None
+            assert not marker.uses_receipt_order
+            assert marker.covered_until_msg_id == first.msg_id
+            await store.save_summary(marker)
+            (restored_marker,) = await store.load_recent_summaries(bot_id, 200)
+            assert restored_marker == marker
+
+            await store.save_message(fresh)
+            restored = await store.load_recent_messages_after_reset(bot_id, 200, restored_marker)
+            assert restored == [fresh]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)

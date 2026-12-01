@@ -1,18 +1,16 @@
 # Kairos（知时）
 
-Kairos 在一个 Python 进程内托管 1–3 个 QQ Bot，通过 OneBot v11 反向 WebSocket 接收群消息。它使用 PostgreSQL 保存群消息和决策审计，并按每个 Bot 的模型配置生成回复。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。M2.1 增加 64k→16k 压缩、按需工具 Schema、流水线追踪与本地 Admin 管理台。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
+Kairos 通过 OneBot v11 反向 WebSocket 接入一个 QQ Bot，提供 Anya 和严格测试 Bot 两种预设。它使用 PostgreSQL 保存群消息和决策审计。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。Stage 1-C（M3）加入作息状态机、隔离工具调用、异步 RSS 和生图、Bot 工作区，以及 Admin 上下文运维。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
 
 ## 在 WSL2 本地运行
 
-在 WSL2 的 Linux 文件系统中检出仓库，例如 `~/Lab/Kairos`。**请勿放在 `/mnt/c` 等 Windows 挂载目录下。** 准备 Python 3.12 或更高版本、`uv`、原生 PostgreSQL 16 或更高版本、`xvfb` 和 `xauth`。首次启动时，在仓库根目录准备环境和配置副本。
+在 WSL2 的 Linux 文件系统中检出仓库，例如 `~/Lab/Kairos`。**请勿放在 `/mnt/c` 等 Windows 挂载目录下。** 准备 Python 3.12 或更高版本、`uv`、原生 PostgreSQL 16 或更高版本、`xvfb` 和 `xauth`。首次启动时，在仓库根目录准备环境和配置目录。
 
 ```sh
 uv sync --dev
 test -e .env || cp .env.sample .env
 chmod 600 .env
-test -e config/global.yaml || cp config/global.example.yaml config/global.yaml
-mkdir -p config/bots
-test -e config/bots/1.yaml || cp config/examples/bots/1.yaml config/bots/1.yaml
+mkdir -p config
 ```
 
 ### PostgreSQL
@@ -35,50 +33,46 @@ uv run --env-file .env alembic current
 
 ### 配置和启动
 
-用 [.env.sample](.env.sample) 设置本地 `.env`，填写 PostgreSQL 连接串、NapCat 反向 WebSocket 令牌、模型 API 密钥和要启用的 Bot ID。数据库密码中的 URL 保留字符需要编码。`.env` 由 Git 忽略。
+在 `.env` 中设置 PostgreSQL 连接串、NapCat 反向 WebSocket 令牌和模型 API 密钥。数据库密码中的 URL 保留字符需要编码。`.env` 由 Git 忽略。 [.env 模板](.env.sample)
 
-`config/bots` 中每个 Bot 的文件名为数字，`1.yaml` 对应 Bot ID `1`。在 `.env` 中设置 `KAIROS_ENABLED_BOTS=1,2` 即可启用以下两份配置。QQ 号、显示名、群白名单和回复模型 `llm.chat` 都写在各自的 YAML 里。两个 Bot 可以引用不同的 `.env` 密钥。
-
-```yaml
-# config/bots/1.yaml
-self_id: 10000000000000001
-nickname: 林小满
-persona_prompt: 我是林小满，喜欢聊做饭和游戏。
-llm:
-  chat:
-    provider: google_ai_studio
-    api_format: gemini_generate_content
-    model: gemini-3.5-flash-lite
-    api_key: "${GEMINI_API_KEY}"
-    thinking_level: minimal
-allowed_groups:
-  - 123456789
-  - 234567890
-debug_groups:
-  - 123456789
-```
+首次启动时，将下面的内容保存为 `config/global.yaml`，填入 NapCat 登录的实际 QQ 号和测试群号。空的 `allowed_groups` 列表允许接入所有群。`bot.preset` 选择 `anya` 或 `strict`，分别沿用 Bot ID `1` 和 `2`。两种预设共享账号和模型配置，历史消息、记忆和工作区按 Bot ID 隔离。
 
 ```yaml
-# config/bots/2.yaml
-self_id: 10000000000000002
-nickname: 陈阿呆
-persona_prompt: 我是陈阿呆，喜欢聊电脑和电影。
-llm:
-  chat:
-    provider: openai
-    api_format: openai_responses
-    model: gpt-4o-mini
-    api_key: "${BOT_2_OPENAI_API_KEY}"
-allowed_groups:
-  - 345678901
-  - 456789012
+postgres:  # 群消息和决策日志的数据库设置。
+  dsn: "${KAIROS_PG_DSN}"  # PostgreSQL 连接串。
+onebot_ws:  # NapCat 反向 WebSocket 设置。
+  access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"  # 与 NapCat 客户端的令牌一致。
+llm_models:  # 以名称定义模型槽，供不同阶段引用。
+  chat:  # L2 主模型槽。
+    provider: google_ai_studio  # 从 Google AI Studio 获取模型服务。
+    api_format: gemini_generate_content  # 使用 Gemini GenerateContent 协议。
+    model: gemini-3.5-flash-lite  # 服务商的模型标识。
+    api_key: "${GEMINI_API_KEY}"  # 从 .env 读取 API 密钥。
+    thinking_level: minimal  # 可选 minimal、low、medium、high，须由模型支持。
+  gate:  # L1-b 门控模型槽，L1-c 默认复用。
+    provider: google_ai_studio  # 门控可选择独立的模型服务商。
+    api_format: gemini_generate_content  # 须与服务商匹配。
+    model: gemini-3.5-flash-lite  # 门控模型标识。
+    api_key: "${GEMINI_API_KEY}"  # 从 .env 读取 API 密钥。
+    thinking_level: minimal  # 门控优先使用低延迟的思考级别。
+bot:  # 账号、群白名单和当前预设。
+  preset: anya  # anya 运行群聊伙伴，strict 运行严格测试 Bot。
+  self_id: 10000000000000001  # 替换为 NapCat 登录的实际 QQ 号。
+  allowed_groups: [123456789]  # 替换为实际测试群号。
+  anya:  # Anya 的行为覆盖项。
+    trigger_names: [Anya, 安雅]  # 触发词命中后直达 L2，英文忽略大小写。
+    gate_model_key: gate  # 引用 llm_models 下的模型槽名称。
+    gate:  # 普通群消息的门控设置。
+      timeout_seconds: 6.0  # 单次请求的总时限，单位秒。
+      fail_open: false  # 门控失败时 false 沉默，true 放行。
+      decision_prompt: 话题无关时沉默。适合简短反馈时贴表情。感兴趣或对方明确回应我时放行。  # 门控判定标准。
 ```
 
-把示例 `self_id` 换成 NapCat 登录的实际 QQ 号，每个启用的 Bot 使用不同的 QQ 号。实际群号填入该 Bot 的 `allowed_groups`，每群一项。空列表表示允许所有群，首次联调请填写测试群。更改启用名单或 YAML 后重启 Kairos。
+`bot.anya` 和 `bot.strict` 可分别覆盖对应预设的行为字段。更改 `bot` 或 `llm_models` 后，可在管理台保存并热重载。连接、日志、Admin 监听设置和 `.env` 在启动时加载。
 
-`provider` 选择默认地址和认证方式，`api_format` 选择请求和响应格式。OpenCode Go 可按同一个 API Key 选择不同格式，`model` 填 Go API 的模型 ID。各预设的 YAML 写法见 [Bot 配置示例](config/examples/bots/1.yaml)。
+`provider` 选择默认地址和认证方式，`api_format` 选择请求和响应格式。OpenCode Go 可按同一个 API Key 选择不同格式，`model` 填 Go API 的模型 ID。
 
-每个模型可配置 `max_tokens`、`max_concurrency`、`max_retries`、`timeout_connect` 和 `timeout_read`。兼容代理的 `base_url` 写到 API 版本，例如 `https://your-provider.example/v1`。已有 `chat_model_key` 与全局 `llm_models` 的配置可继续加载。迁移时，把对应模型移到该 Bot 的 `llm.chat`，移除该 Bot 的 `chat_model_key`，并在所有 Bot 迁移后移除全局模型表。
+每个模型可配置 `max_tokens`、`max_concurrency`、`max_retries`、`timeout_connect` 和 `timeout_read`。兼容代理的 `base_url` 写到 API 版本，例如 `https://your-provider.example/v1`。`chat_model_key` 默认为 `chat`，不同用途可引用同一个槽。
 
 ```sh
 make dev
@@ -121,80 +115,47 @@ Kairos 的反向监听端口写在 `config/global.yaml` 的 `onebot_ws.port`，�
 }
 ```
 
-这条 WebSocket 连接的令牌取 `KAIROS_ONEBOT_ACCESS_TOKEN` 的值。在对应 Bot YAML 中填好 `self_id` 和 `allowed_groups`，将数字文件名加入 `.env` 的 `KAIROS_ENABLED_BOTS`，再运行 `make kairos`。启用连接后，在白名单群内 `@` Bot 验证收发。多个测试账号可连入同一 Kairos 地址。联调结束后停用新增连接，再按 Ctrl+C 清理本次启动的进程。
+这条 WebSocket 连接的令牌取 `KAIROS_ONEBOT_ACCESS_TOKEN` 的值。在 `config/global.yaml` 中填好 `bot.self_id` 和 `bot.allowed_groups`，再运行 `make kairos`。启用连接后，在白名单群内 `@` Bot 验证收发。联调结束后停用新增连接，再按 Ctrl+C 清理本次启动的进程。
 
-每次 NapCat 成功连接 Kairos 后，Bot 按北京时间向 `allowed_groups` 中的第一个群发送「早上好」「中午好」或「晚上好」。群友在白名单群内戳到这个 Bot 时，Bot 会在原群回复 `QAQ`。两种状态消息直接通过 OneBot 发送。
+NapCat 连接 Kairos 后，Kairos 会查询 QQ 账号的在线状态。在线时，Bot 按北京时间向 `allowed_groups` 中的第一个群发送「早上好」「中午好」或「晚上好」。出现 `onebot_qq_offline` 时，在 NapCat WebUI 重启 NapCat 并重新登录 QQ。群友在白名单群内戳到这个 Bot 时，Bot 会在原群回复 `QAQ`。 [本机 NapCat WebUI](http://127.0.0.1:6099/webui/)
 
-### 聊天触发、上下文与调试
+### 群消息处理流水线
 
-白名单群里的直接 `@`、引用 Bot 聊天回复、或普通文本包含该 Bot 的 `nickname` 都能触发模型。名字匹配忽略大小写。短时间的多个触发会合并处理，群聊插话仍会进入上下文。可用 `trigger_mode: all_with_veto` 让普通群聊也进入门控和回复判断。
+允许接入的群消息先经过 L0 规范化、去重和防抖。每个 Bot 在每个群默认保留最近 40 个消息块，逐条收发消息进入 PostgreSQL。管理台的「消息流水线」可按群查看每次执行。
 
-每个 Bot 在每个群独立维护默认 40 个上下文消息块。首次收到消息时从 PostgreSQL 读取最近的原始消息，随后合并同一群友在 10 秒内的相邻连发，并淘汰窗口里最早的块。原始消息逐条保存，窗口大小由 Bot YAML 的 `ring_buffer_size` 控制。启用压缩后，历史摘要先进入系统提示，摘要覆盖范围之后的原始消息按时间续接，聊天输入按估算 token 数裁剪。
+1. **L1-a 规则门控**。真正的 QQ @ 或匹配 `trigger_names` 直接进入 L2。英文触发词忽略大小写，并按词边界匹配。仅引用 Bot 的消息进入 L1-b，供模型判断是否在回应。
+2. **L1-b 模型门控**。把近期群消息和 `gate.decision_prompt` 发给门控模型。输出一个 JSON 对象，`action` 取 `silent`、`react` 或 `pass`。请求超时、失败或 JSON 无效时，`gate.fail_open: false` 记录后沉默，`true` 放行。
+3. **L1-c 表情反馈**。模型从当前群的候选消息和支持的 QQ 表情中选择。Kairos 执行反馈后把目标、表情预览和回执交还 L1-b。每轮最多尝试三次反馈，之后模型决定放行或结束。
+4. **L2 主模型**。上下文包含本轮成功的表情反馈。最后一个用户轮次的 reminder 标记来源。L1-b 放行后允许输出 `<|act:silent|>`。L1-a 直达须给出正文，模型返回沉默或空文本时重试一次，再用短句兜底。
+5. **L3 和派发**。校验过期与回复引用。多行聊天正文会分气泡发送，最多三条，代码块和 JSON 保持完整。每条气泡都记录独立的 OneBot 回执。
 
-模型直接生成聊天正文，整条输出为 `<|act:silent|>` 时表示沉默。通过过期和重复检查后，Kairos 把正文作为一条消息发送并写入聊天历史。Gemini 在普通群和调试群统一使用配置里的 `thinking_level: minimal`。Gemini 和 OpenAI 兼容接口默认使用服务端的输出限制。Anthropic Messages 接口要求填写 `max_tokens`，适配器在未配置时填入 4096。
+`chat_model_key`、`gate_model_key` 和 `reaction_model_key` 引用 `config/global.yaml` 里的 `llm_models`。省略门控槽时优先使用 `gate`，其次使用主聊天槽。表情选择默认复用门控槽。管理台「Bot 配置」提供字段说明和合法选项。 [本地 Admin 管理台](#本地-admin-管理台)
 
-`debug_groups` 可逐行添加需要联调的白名单群号。主模型在调试群选择沉默时，Kairos 引用触发消息发送「这条触发成功但是模型选择沉默」。处理群消息出错时，各白名单群都能收到错误类型和可用的 HTTP 状态码。系统提示与聊天历史分开处理。
+`gate.timeout_seconds` 是 L1-b 或 L1-c 单次请求的总时限，默认 6 秒。普通群消息门控失败时按 `gate.fail_open` 处理，管理台会显示实际失败原因和兜底结果。
 
-### M2.1 可选配置
+支持视觉输入的模型可以读取 QQ 图片和表情包。门控读取触发消息的最后一张图，主模型最多读取上下文里最近四张图。图片保持比例缩到最长边 768 像素以内，以 JPEG 附在模型请求中。GIF 等动态图片取第一帧。纯文本模型继续收到 `[图片]` 或 `[表情]` 标记。图片引用保留在运行中的会话缓冲。 [Gemini 图片格式](https://ai.google.dev/gemini-api/docs/image-understanding#supported-formats)
 
-`gate`、`compaction`、`memory` 分别按 Bot 开启，默认均关闭。把下列字段加到该 Bot 的 YAML。示例复用现有 `llm.chat`，也可以在 `llm` 中新增不同的门控和后台模型槽，再把相应键写入 `gate_model_key`、`worker_model_key`。启用 `gate` 时必须配置 `gate_model_key`。后台生成摘要和提炼事件笔记使用 `worker_model_key`，已有记忆的召回可以独立启用。 [Bot 配置示例](config/examples/bots/1.yaml)
-
-```yaml
-trigger_mode: all_with_veto
-gate_model_key: chat
-worker_model_key: chat
-prompt_style: companion
-instruction_reminder: ""
-enabled_tools: []
-gate:
-  enabled: true
-  persona_card: 爱聊做饭，接得上话题才发言。
-  recent_messages_limit: 12
-  timeout_seconds: 1.5
-  fail_open: false
-  energy_max: 100.0
-  energy_recover_per_min: 5.0
-  energy_cost_reply: 25.0
-  energy_cost_react: 5.0
-compaction:
-  enabled: true
-  input_token_budget: 65536
-  trigger_tokens: 65536
-  target_summary_tokens: 16384
-  max_retries: 3
-  keep_recent_messages: 16
-  max_persisted_summaries: 3
-memory:
-  enabled: true
-  warm_trigger_messages: 6
-  max_notes_recalled: 5
-  max_impressions_recalled: 10
-  note_extract_interval_messages: 12
-```
-
-- `gate` 按群维护精力值，并把短人设卡（最多 200 字）、近期消息和线程板发给轻量模型。模型可以放行、沉默或贴表情。直接 `@` 或引用 Bot 回复可绕过精力值；有可用工具时，初筛仍可为直接提问选择工具。普通群聊的门控超时或输出无效时由 `fail_open` 决定是否放行。
-- 主模型可以回复、输出 `<|act:silent|>`，或用 `<|act:react:m123:76|>` 调用 NapCat 的 `set_msg_emoji_like`。贴表情的目标消息和表情 ID 记录在决策审计中。
-- `compaction` 默认在估算输入达到 65,536 Token 或旧消息即将被窗口淘汰时总结较早的对话，摘要须在 16,384 Token 以内。超长、空输出或请求错误会重试，默认最多尝试三次。全部失败时清空旧上下文与热摘要，并记录重置水位线供重启恢复。`input_token_budget` 最少为 512。仅配置旧预算字段的 Bot 继续使用原有压缩触发与输出参数。
-- `memory` 按消息量异步预热群友画像和相关事件笔记。主聊天流程直接读取进程内的有界热缓存。画像、笔记和摘要均按 Bot 与群隔离，事件笔记用关键词和 `pg_trgm` 召回。
-- `prompt_style: strict` 强调格式和指令遵循。`instruction_reminder` 最多 500 字，随本轮最后一个 user turn 发送。`enabled_tools` 可填写应用注册的工具名，完整 Schema 仅随门控选中的请求发送。使用同一 QQ 账号测试两种人设时，可复制严格配置示例为 `config/bots/2.yaml`，每次只启用一个 ID。 [严格配置示例](config/examples/bots/2_strict_tester.yaml)
+作息、精力限制、后台记忆与活动、自动摘要和技能调用在两套运行预设中暂时冻结。依然可以通过管理台手动压缩或重置上下文。已持久化摘要可用于恢复旧会话。 [本地 Admin 管理台](#本地-admin-管理台)
 
 ### 本地 Admin 管理台
 
 Admin 默认关闭。启用时，在 `config/global.yaml` 中填写以下配置，并在本机 `.env` 中设置 `KAIROS_ADMIN_ACCESS_TOKEN`。
 
 ```yaml
-admin_ui:
-  enabled: true
-  host: 127.0.0.1
-  port: 8081
-  access_token: "${KAIROS_ADMIN_ACCESS_TOKEN}"
-  log_buffer_size: 500
-  trace_buffer_size: 100
+admin_ui:  # 本机管理台设置。
+  enabled: true  # true 启用，false 关闭。
+  host: 127.0.0.1  # 管理台只监听本机。
+  port: 8081  # 浏览器访问端口。
+  access_token: "${KAIROS_ADMIN_ACCESS_TOKEN}"  # 从 .env 读取访问令牌。
+  log_buffer_size: 500  # 内存中保留的日志条数。
+  trace_buffer_size: 100  # 内存中保留的流水线记录数。
 ```
 
-运行 `make kairos` 后打开 [本机 Admin 管理台](http://127.0.0.1:8081/)。页面包含实时日志、Bot 配置、Context 预览、消息流水线和运行控制。配置了令牌时，浏览器用 Bearer 头向 API 验证。日志和追踪缓冲按容量淘汰，可在流水线详情中查看实际请求的分区 Context。请保留回环地址和令牌，配置视图只返回非敏感字段及密钥占位符或掩码。
+在本地终端运行 `make kairos` 后，打开输出中的 Admin 登录链接即可进入管理台。一次性链接在两分钟内有效，原标签页刷新后继续使用本次会话。普通 URL 可以手动输入配置的访问令牌。日志和追踪缓冲按容量淘汰，流水线详情显示实际请求的分区 Context。 [本机 Admin 管理台](http://127.0.0.1:8081/)
 
-在页面保存 Bot YAML 后点「热重载生效」，Kairos 会验证并重新装配 Bot，现有 NapCat 连接继续使用。Context 预览可直接使用未保存的草稿。全进程重启会排空并释放服务资源，再用当前进程参数和环境重新启动。更改 `.env` 后通过原启动入口重新启动 Kairos，以加载新环境。
+「运行控制」和「Context 预览」按群显示缓冲和估算 Token，并提供「手动压缩上下文」和「开全新上下文」。「实时日志」可筛选决策日志，再点「查看流程图」定位到同一次流水线。「沙箱工作区」展示按 Bot 隔离的画作、表情包、笔记和占用。修改 React 前端后，先运行 `npm --prefix web/admin ci`，再运行 `make admin-build` 生成内嵌静态资源。
+
+认证后可在「Bot 配置」直接编辑 `config/global.yaml` 原文。保存前会校验 YAML 和配置字段，语法错误会标出行列。保存成功后热重载 Bot 和模型，沿用当前 NapCat 连接。Context 预览使用已经生效的配置。全进程重启会排空并释放服务资源，再用当前进程参数和环境重新启动。更改 `.env` 后通过原启动入口重新启动 Kairos，以加载新环境。
 
 ## 测试和内存压测
 
@@ -204,12 +165,15 @@ uv run ruff format --check .
 uv run mypy src
 uv run pytest -q -rs
 uv run pytest tests/integration/test_e2e_pipeline.py
+uv run pytest tests/integration/test_m3_e2e.py
 uv run python scripts/bench_memory.py
 ```
 
 端到端回放用本地 WebSocket 模拟 NapCat，用本地 HTTP 模拟模型接口。M1 场景覆盖独立模型配置、角色分离、过期回复和双 Bot 防互刷。M2 场景覆盖初筛沉默、Gate 与主模型贴表情及回执、主模型 Veto、摘要重启恢复、慢查询期间使用热记忆、精力耗尽后直接 `@` 回复。
 
-内存压测开启门控、线程追踪、热记忆、滚动摘要和 Admin 日志与追踪缓冲，在 3 个 Bot、每个 10 个活跃群上回放 5,000 条消息。脚本检查缓冲区、线程表、摘要与热缓存容量，并要求 Kairos Core 的稳态 RSS 小于 180 MB。
+M3 的六项回放通过真实 WebSocket 和本地 HTTP 覆盖作息门控、工具闭环、RSS 和生图、快慢并行、Admin 上下文操作与决策日志、触发词和多气泡等。设置 `KAIROS_TEST_PG_DSN` 时，这些测试使用已迁移的独立数据库。 [M3 回放](tests/integration/test_m3_e2e.py) · [QQ 群聊验收清单](docs/M3_GROUP_TEST_CHECKLIST.md)
+
+内存压测在 3 个 Bot、30 个活跃群上回放超过 5,000 条消息，覆盖作息、工作区索引、工具调用、热记忆、滚动摘要以及决策日志与追踪缓冲。脚本检查各项容量，并要求 Kairos Core 的稳态 RSS 小于 180 MB。
 
 M2.1 验收覆盖 19 项本地协议回放，以及 Admin 鉴权、日志与追踪 SSE、安全配置写入、草稿 Context 预览和运行控制。绑定两颗逻辑 CPU、cgroup 内存上限设为 4 GiB 时，压测稳态 RSS 为 **74.02 MB**，保留 500 条日志和 100 条带上下文的流水线追踪。 [Admin 服务测试](tests/admin/test_admin_server.py) · [内存压测](scripts/bench_memory.py)
 
@@ -218,13 +182,14 @@ M2.1 验收覆盖 19 项本地协议回放，以及 Admin 鉴权、日志与追�
 ```sh
 KAIROS_PG_DSN="$KAIROS_TEST_PG_DSN" uv run alembic upgrade head
 KAIROS_TEST_PG_DSN="$KAIROS_TEST_PG_DSN" uv run pytest -m pg
+KAIROS_TEST_PG_DSN="$KAIROS_TEST_PG_DSN" uv run pytest tests/integration/test_m3_e2e.py
 ```
 
 ## 2C4G 部署检查清单
 
 - 在 `/opt/kairos` 检出代码并准备系统用户 `kairos`。由该用户在部署目录运行 `uv sync --no-dev`，生成 unit 使用的 `.venv`。
-- 将全局配置、Bot 配置和权限为 `0600` 的 `.env` 放在 `/opt/kairos`。确保系统用户可读取这些文件。启用服务前，以该用户在 `/opt/kairos` 加载 `.env` 并运行 `.venv/bin/alembic upgrade head`。
-- 给 PostgreSQL 加载内存配置片段，在部署机运行上述回放和 RSS 压测。将 OneBot 监听保留在同机回环接口，并核对每个 Bot 的群白名单。
+- 在 `/opt/kairos` 准备 `config/global.yaml` 和权限为 `0600` 的 `.env`，确保系统用户可读取这两个文件。启用服务前，以该用户在 `/opt/kairos` 加载 `.env` 并运行 `.venv/bin/alembic upgrade head`。
+- 给 PostgreSQL 加载内存配置片段，在部署机运行上述回放和 RSS 压测。将 OneBot 监听保留在同机回环接口，并核对 `bot.allowed_groups` 群白名单。
 - [kairos.service](deploy/kairos.service) 以 `kairos` 用户运行，将 Kairos Core 的 cgroup 内存上限设为 `256M`。安装 unit 后查看服务日志。
 
 ```sh

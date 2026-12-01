@@ -1,16 +1,17 @@
 """Typed runtime settings loaded from YAML."""
 
+import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 _ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-_NUMERIC_BOT_ID = re.compile(r"[0-9]+")
 
 type LLMProvider = Literal[
     "openai", "openai_compatible", "anthropic", "opencode_go", "google_ai_studio"
@@ -19,6 +20,7 @@ type LLMAPIFormat = Literal[
     "openai_chat_completions", "openai_responses", "anthropic_messages", "gemini_generate_content"
 ]
 type LLMThinkingLevel = Literal["minimal", "low", "medium", "high"]
+type BotPreset = Literal["anya", "strict"]
 
 _LLM_PRESETS: dict[LLMProvider, dict[LLMAPIFormat, str]] = {
     "openai": {
@@ -130,6 +132,13 @@ class LoggingConfig(_ConfigModel):
     level: str = "INFO"
     json_format: bool = False
 
+    @field_validator("level")
+    @classmethod
+    def validate_level(cls, value: str) -> str:
+        if value.upper() not in logging.getLevelNamesMapping():
+            raise ValueError("logging.level must be a standard Python log level")
+        return value
+
 
 class AdminUIConfig(_ConfigModel):
     enabled: bool = False
@@ -139,13 +148,11 @@ class AdminUIConfig(_ConfigModel):
     log_buffer_size: int = Field(default=500, ge=50, le=5000)
     trace_buffer_size: int = Field(default=100, ge=20, le=1000)
 
-
-class GlobalConfig(_ConfigModel):
-    postgres: PostgresConfig
-    onebot_ws: OneBotWSConfig = Field(default_factory=OneBotWSConfig)
-    llm_models: dict[str, LLMModelConfig] = Field(default_factory=dict)
-    logging: LoggingConfig = Field(default_factory=LoggingConfig)
-    admin_ui: AdminUIConfig = Field(default_factory=AdminUIConfig)
+    @model_validator(mode="after")
+    def validate_loopback(self) -> Self:
+        if self.enabled and self.host != "127.0.0.1":
+            raise ValueError("admin_ui.host must be 127.0.0.1 when enabled")
+        return self
 
 
 class DebounceConfig(_ConfigModel):
@@ -170,11 +177,21 @@ class StaleCheckConfig(_ConfigModel):
         return self
 
 
+_DEFAULT_GATE_DECISION_PROMPT = (
+    "话题完全无关或很不感兴趣时，选择 silent 保持沉默。\n"
+    "一句表情就能清楚回应时，选择 react。收到本轮反馈回执后，根据上下文决定继续反馈、放行或结束。\n"
+    "话题让我感兴趣，或对方明确回应了我之前的话，应当回复时，选择 pass。"
+)
+
+
 class GateConfig(_ConfigModel):
     enabled: bool = False
     persona_card: str = Field(default="", max_length=200)
+    decision_prompt: str = Field(
+        default=_DEFAULT_GATE_DECISION_PROMPT, min_length=1, max_length=4000
+    )
     recent_messages_limit: int = Field(default=12, gt=0)
-    timeout_seconds: float = Field(default=1.5, gt=0)
+    timeout_seconds: float = Field(default=6.0, gt=0)
     fail_open: bool = False
     energy_max: float = Field(default=100.0, gt=0)
     energy_recover_per_min: float = Field(default=5.0, ge=0)
@@ -211,37 +228,181 @@ class MemoryConfig(_ConfigModel):
     note_extract_interval_messages: int = Field(default=12, gt=0)
 
 
-class BotProfile(_ConfigModel):
-    bot_id: str = Field(min_length=1)
-    self_id: int
+type ClockHour = Annotated[int, Field(ge=0, le=23)]
+type NonNegativeMinutes = Annotated[int, Field(ge=0)]
+
+
+class ScheduleConfig(_ConfigModel):
+    enabled: bool = False
+    timezone: str = "Asia/Shanghai"
+    sleep_hours: tuple[ClockHour, ClockHour] = (1, 8)
+    browsing_interval_minutes: int = Field(default=45, gt=0)
+    wake_on_direct_address: bool = True
+
+    @field_validator("timezone")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("timezone must name an installed IANA time zone") from exc
+        return value
+
+
+class WorkspaceConfig(_ConfigModel):
+    enabled: bool = False
+    root_dir: str = Field(default="data/bots", min_length=1)
+    max_file_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    max_total_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
+    max_files: int = Field(default=500, gt=0)
+
+
+def _validate_activity_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        if url.scheme in {"http", "https"} and url.hostname and url.username is None:
+            return value
+    except ValueError:
+        pass
+    raise ValueError("URL must be an absolute HTTP(S) URL without embedded credentials")
+
+
+class ActivityConfig(_ConfigModel):
+    enabled: bool = False
+    rss_feeds: list[str] = Field(default_factory=list, repr=False)
+    max_daily_shares_per_group: int = Field(default=2, ge=0)
+    min_share_gap_hours: float = Field(default=4.0, ge=0)
+    quiet_window_minutes: tuple[NonNegativeMinutes, NonNegativeMinutes] = (15, 45)
+    min_interest_score: float = Field(default=8.5, ge=0, le=10)
+    default_ttl_hours: int = Field(default=8, gt=0)
+
+    @field_validator("rss_feeds")
+    @classmethod
+    def validate_feeds(cls, values: list[str]) -> list[str]:
+        return [_validate_activity_url(value) for value in values]
+
+    @model_validator(mode="after")
+    def validate_quiet_window(self) -> Self:
+        if self.quiet_window_minutes[0] > self.quiet_window_minutes[1]:
+            raise ValueError("quiet_window_minutes must be in ascending order")
+        return self
+
+
+class ImageGenConfig(_ConfigModel):
+    enabled: bool = False
+    provider: str = Field(default="openai_compatible", min_length=1)
+    base_url: str | None = Field(default=None, repr=False)
+    api_key: str = Field(default="", repr=False, exclude=True)
+    model: str = ""
+    cooldown_minutes: int = Field(default=60, ge=0)
+    timeout_seconds: float = Field(default=30.0, gt=0)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str | None) -> str | None:
+        if value is not None:
+            _validate_activity_url(value)
+            if urlsplit(value).query or urlsplit(value).fragment:
+                raise ValueError("base_url must omit query and fragment")
+        return value
+
+
+class BotBehaviorConfig(_ConfigModel):
     nickname: str
-    profile_type: Literal["social_companion", "utility_assistant"] = "social_companion"
+    trigger_names: list[str] = Field(default_factory=list)
     persona_prompt: str
-    prompt_style: Literal["companion", "strict"] = "companion"
     instruction_reminder: str = Field(default="", max_length=500)
     enabled_tools: list[str] = Field(default_factory=list)
-    llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
     chat_model_key: str = "chat"
     gate_model_key: str | None = None
+    reaction_model_key: str | None = None
     worker_model_key: str | None = None
-    # Legacy YAMLs can still opt into the original ambient-chat behavior.
     trigger_mode: Literal["mention_only", "all_with_veto"] | None = Field(default=None, repr=False)
-    allowed_groups: list[int] = Field(default_factory=list)
     debug_groups: list[int] = Field(default_factory=list)
     debounce: DebounceConfig = Field(default_factory=DebounceConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     stale_check: StaleCheckConfig = Field(default_factory=StaleCheckConfig)
+    poke_reply: str = Field(default="QAQ", max_length=80)
     ring_buffer_size: int = Field(default=40, gt=0)
     gate: GateConfig = Field(default_factory=GateConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
+    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    activity: ActivityConfig = Field(default_factory=ActivityConfig)
+    image_gen: ImageGenConfig = Field(default_factory=ImageGenConfig)
+
+    @field_validator("trigger_names", mode="after")
+    @classmethod
+    def clean_trigger_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in values:
+            item = raw.strip()
+            folded = item.casefold()
+            if item and folded not in seen:
+                seen.add(folded)
+                cleaned.append(item)
+        return cleaned
 
     @field_validator(
-        "debounce", "rate_limit", "stale_check", "gate", "compaction", "memory", mode="before"
+        "debounce",
+        "rate_limit",
+        "stale_check",
+        "gate",
+        "compaction",
+        "memory",
+        "schedule",
+        "workspace",
+        "activity",
+        "image_gen",
+        mode="before",
     )
     @classmethod
     def default_empty_block(cls, value: Any) -> Any:
         return {} if value is None else value
+
+
+class BotProfile(BotBehaviorConfig):
+    bot_id: str = Field(min_length=1)
+    self_id: int
+    preset: BotPreset | None = None
+    profile_type: Literal["social_companion", "utility_assistant"] = "social_companion"
+    prompt_style: Literal["companion", "strict"] = "companion"
+    llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
+    allowed_groups: list[int] = Field(default_factory=list)
+
+
+class AnyaPreset(BotBehaviorConfig):
+    nickname: str = "Anya"
+    trigger_names: list[str] = Field(default_factory=lambda: ["Anya", "安雅"])
+    persona_prompt: str = (
+        "你是 Anya（安雅），一个慢热随性的数字插画师。像普通群友一样接话，回复简短自然，说完就停。"
+    )
+
+
+class StrictPreset(BotBehaviorConfig):
+    nickname: str = "验收测试员"
+    trigger_names: list[str] = Field(default_factory=lambda: ["Anya", "安雅"])
+    persona_prompt: str = "仔细执行用户的测试请求，明确指出缺少的输入。"
+    instruction_reminder: str = "严格遵循用户指定的输出格式和约束，核对后再回复。"
+
+
+class BotConfig(_ConfigModel):
+    preset: BotPreset = "anya"
+    self_id: int = Field(gt=0, lt=2**63)
+    allowed_groups: list[Annotated[int, Field(gt=0, lt=2**63)]] = Field(default_factory=list)
+    anya: AnyaPreset = Field(default_factory=AnyaPreset)
+    strict: StrictPreset = Field(default_factory=StrictPreset)
+
+
+class GlobalConfig(_ConfigModel):
+    postgres: PostgresConfig
+    onebot_ws: OneBotWSConfig = Field(default_factory=OneBotWSConfig)
+    llm_models: dict[str, LLMModelConfig] = Field(default_factory=dict)
+    bot: BotConfig | None = None
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    admin_ui: AdminUIConfig = Field(default_factory=AdminUIConfig)
 
 
 def _expand_env(value: Any, path: Path) -> Any:
@@ -252,7 +413,10 @@ def _expand_env(value: Any, path: Path) -> Any:
             try:
                 return os.environ[name]
             except KeyError:
-                raise ValueError(f"{path}: missing environment variable {name}") from None
+                raise ConfigError(
+                    f"{path}: missing environment variable {name}",
+                    f"缺少环境变量 {name}。请在 .env 中设置该变量并重新启动 Kairos。",
+                ) from None
 
         return _ENV_PLACEHOLDER.sub(replace, value)
     if isinstance(value, dict):
@@ -262,29 +426,141 @@ def _expand_env(value: Any, path: Path) -> Any:
     return value
 
 
-def _load_config_file[Config: _ConfigModel](
-    path: Path, config_type: type[Config], *, bot_id: str | None = None
-) -> Config:
-    try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except yaml.MarkedYAMLError as exc:
-        mark = exc.problem_mark
-        location = f":{mark.line + 1}:{mark.column + 1}" if mark else ""
-        raise ValueError(f"{path}{location}: invalid YAML") from None
-    except yaml.YAMLError:
-        raise ValueError(f"{path}: invalid YAML") from None
+class ConfigError(ValueError):
+    def __init__(self, message: str, chinese_message: str) -> None:
+        super().__init__(message)
+        self.chinese_message = chinese_message
 
-    # Expand after YAML parsing so environment values remain literal scalars.
-    expanded = _expand_env(data, path)
-    if bot_id is not None and isinstance(expanded, dict):
-        if str(expanded.get("bot_id", bot_id)) != bot_id:
-            raise ValueError(f"{path}: bot_id must match the numeric filename ({bot_id})")
-        expanded["bot_id"] = bot_id
+
+class ConfigSyntaxError(ConfigError):
+    def __init__(self, path: Path, error: yaml.YAMLError) -> None:
+        mark = error.problem_mark if isinstance(error, yaml.MarkedYAMLError) else None
+        self.line = mark.line + 1 if mark else None
+        self.column = mark.column + 1 if mark else None
+        location = f":{self.line}:{self.column}" if mark else ""
+        detail = error.problem if isinstance(error, yaml.MarkedYAMLError) else None
+        match detail:
+            case "duplicate mapping key":
+                guidance = "同一层级有重复的字段。请合并或删除重复设置。"
+            case "too many YAML nodes after expanding aliases":
+                guidance = "YAML 引用展开后的内容过大。请减少锚点和别名。"
+            case _:
+                guidance = "请检查此处的缩进、冒号、引号、逗号和括号。"
+        super().__init__(
+            f"{path}{location}: invalid YAML" + (f" ({detail})" if detail else ""),
+            f"YAML 语法错误。{guidance}",
+        )
+
+
+class _ConfigLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor: str | None) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        seen = set()
+        for key, _value in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                identity = key.tag, key.value
+                if identity in seen:
+                    raise yaml.MarkedYAMLError(
+                        problem="duplicate mapping key", problem_mark=key.start_mark
+                    )
+                seen.add(identity)
+        return node
+
+    def construct_document(self, node: yaml.Node) -> Any:
+        # Count references before YAML merge processing copies any mapping entries.
+        pending = [node]
+        remaining = 65_535
+        while pending:
+            child = pending.pop()
+            if isinstance(child, yaml.MappingNode):
+                children = [item for pair in child.value for item in pair]
+            elif isinstance(child, yaml.SequenceNode):
+                children = child.value
+            else:
+                continue
+            remaining -= len(children)
+            if remaining < 0:
+                raise yaml.MarkedYAMLError(
+                    problem="too many YAML nodes after expanding aliases",
+                    problem_mark=node.start_mark,
+                )
+            pending.extend(children)
+        return super().construct_document(node)
+
+
+def _validation_hint(error: dict[str, Any]) -> str:
+    field = ".".join(map(str, error["loc"])) or "配置根节点"
+    kind = error["type"]
+    context = error.get("ctx", {})
+    bounds = {"gt": "大于", "ge": "大于或等于", "lt": "小于", "le": "小于或等于"}
+    expected_types = {
+        "string_type": "字符串",
+        "int_type": "整数",
+        "int_parsing": "整数",
+        "float_type": "数字",
+        "float_parsing": "数字",
+        "bool_type": "true 或 false",
+        "bool_parsing": "true 或 false",
+        "list_type": "列表",
+        "dict_type": "键值映射",
+        "model_type": "键值映射",
+    }
+    if kind == "missing":
+        hint = "缺少必填设置。"
+    elif kind == "extra_forbidden":
+        hint = "这个字段不受支持。请核对字段名和所在层级。"
+    elif kind == "literal_error":
+        choices = str(context.get("expected", "")).replace(" or ", " 或 ")
+        hint = f"请填写允许的值 {choices}。"
+    elif kind in expected_types:
+        hint = f"请填写{expected_types[kind]}。"
+    elif bound := next((key for key in bounds if key in context), None):
+        hint = f"数值须{bounds[bound]} {context[bound]}。"
+    elif kind in {"string_too_short", "string_too_long"}:
+        limit = context.get("min_length", context.get("max_length"))
+        label = "至少" if kind == "string_too_short" else "最多"
+        hint = f"字符串{label}包含 {limit} 个字符。"
+    elif kind == "value_error":
+        detail = str(error["msg"]).removeprefix("Value error, ")
+        if " is unsupported by " in detail:
+            field_value, provider = detail.split(" is unsupported by ", 1)
+            hint = f"服务商 {provider} 不支持 {field_value}。请核对服务商与协议的可用组合。"
+        elif detail == "openai_compatible requires base_url":
+            hint = "openai_compatible 模型必须填写 base_url。"
+        elif detail == "thinking_level requires gemini_generate_content":
+            hint = "thinking_level 仅用于 gemini_generate_content 协议。"
+        elif detail.startswith("base_url must"):
+            hint = "base_url 须填写完整 HTTP 或 HTTPS 地址。凭据填入 api_key。"
+        elif detail == "admin_ui.host must be 127.0.0.1 when enabled":
+            hint = "启用管理台时，admin_ui.host 须填写 127.0.0.1。"
+        elif detail == "logging.level must be a standard Python log level":
+            hint = "可选 NOTSET、DEBUG、INFO、WARNING（WARN）、ERROR、CRITICAL（FATAL）。"
+        else:
+            hint = f"设置不符合要求。{detail}"
+    else:
+        hint = f"设置不符合要求。{error['msg']}"
+    return f"{field}  {hint}"
+
+
+def parse_global_config(source: str, path: Path) -> GlobalConfig:
+    """Validate YAML text before starting, hot reloading, or saving it."""
     try:
-        return config_type.model_validate(expanded)
+        data = yaml.load(source, Loader=_ConfigLoader)
+        # Expand after YAML parsing so environment values remain literal scalars.
+        expanded = _expand_env(data, path)
+    except yaml.YAMLError as exc:
+        raise ConfigSyntaxError(path, exc) from None
+    except RecursionError:
+        raise ConfigError(
+            f"{path}: YAML aliases or mappings are nested too deeply",
+            "YAML 嵌套过深。请检查循环引用并减少锚点、别名和缩进层级。",
+        ) from None
+    try:
+        return GlobalConfig.model_validate(expanded)
     except ValidationError as exc:
         variables: set[str] = set()
-        for error in exc.errors(include_context=False, include_input=False, include_url=False):
+        errors = exc.errors(include_input=False, include_url=False)
+        for error in errors:
             value = data
             for part in error["loc"]:
                 if isinstance(value, dict):
@@ -297,50 +573,67 @@ def _load_config_file[Config: _ConfigModel](
             if isinstance(value, str):
                 variables.update(_ENV_PLACEHOLDER.findall(value))
         hint = f"\nCheck {', '.join(sorted(variables))} in .env." if variables else ""
-        raise ValueError(f"{path}: {exc}{hint}") from None
+        guidance = [_validation_hint(dict(error)) for error in errors]
+        if variables:
+            guidance.append(f"请同时检查 .env 中的 {', '.join(sorted(variables))}。")
+        raise ConfigError(f"{path}: {exc}{hint}", "\n".join(guidance)) from None
 
 
 def load_global_config(path: str | Path) -> GlobalConfig:
-    """Load the shared PostgreSQL, gateway, LLM and logging settings."""
-    return _load_config_file(Path(path), GlobalConfig)
+    """Read the infrastructure settings and Bot presets from one YAML file."""
+    path = Path(path)
+    return parse_global_config(path.read_text(encoding="utf-8"), path)
 
 
-def load_bot_profiles(
-    bots_dir: str | Path, global_config: GlobalConfig | None = None
-) -> list[BotProfile]:
-    """Load numeric Bot YAML files in KAIROS_ENABLED_BOTS order."""
-    selection = os.environ.get("KAIROS_ENABLED_BOTS", "").strip()
-    if not selection:
-        raise ValueError("Set KAIROS_ENABLED_BOTS in .env to the numeric Bot IDs to start")
-    bot_ids = [bot_id.strip() for bot_id in selection.split(",")]
-    if any(_NUMERIC_BOT_ID.fullmatch(bot_id) is None for bot_id in bot_ids):
-        raise ValueError("KAIROS_ENABLED_BOTS must be a comma-separated list of numeric Bot IDs")
-    if len(set(bot_ids)) != len(bot_ids):
-        raise ValueError("KAIROS_ENABLED_BOTS contains a duplicate Bot ID")
-
-    directory = Path(bots_dir)
-    if global_config is None:
-        global_config = load_global_config(directory.parent / "global.yaml")
-    profiles: list[BotProfile] = []
-    self_ids: set[int] = set()
-    for bot_id in bot_ids:
-        path = directory / f"{bot_id}.yaml"
-        if not path.is_file():
-            raise ValueError(f"{path}: missing profile selected by KAIROS_ENABLED_BOTS")
-        profile = _load_config_file(path, BotProfile, bot_id=bot_id)
-        if profile.self_id in self_ids:
-            raise ValueError(f"{path}: duplicate self_id {profile.self_id}")
-        if profile.gate.enabled and profile.gate_model_key is None:
-            raise ValueError(f"{path}: gate.enabled requires gate_model_key")
-        models = profile.llm or global_config.llm_models
-        for field, key in (
-            ("chat_model_key", profile.chat_model_key),
-            ("gate_model_key", profile.gate_model_key),
-            ("worker_model_key", profile.worker_model_key),
-        ):
-            if key is not None and key not in models:
-                location = "llm" if profile.llm else "llm or legacy global llm_models"
-                raise ValueError(f"{path}: unknown {field} {key!r} in {location}")
-        profiles.append(profile)
-        self_ids.add(profile.self_id)
-    return profiles
+def load_bot_profile(config: GlobalConfig) -> BotProfile:
+    """Resolve the selected preset against the shared account and model slots."""
+    bot = config.bot
+    if bot is None:
+        raise ConfigError(
+            "Set bot.self_id and bot.preset in the YAML configuration",
+            "缺少 bot 配置。请填入 NapCat 登录账号 bot.self_id 和预设 bot.preset。",
+        )
+    strict = bot.preset == "strict"
+    behavior = bot.strict if strict else bot.anya
+    section = f"bot.{bot.preset}"
+    default_gate_slot = "gate" if "gate" in config.llm_models else behavior.chat_model_key
+    gate_slot = (
+        behavior.gate_model_key if behavior.gate_model_key is not None else default_gate_slot
+    )
+    reaction_slot = (
+        behavior.reaction_model_key if behavior.reaction_model_key is not None else gate_slot
+    )
+    for field, key in (
+        ("chat_model_key", behavior.chat_model_key),
+        ("gate_model_key", gate_slot),
+        ("reaction_model_key", reaction_slot),
+        ("worker_model_key", behavior.worker_model_key),
+    ):
+        if key is not None and key not in config.llm_models:
+            raise ConfigError(
+                f"{section}.{field} references missing llm_models slot {key!r}",
+                f"{section}.{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",
+            )
+    # Keep the stored settings available while the preset uses the foreground pipeline.
+    settings = dict(behavior)
+    settings.update(
+        gate=behavior.gate.model_copy(update={"enabled": True}),
+        gate_model_key=gate_slot,
+        reaction_model_key=reaction_slot,
+        trigger_mode="all_with_veto",
+        enabled_tools=[],
+        schedule=behavior.schedule.model_copy(update={"enabled": False}),
+        memory=behavior.memory.model_copy(update={"enabled": False}),
+        activity=behavior.activity.model_copy(update={"enabled": False}),
+        image_gen=behavior.image_gen.model_copy(update={"enabled": False}),
+    )
+    return BotProfile(
+        **settings,
+        bot_id="2" if strict else "1",
+        self_id=bot.self_id,
+        preset=bot.preset,
+        profile_type="utility_assistant" if strict else "social_companion",
+        prompt_style="strict" if strict else "companion",
+        llm=config.llm_models,
+        allowed_groups=bot.allowed_groups,
+    )

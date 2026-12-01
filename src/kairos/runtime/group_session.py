@@ -13,8 +13,9 @@ import structlog
 from kairos.config import BotProfile
 from kairos.harness.normalizer import MessageNormalizer, UidAliasTable, coalesce_message
 from kairos.harness.thread_tracker import ThreadTracker
-from kairos.models import ContextSummary, NormalizedMessage, RawGroupEvent
+from kairos.models import BotFsmState, ContextSummary, NormalizedMessage, RawGroupEvent
 from kairos.protocols import ContextCompactor, GateHook
+from kairos.runtime.fsm import allows_reply_in_state
 
 _log = structlog.get_logger(__name__)
 
@@ -50,6 +51,9 @@ class GroupSession:
         self.summaries: list[ContextSummary] = []
         self.context_reset_at: datetime | None = None
         self.context_generation = 0
+        self._reset_watermark: ContextSummary | None = None
+        self._arrivals_during_reset: int | None = None
+        self._latest_receipt: tuple[datetime, str] | None = None
         self.energy = profile.gate.energy_max
         self._energy_updated_at = monotonic()
         self.buffer: deque[NormalizedMessage] = deque(maxlen=profile.ring_buffer_size)
@@ -60,7 +64,11 @@ class GroupSession:
         self.last_bot_reply_at: float | None = None
         self.consecutive_peer_bot_turns = 0
         self._normalizer = MessageNormalizer(
-            profile.bot_id, profile.self_id, self.alias_table, bot_name=profile.nickname
+            profile.bot_id,
+            profile.self_id,
+            self.alias_table,
+            bot_name=profile.nickname if profile.preset is None else "",
+            bot_names=profile.trigger_names,
         )
         self._pending: _PendingTrigger | None = None
         self._timer: TimerHandle | None = None
@@ -73,6 +81,7 @@ class GroupSession:
         summaries: Sequence[ContextSummary] = (),
         *,
         compactor: ContextCompactor | None = None,
+        history_after_reset: bool = False,
     ) -> None:
         """Rebuild a fresh session from persisted individual arrivals in time order."""
         scoped = [
@@ -83,7 +92,7 @@ class GroupSession:
             and not message.is_kairos_notice
         ]
         replay = scoped
-        if summaries and compactor is not None:
+        if summaries:
             scoped_summaries = [
                 summary
                 for summary in summaries
@@ -96,14 +105,37 @@ class GroupSession:
             )
             if marker is not None:
                 self.context_reset_at = marker.created_at
+                self._reset_watermark = marker
                 scoped_summaries = [
                     summary
                     for summary in scoped_summaries
-                    if summary is marker
-                    or (summary.summary_text and summary.created_at > marker.created_at)
+                    if summary.summary_text and summary.created_at > marker.created_at
                 ]
-            ordered, replay = compactor.merge_restored_context(scoped_summaries, scoped)
-            self.summaries = [summary for summary in ordered if summary.summary_text]
+                if not history_after_reset:
+                    # The store returns tied timestamps in arrival order.
+                    anchor = next(
+                        (
+                            index
+                            for index, message in enumerate(scoped)
+                            if message.last_msg_id == marker.covered_until_msg_id
+                        ),
+                        len(scoped),
+                    )
+                    anchor_matches_time = (
+                        anchor < len(scoped) and scoped[anchor].latest_at == marker.covered_until_at
+                    )
+                    replay = [
+                        message
+                        for index, message in enumerate(scoped)
+                        if message.latest_at > marker.covered_until_at
+                        or (
+                            anchor_matches_time
+                            and index > anchor
+                            and message.latest_at == marker.covered_until_at
+                        )
+                    ]
+            if compactor is not None:
+                self.summaries, replay = compactor.merge_restored_context(scoped_summaries, replay)
             # Covered messages still identify known speakers and earlier bot receipts.
             replay_ids = {message.msg_id for message in replay}
             for message in scoped:
@@ -116,13 +148,52 @@ class GroupSession:
             if not message.is_bot:
                 self.alias_table.restore_alias(message.sender_qq, message.sender_alias)
             self._append_message(message)
+        if scoped:
+            self._latest_receipt = (scoped[-1].latest_at, scoped[-1].last_msg_id)
 
     def reset_context(self, keep_latest: int = 0) -> ContextSummary | None:
         """Drop the failed context and return the cutoff for the durable replay."""
-        split = max(0, len(self.buffer) - max(0, keep_latest))
-        old, retained = list(self.buffer)[:split], list(self.buffer)[split:]
+        if self._arrivals_during_reset is not None:
+            # An in-flight manual reset owns the boundary until its write finishes.
+            return None
+        keep_latest = max(0, keep_latest)
+        split = max(0, len(self.buffer) - keep_latest)
+        old = list(self.buffer)[:split]
+        latest_receipt = self._latest_receipt if keep_latest == 0 else None
+        marker = (
+            self._make_reset_watermark(old, latest_receipt) if old or keep_latest == 0 else None
+        )
+        self._apply_context_reset(keep_latest, marker)
+        return marker
+
+    async def reset_context_durably(
+        self, save_watermark: Callable[[ContextSummary], Awaitable[ContextSummary | None]]
+    ) -> ContextSummary:
+        """Persist the reset before applying it, preserving arrivals during the write."""
+        if self._arrivals_during_reset is not None:
+            raise RuntimeError("Context reset already in progress")
+        marker = self._make_reset_watermark(list(self.buffer), self._latest_receipt)
+        self._arrivals_during_reset = 0
+        try:
+            persisted_marker = await save_watermark(marker)
+            marker = persisted_marker if persisted_marker is not None else marker
+            self._apply_context_reset(self._arrivals_during_reset, marker)
+        finally:
+            self._arrivals_during_reset = None
+        return marker
+
+    def snapshot_for_manual_compaction(
+        self,
+    ) -> tuple[list[NormalizedMessage], list[ContextSummary]]:
+        """Capture one view of the buffer and its summaries while holding pipeline_lock."""
+        return list(self.buffer), list(self.summaries)
+
+    def _apply_context_reset(self, keep_latest: int, marker: ContextSummary | None) -> None:
+        retained = list(self.buffer)[-keep_latest:] if keep_latest else []
         self.summaries.clear()
-        self.context_reset_at = now = datetime.now(UTC)
+        self.context_reset_at = marker.created_at if marker is not None else datetime.now(UTC)
+        if marker is not None:
+            self._reset_watermark = marker
         self.context_generation += 1
         self.llm_session_id = f"ses_{uuid4().hex}"
         self.buffer.clear()
@@ -136,17 +207,38 @@ class GroupSession:
         ):
             self._pending = None
             self._arm_timer()
-        if not old:
-            return None
-        tail = max(reversed(old), key=lambda message: message.latest_at)
+
+    def _make_reset_watermark(
+        self, old: list[NormalizedMessage], latest_receipt: tuple[datetime, str] | None
+    ) -> ContextSummary:
+        boundaries = [
+            (summary.covered_until_at, summary.covered_until_msg_id) for summary in self.summaries
+        ]
+        if self._reset_watermark is not None:
+            boundaries.append(
+                (self._reset_watermark.covered_until_at, self._reset_watermark.covered_until_msg_id)
+            )
+        boundaries.extend((message.latest_at, message.last_msg_id) for message in old)
+        covered_at, covered_id = max(
+            reversed(boundaries),
+            key=lambda boundary: boundary[0],
+            default=(datetime.min.replace(tzinfo=UTC), f"reset:{uuid4().hex}"),
+        )
+        # Timestamps can disagree with receipt order, such as after a bot reply
+        # with microseconds. Retain the latest time for a missing-anchor fallback.
+        if latest_receipt is not None:
+            covered_at = max(covered_at, latest_receipt[0])
+            covered_id = latest_receipt[1]
+        elif old:
+            covered_id = old[-1].last_msg_id
         return ContextSummary(
             bot_id=self.profile.bot_id,
             group_id=self.group_id,
             summary_text="",
-            covered_until_msg_id=tail.last_msg_id,
-            covered_until_at=tail.latest_at,
+            covered_until_msg_id=covered_id,
+            covered_until_at=covered_at,
             token_estimate=0,
-            created_at=now,
+            created_at=datetime.now(UTC),
         )
 
     def ingest_event(
@@ -190,10 +282,23 @@ class GroupSession:
         self.last_bot_reply_at = monotonic()
         return message
 
-    def evaluate_l1a_gate(self, latest_msg: NormalizedMessage, now_mono: float) -> tuple[bool, str]:
+    def evaluate_l1a_gate(
+        self,
+        latest_msg: NormalizedMessage,
+        now_mono: float,
+        *,
+        fsm_state: BotFsmState = BotFsmState.CHATTING,
+    ) -> tuple[bool, str]:
         """Apply group-level rules and count a peer turn on admission."""
         rate = self.profile.rate_limit
         addressed = latest_msg.addresses_bot
+        allowed, reason = allows_reply_in_state(
+            fsm_state,
+            addressed=addressed,
+            wake_on_direct_address=self.profile.schedule.wake_on_direct_address,
+        )
+        if not allowed:
+            return allowed, reason
         if self.profile.gate.enabled:
             self._recover_energy(now_mono)
             gate = self.profile.gate
@@ -239,14 +344,18 @@ class GroupSession:
         pending = self._pending
         first_at = pending.first_at if pending is not None else now
         deadline = min(now + debounce.normal_seconds, first_at + debounce.max_wait_seconds)
-        addressed = msg.addresses_bot
+        preset = self.profile.preset is not None
+        addressed = msg.is_direct_trigger if preset else msg.addresses_bot
         message = (buffered or msg) if addressed else msg
         if addressed:
             deadline = min(deadline, now + debounce.mention_seconds)
         if pending is not None:
-            if addressed or pending.message.addresses_bot or pending.deadline <= now:
+            pending_addressed = (
+                pending.message.is_direct_trigger if preset else pending.message.addresses_bot
+            )
+            if addressed or pending_addressed or pending.deadline <= now:
                 deadline = min(deadline, pending.deadline)
-            if pending.message.addresses_bot and not addressed:
+            if pending_addressed and not addressed:
                 message = pending.message
                 if buffered is not None and buffered.msg_id == message.msg_id:
                     message = buffered
@@ -270,13 +379,18 @@ class GroupSession:
             await gather(self._trigger_task, return_exceptions=True)
 
     def _append_message(self, incoming: NormalizedMessage) -> bool:
+        self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
         if self.thread_tracker is not None:
             self.thread_tracker.observe(incoming)
-        message, merged = coalesce_message(self.buffer, incoming)
+        # A database write can suspend a reset while the gateway keeps ingesting.
+        coalescible = self.buffer if self._arrivals_during_reset != 0 else ()
+        message, merged = coalesce_message(coalescible, incoming)
         if merged:
             self.buffer[-1] = message
         else:
             self.buffer.append(message)
+            if self._arrivals_during_reset is not None:
+                self._arrivals_during_reset += 1
         if incoming.is_bot:
             self.bot_msg_ids.append(incoming.msg_id)
         self.seq += 1

@@ -2,7 +2,7 @@ UV ?= uv
 DEV_ENV_FILE ?= .env
 SYSTEM_PYTHON ?= /usr/bin/python3
 
-.PHONY: dev kairos napcat napcat-start napcat-stop launcher
+.PHONY: dev kairos napcat napcat-start napcat-stop launcher admin-build admin-dev
 dev:
 	$(UV) run --env-file "$(DEV_ENV_FILE)" python scripts/dev.py
 
@@ -20,3 +20,9 @@ napcat-stop:
 
 launcher:
 	$(SYSTEM_PYTHON) scripts/launcher.py
+
+admin-build:
+	npm --prefix web/admin run build
+
+admin-dev:
+	npm --prefix web/admin run dev

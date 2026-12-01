@@ -4,4 +4,6 @@ __pycache__/
 .ruff_cache/
 .env
 config/global.yaml
+config/.kairos.lock
 config/bots/*.yaml
+web/admin/node_modules/

@@ -1,0 +1,262 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Eye, RefreshCw, Save } from "lucide-react";
+import { YamlEditError, type ApiClient } from "../api";
+import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
+import { YamlFieldReference } from "../components/YamlFieldReference";
+import type { ActiveBotConfig, ConfigYaml } from "../types";
+
+interface ConfigViewProps {
+  api: ApiClient;
+  authNonce: number;
+  visible: boolean;
+  onOpenPreview: () => void;
+  onError: (msg: string) => void;
+}
+
+const MODEL_ROLES = [
+  ["chat", "主模型"],
+  ["gate", "模型门控"],
+  ["reaction", "表情反馈"],
+] as const;
+
+interface EditorState extends ConfigYaml {
+  savedSource: string;
+  conflict: boolean;
+}
+
+export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: ConfigViewProps) {
+  const [config, setConfig] = useState<ActiveBotConfig | null>();
+  const [editor, setEditor] = useState<EditorState | null>(null);
+  const [reading, setReading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const yamlEditor = useRef<YamlEditorHandle>(null);
+  const dirty = editor !== null && editor.source !== editor.savedSource;
+  const diagnostic = editor?.diagnostic;
+  const busy = reading || saving;
+
+  const refresh = useCallback(async (signal?: AbortSignal) => {
+    const status = await api.getStatus(signal);
+    const active = status.bots[0];
+    const current = active ? await api.getBotConfig(active.bot_id, signal) : null;
+    if (!signal?.aborted) setConfig(current);
+  }, [api]);
+
+  const readYaml = useCallback(async (preserveEdits: boolean, signal?: AbortSignal) => {
+    setReading(true);
+    setFeedback(null);
+    try {
+      const file = await api.getConfigYaml(signal);
+      if (signal?.aborted) return;
+      setEditor((current) => {
+        if (preserveEdits && current && current.source !== current.savedSource) return current;
+        return { ...file, savedSource: file.source, conflict: false };
+      });
+    } catch (err) {
+      if (!signal?.aborted) setFeedback({ kind: "error", text: (err as Error).message });
+    } finally {
+      if (!signal?.aborted) setReading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const controller = new AbortController();
+    void readYaml(true, controller.signal);
+    void refresh(controller.signal).catch((err: Error) => {
+      if (!controller.signal.aborted) {
+        setConfig(null);
+        onError(err.message);
+      }
+    });
+    return () => controller.abort();
+  }, [authNonce, onError, readYaml, refresh, visible]);
+
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!editor || editor.conflict || busy) return;
+
+    setSaving(true);
+    setFeedback(null);
+    let saved = false;
+    try {
+      const { revision } = await api.saveConfigYaml(editor.source, editor.revision);
+      saved = true;
+      setEditor({ ...editor, revision, savedSource: editor.source, diagnostic: null });
+      await api.reloadProfiles();
+      setFeedback({ kind: "ok", text: "YAML 已保存，Bot 配置已热重载。" });
+      await refresh().catch((err: Error) => onError(err.message));
+    } catch (err) {
+      if (err instanceof YamlEditError) {
+        setEditor({ ...editor, diagnostic: err.diagnostic, conflict: err.conflict });
+      } else {
+        const prefix = saved ? "YAML 已保存，热重载失败。 " : "";
+        setFeedback({ kind: "error", text: prefix + (err as Error).message });
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const readFromDisk = () => {
+    if (dirty && !window.confirm("从磁盘读取会丢弃当前未保存的改动。继续读取？")) return;
+    void readYaml(false);
+  };
+
+  const jumpToDiagnostic = () => {
+    if (diagnostic?.line) yamlEditor.current?.jumpTo(diagnostic.line, diagnostic.column ?? 1);
+  };
+
+  return (
+    <section>
+      <div className="view-header">
+        <div>
+          <h1>Bot 配置</h1>
+          <p>
+            直接编辑 <code className="config-path">{config?.source ?? "config/global.yaml"}</code>。
+            Bot 预设、群白名单、门控和模型共用此文件。
+          </p>
+        </div>
+      </div>
+
+      <form className="panel panel-pad config-editor" onSubmit={(event) => void save(event)}>
+        <div className="config-heading">
+          <h2 id="config-yaml-label">YAML 配置</h2>
+          <button type="button" onClick={readFromDisk} disabled={busy}>
+            <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
+          </button>
+        </div>
+        <p id="config-yaml-help" className="config-hint">
+          用空格缩进。模型槽在 <code>llm_models</code> 下定义，密钥用 <code>{"${变量名}"}</code> 引用环境变量。
+        </p>
+        <YamlFieldReference />
+        {editor ? (
+          <YamlEditor
+            ref={yamlEditor}
+            readOnly={busy}
+            invalid={Boolean(diagnostic && !editor.conflict)}
+            describedBy={diagnostic ? "config-yaml-help config-yaml-diagnostic" : "config-yaml-help"}
+            source={editor.source}
+            onChange={(source) => {
+              setEditor({ ...editor, source, diagnostic: editor.conflict ? editor.diagnostic : null });
+              setFeedback(null);
+            }}
+          />
+        ) : (
+          <p className="empty-state" role="status">{reading ? "正在读取 YAML…" : "无法打开 YAML 文件。"}</p>
+        )}
+        {diagnostic && (
+          <div className="alert-banner config-diagnostic" id="config-yaml-diagnostic" role="alert">
+            <div>
+              <strong>{editor.conflict ? "磁盘上的 YAML 已变更" : "YAML 校验未通过"}</strong>
+              <pre>{diagnostic.message}</pre>
+              {editor.conflict ? (
+                <p>编辑内容已保留。复制要保留的改动，再从磁盘读取最新版本。</p>
+              ) : diagnostic.line !== null ? (
+                <p>检查标记位置附近的缩进、冒号、引号和括号。</p>
+              ) : (
+                <p>按提示检查字段层级、值类型和模型槽引用。</p>
+              )}
+            </div>
+            {diagnostic.line !== null && (
+              <button type="button" onClick={jumpToDiagnostic}>
+                跳到第 {diagnostic.line} 行{diagnostic.column !== null && `，第 ${diagnostic.column} 列`}
+              </button>
+            )}
+          </div>
+        )}
+        <div className="actions-row">
+          <button type="submit" className="primary" disabled={!editor || editor.conflict || busy}>
+            <Save size={14} aria-hidden="true" /> {saving ? "正在保存并热重载…" : "保存并热重载"}
+          </button>
+          <span className={`feedback-line ${feedback?.kind ?? ""}`} role={feedback?.kind === "error" ? "alert" : "status"}>
+            {feedback?.text ?? (dirty ? "有未保存的改动" : "")}
+          </span>
+        </div>
+      </form>
+
+      {config ? (
+        <div className="config-overview">
+          <section className="panel panel-pad config-section" aria-labelledby="config-preset">
+            <div className="config-heading">
+              <h2 id="config-preset">当前预设</h2>
+              <button type="button" onClick={onOpenPreview}>
+                <Eye size={14} /> Context 预览
+              </button>
+            </div>
+            <p>
+              <strong>{config.nickname}</strong> · Bot {config.bot_id} · {config.prompt_style === "strict" ? "严格指令" : "群聊伙伴"}
+              {config.preset && <> · <code>{config.preset}</code></>}
+            </p>
+            <p className="config-hint">
+              修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
+            </p>
+            <details className="section-box">
+              <summary>预设提示词</summary>
+              <div className="section-box-body">
+                <p className="config-prompt">{config.persona_prompt}</p>
+                {config.instruction_reminder && <p className="config-prompt">{config.instruction_reminder}</p>}
+              </div>
+            </details>
+          </section>
+
+          <section className="panel panel-pad config-section" aria-labelledby="config-gate">
+            <h2 id="config-gate">群聊接入与门控</h2>
+            <dl className="config-facts">
+              <dt>允许接入的群</dt>
+              <dd className="config-value">
+                {config.allowed_group_ids.length ? config.allowed_group_ids.join("、") : "全部群（白名单为空）"}
+              </dd>
+              <dt>必回触发</dt>
+              <dd>{config.trigger_names?.length ? `@ Bot 或命中触发词 ${config.trigger_names.join("、")}` : "@ Bot"}</dd>
+              <dt>L1-b 模型门控</dt>
+              <dd>普通群消息进入门控</dd>
+              <dt>门控窗口</dt>
+              <dd>最近 {config.gate.recent_messages_limit} 条 · {config.gate.timeout_seconds} 秒超时</dd>
+              <dt>门控失败策略</dt>
+              <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
+              {config.gate.decision_prompt && (
+                <>
+                  <dt>门控判断提示词</dt>
+                  <dd className="config-prompt">{config.gate.decision_prompt}</dd>
+                </>
+              )}
+            </dl>
+          </section>
+
+          <section className="panel config-models" aria-labelledby="config-models">
+            <div className="panel-header">
+              <h2 id="config-models">模型槽</h2>
+              <code>llm_models</code>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr><th scope="col">模型槽</th><th scope="col">当前用途</th><th scope="col">服务商</th><th scope="col">协议</th><th scope="col">模型</th></tr>
+                </thead>
+                <tbody>
+                  {config.model_slots.map((slot) => {
+                    const roles = MODEL_ROLES.filter(([key]) => config.model_roles[key] === slot.slot);
+                    return (
+                      <tr key={slot.slot}>
+                        <td className="mono">{slot.slot}</td>
+                        <td>{roles.map(([, label]) => label).join(" / ") || "未绑定"}</td>
+                        <td className="mono">{slot.provider}</td>
+                        <td className="mono">{slot.format}</td>
+                        <td className="mono">{slot.model}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      ) : (
+        <div className="panel empty-state" role="status">
+          {config === undefined ? "正在读取生效配置…" : "暂无运行中的 Bot 配置。"}
+        </div>
+      )}
+    </section>
+  );
+}

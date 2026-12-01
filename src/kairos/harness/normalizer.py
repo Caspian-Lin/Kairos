@@ -5,7 +5,13 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
 
-from kairos.models import MessageSegment, NormalizedMessage, RawGroupEvent
+from kairos.models import (
+    MAX_CHAT_IMAGES,
+    MessageImage,
+    MessageSegment,
+    NormalizedMessage,
+    RawGroupEvent,
+)
 
 _NICKNAME_DECORATIONS = frozenset("【】[]「」『』〖〗《》〈〉〔〕（）(){}꧁꧂༺༻✨★☆✦✧")
 _CQ_CODE = re.compile(r"\[CQ:([^\]]*)(?:\]|\Z)")
@@ -140,12 +146,37 @@ class MessageNormalizer:
     """Normalize events for one bot in one group."""
 
     def __init__(
-        self, bot_id: str, bot_self_id: int, alias_table: UidAliasTable, *, bot_name: str = ""
+        self,
+        bot_id: str,
+        bot_self_id: int,
+        alias_table: UidAliasTable,
+        *,
+        bot_name: str = "",
+        bot_names: Sequence[str] = (),
     ) -> None:
         self._bot_id = bot_id
         self._bot_self_id = bot_self_id
         self._alias_table = alias_table
-        self._bot_name = bot_name.strip().casefold()
+        self._ascii_patterns: list[re.Pattern[str]] = []
+        self._substrings: list[str] = []
+        seen: set[str] = set()
+        for raw in (bot_name, *bot_names):
+            folded = raw.strip().casefold()
+            if not folded or folded in seen:
+                continue
+            seen.add(folded)
+            if folded.isascii() and folded.isalpha():
+                self._ascii_patterns.append(re.compile(rf"(?<![a-z]){re.escape(folded)}(?![a-z])"))
+            else:
+                self._substrings.append(folded)
+
+    def _mentions_bot(self, text: str) -> bool:
+        if not (self._ascii_patterns or self._substrings):
+            return False
+        folded = text.casefold()
+        if any(name in folded for name in self._substrings):
+            return True
+        return any(pattern.search(folded) is not None for pattern in self._ascii_patterns)
 
     def normalize(
         self,
@@ -156,6 +187,7 @@ class MessageNormalizer:
         segments = event.segments or _parse_cq_message(event.raw_message)
         parts: list[str] = []
         plain_text: list[str] = []
+        images: list[MessageImage] = []
         is_at_bot = False
         reply_to_msg_id: str | None = None
 
@@ -183,6 +215,11 @@ class MessageNormalizer:
                 case "reply":
                     if reply_to_msg_id is None:
                         reply_to_msg_id = _as_message_id(segment.data.get("id"))
+                case "image" | "mface":
+                    parts.append(_MEDIA_TEXT[segment.type])
+                    url = segment.data.get("url") or segment.data.get("file")
+                    if isinstance(url, str) and url.startswith("https://") and len(url) <= 4096:
+                        images.append(MessageImage(event.msg_id, url))
                 case _:
                     parts.append(_MEDIA_TEXT.get(segment.type, ""))
 
@@ -205,12 +242,11 @@ class MessageNormalizer:
             is_bot=is_bot,
             is_at_bot=is_at_bot,
             is_reply_to_bot=reply_to_msg_id is not None and reply_to_msg_id in bot_msg_ids,
-            mentions_bot_name=bool(
-                self._bot_name and self._bot_name in "".join(plain_text).casefold()
-            ),
+            mentions_bot_name=self._mentions_bot("".join(plain_text)),
             is_peer_bot=not is_bot and event.sender_qq in hosted_bot_ids,
             created_at=event.timestamp,
             latest_at=event.timestamp,
+            images=tuple(images[-MAX_CHAT_IMAGES:]),
         )
 
 
@@ -248,5 +284,6 @@ def coalesce_message(
             "is_at_bot": last.is_at_bot or incoming.is_at_bot,
             "is_reply_to_bot": last.is_reply_to_bot or incoming.is_reply_to_bot,
             "mentions_bot_name": last.mentions_bot_name or incoming.mentions_bot_name,
+            "images": (last.images + incoming.images)[-MAX_CHAT_IMAGES:],
         }
     ), True

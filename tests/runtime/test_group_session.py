@@ -8,7 +8,7 @@ import pytest
 
 from kairos.config import BotProfile, DebounceConfig
 from kairos.harness.compactor import DefaultContextCompactor
-from kairos.models import ContextSummary, NormalizedMessage, RawGroupEvent
+from kairos.models import BotFsmState, ContextSummary, NormalizedMessage, RawGroupEvent
 from kairos.protocols import LLMClient
 from kairos.runtime import group_session
 from kairos.runtime.group_session import GroupSession
@@ -125,6 +125,32 @@ def test_l1a_cooldown_and_trigger_mode(session: GroupSession) -> None:
     session.profile.trigger_mode = "mention_only"
     assert session.evaluate_l1a_gate(plain, 104) == (False, "mention_only")
     assert session.evaluate_l1a_gate(at_bot, 104) == (True, "pass")
+
+
+def test_l1a_checks_sleep_before_ambient_gates_and_obeys_wake_setting(
+    session: GroupSession,
+) -> None:
+    plain = _ingest(session, 1, "群聊")
+    addressed = _ingest(session, 2, f"[CQ:at,qq={_SELF}]在吗")
+    session.last_bot_reply_at = 100.0
+
+    assert session.evaluate_l1a_gate(plain, 101, fsm_state=BotFsmState.SLEEPING) == (
+        False,
+        "fsm_sleeping",
+    )
+    assert session.evaluate_l1a_gate(addressed, 101, fsm_state=BotFsmState.SLEEPING) == (
+        True,
+        "pass",
+    )
+    session.profile.schedule.wake_on_direct_address = False
+    assert session.evaluate_l1a_gate(addressed, 101, fsm_state=BotFsmState.SLEEPING) == (
+        False,
+        "fsm_sleeping",
+    )
+    assert session.evaluate_l1a_gate(plain, 101, fsm_state=BotFsmState.BROWSING) == (
+        False,
+        "cooldown",
+    )
 
 
 def test_l1a_caps_peer_turns_until_human_message(session: GroupSession) -> None:
@@ -364,3 +390,96 @@ def test_reset_keeps_only_newer_messages_in_memory_and_after_restore(session: Gr
         compactor=DefaultContextCompactor(AsyncMock(spec=LLMClient)),
     )
     assert rebuilt.summaries == [] and list(rebuilt.buffer) == [latest]
+
+
+async def test_durable_reset_preserves_arrivals_during_write_and_after_replay(
+    session: GroupSession,
+) -> None:
+    old = _ingest(session, 1, "旧上下文")
+    writing = asyncio.Event()
+    persisted = asyncio.Event()
+    writes: list[ContextSummary] = []
+
+    async def save_watermark(summary: ContextSummary) -> None:
+        writes.append(summary)
+        writing.set()
+        await persisted.wait()
+
+    async def reset() -> ContextSummary:
+        async with session.pipeline_lock:
+            return await session.reset_context_durably(save_watermark)
+
+    reset_task = asyncio.create_task(reset())
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=1)
+        incoming = _event(2, "持久化期间收到", _USER).model_copy(
+            update={"timestamp": old.created_at}
+        )
+        new, merged = session.ingest_event(incoming, _HOSTED)
+        assert new is not None and not merged
+        assert list(session.buffer) == [old, new]
+        assert session.context_generation == 0
+    finally:
+        persisted.set()
+        marker = await asyncio.wait_for(reset_task, timeout=1)
+
+    assert writes == [marker]
+    assert marker.summary_text == "" and marker.covered_until_msg_id == old.last_msg_id
+    assert session.context_generation == 1 and list(session.buffer) == [new]
+    restored = GroupSession(session.profile, _GROUP)
+    restored.warmup([old, new], [marker])
+    assert restored.context_reset_at == marker.created_at
+    assert list(restored.buffer) == [new]
+
+
+async def test_failed_durable_reset_preserves_current_session(session: GroupSession) -> None:
+    current = _ingest(session, 1, "当前上下文")
+    before_id = session.llm_session_id
+    save = AsyncMock(side_effect=OSError("store unavailable"))
+
+    async with session.pipeline_lock:
+        with pytest.raises(OSError, match="store unavailable"):
+            await session.reset_context_durably(save)
+
+    assert session.context_generation == 0
+    assert session.llm_session_id == before_id
+    assert list(session.buffer) == [current]
+
+
+async def test_empty_durable_reset_saves_marker_and_snapshot_survives_live_changes(
+    session: GroupSession,
+) -> None:
+    save = AsyncMock(return_value=None)
+    async with session.pipeline_lock:
+        marker = await session.reset_context_durably(save)
+        save.assert_awaited_once_with(marker)
+        assert marker.summary_text == ""
+        assert session.context_reset_at == marker.created_at
+
+        first = _ingest(session, 1, "第一条")
+        messages, summaries = session.snapshot_for_manual_compaction()
+        _ingest(session, 2, "合并进来的消息")
+        session.reset_context()
+
+    assert messages == [first] and summaries == []
+    restored = GroupSession(session.profile, _GROUP)
+    restored.warmup([first], [marker])
+    assert list(restored.buffer) == [first]
+
+
+async def test_durable_reset_anchors_latest_receipt_after_compaction_reorders_buffer(
+    session: GroupSession,
+) -> None:
+    sent = session.record_bot_message("sent", "旧回复", _NOW + timedelta(microseconds=750_000))
+    incoming = _event(1, "同秒后收到").model_copy(update={"timestamp": _NOW})
+    arrival, _ = session.ingest_event(incoming, _HOSTED)
+    assert arrival is not None
+
+    # Compaction can rebuild its uncovered buffer in source-time order.
+    session.buffer.clear()
+    session.buffer.extend([arrival, sent])
+    async with session.pipeline_lock:
+        marker = await session.reset_context_durably(AsyncMock(return_value=None))
+
+    assert marker.covered_until_msg_id == arrival.msg_id
+    assert marker.covered_until_at == sent.created_at

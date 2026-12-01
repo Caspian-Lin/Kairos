@@ -1,15 +1,31 @@
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
 from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError
+from structlog.testing import capture_logs
 
 from kairos.config import OneBotWSConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError, OneBotWSGateway
 from kairos.models import MessageSegment, RawGroupEvent
+
+_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
+)
+_NAPCAT_SEND_FAILURE = {
+    "status": "failed",
+    "retcode": 1200,
+    "wording": (
+        "EventChecker Failed: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
+        "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:\n"
+        '{"result": -1, "errMsg": "网络连接异常 fixture-token"}'
+    ),
+}
 
 
 @asynccontextmanager
@@ -44,6 +60,11 @@ def _message(self_id: int, msg_id: int, **overrides: Any) -> dict[str, Any]:
 
 def _receipt(request: dict[str, Any], msg_id: int) -> dict[str, Any]:
     return {"echo": request["echo"], "status": "ok", "data": {"message_id": msg_id}}
+
+
+def _status_receipt(request: dict[str, Any], online: bool) -> dict[str, Any]:
+    assert request["action"] == "get_status"
+    return {"echo": request["echo"], "status": "ok", "data": {"online": online, "good": True}}
 
 
 async def test_authentication_with_header_and_query() -> None:
@@ -101,12 +122,33 @@ async def test_bot_online_callback_runs_after_each_connection_registers() -> Non
     async with _gateway() as (gateway, client, url):
         gateway.on_bot_online = online.put
         async with client.ws_connect(url, headers={"X-Self-ID": "101"}) as first:
+            request = await first.receive_json(timeout=1)
+            assert online.empty()
+            await first.send_json(_status_receipt(request, online=True))
             assert await asyncio.wait_for(online.get(), 1) == 101
             await first.send_json({"self_id": 101, "post_type": "meta_event"})
         async with client.ws_connect(url) as second:
             assert online.empty()
             await second.send_json({"self_id": 101, "post_type": "meta_event"})
+            await second.send_json(
+                _status_receipt(await second.receive_json(timeout=1), online=True)
+            )
             assert await asyncio.wait_for(online.get(), 1) == 101
+
+
+async def test_offline_qq_account_skips_startup_greeting() -> None:
+    online: asyncio.Queue[int] = asyncio.Queue()
+    with capture_logs() as logs:
+        async with _gateway() as (gateway, client, url):
+            gateway.on_bot_online = online.put
+            async with client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer:
+                await peer.send_json(
+                    _status_receipt(await peer.receive_json(timeout=1), online=False)
+                )
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(online.get(), timeout=0.05)
+                assert gateway.connected_self_ids == {101}
+    assert any(log["event"] == "onebot_qq_offline" and log["self_id"] == 101 for log in logs)
 
 
 async def test_first_frame_registration_and_invalid_events_are_isolated() -> None:
@@ -231,30 +273,158 @@ async def test_timeout_and_cancellation_clean_pending_echoes() -> None:
 
 
 @pytest.mark.parametrize(
-    ("response", "error"),
+    ("response", "error", "reason"),
     [
-        ({"status": "failed", "retcode": 100}, "rejected"),
-        ({"status": "ok", "data": {}}, "without a message ID"),
+        (
+            {"status": "failed", "retcode": 1200, "wording": "发送被拒 fixture-token\nstack trace"},
+            "rejected",
+            "发送被拒 [REDACTED]",
+        ),
+        (
+            {"status": "failed", "retcode": 1200, "wording": " ", "message": "发送失败"},
+            "rejected",
+            "发送失败",
+        ),
+        ({"status": "ok", "data": {}}, "without a message ID", None),
     ],
 )
 async def test_failed_or_invalid_receipts_clean_pending_echoes(
-    response: dict[str, Any], error: str
+    response: dict[str, Any], error: str, reason: str | None
 ) -> None:
+    with capture_logs() as logs:
+        async with (
+            _gateway(access_token="fixture-token") as (gateway, client, url),
+            client.ws_connect(
+                url, headers={"X-Self-ID": "101", "Authorization": "Bearer fixture-token"}
+            ) as peer,
+            asyncio.TaskGroup() as tasks,
+        ):
+
+            async def send_bad_receipt() -> None:
+                with pytest.raises(OneBotSendError, match=error):
+                    await gateway.send_group_msg(101, 300, "bad receipt")
+
+            send = tasks.create_task(send_bad_receipt())
+            action = await peer.receive_json(timeout=1)
+            await peer.send_json({**response, "echo": action["echo"]})
+            await asyncio.wait_for(send, timeout=1)
+            assert not gateway.pending_echoes
+
+    if reason is not None:
+        (rejection,) = (log for log in logs if log["event"] == "onebot_send_rejected")
+        assert rejection["action"] == "send_group_msg"
+        assert rejection["group_id"] == 300
+        assert rejection["retcode"] == 1200
+        assert rejection["reason"] == reason
+
+
+@pytest.mark.parametrize("online", [False, True])
+async def test_napcat_send_rejection_reports_qq_status_and_kernel_error(online: bool) -> None:
+    with capture_logs() as logs:
+        async with (
+            _gateway(access_token="fixture-token") as (gateway, client, url),
+            client.ws_connect(
+                url, headers={"X-Self-ID": "101", "Authorization": "Bearer fixture-token"}
+            ) as peer,
+            asyncio.TaskGroup() as tasks,
+        ):
+
+            async def attempt_send() -> None:
+                with pytest.raises(OneBotSendError) as rejected:
+                    await gateway.send_group_msg(101, 300, "hello")
+                assert type(rejected.value) is (OneBotSendError if online else BotOfflineError)
+
+            sending = tasks.create_task(attempt_send())
+            request = await peer.receive_json(timeout=1)
+            assert request["action"] == "send_group_msg"
+            await peer.send_json({**_NAPCAT_SEND_FAILURE, "echo": request["echo"]})
+            await peer.send_json(_status_receipt(await peer.receive_json(timeout=1), online))
+            await asyncio.wait_for(sending, timeout=1)
+            assert not gateway.pending_echoes
+
+    (rejection,) = (log for log in logs if log["event"] == "onebot_send_rejected")
+    assert rejection["qq_online"] is online
+    assert rejection["qq_result"] == -1
+    assert rejection["qq_error"] == "网络连接异常 [REDACTED]"
+    assert ("hint" in rejection) is not online
+
+
+@pytest.mark.parametrize(("caption", "reply_to"), [("", None), ("旧建筑的画", "505")])
+async def test_workspace_image_sends_segments_and_accepts_receipt(
+    tmp_path: Path, caption: str, reply_to: str | None
+) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace / "artworks"
+    folder.mkdir(parents=True)
+    image = folder / "画作.PNG"
+    image.write_bytes(base64.b64decode(_PNG_BASE64))
+
     async with (
         _gateway() as (gateway, client, url),
         client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
         asyncio.TaskGroup() as tasks,
     ):
-
-        async def send_bad_receipt() -> None:
-            with pytest.raises(OneBotSendError, match=error):
-                await gateway.send_group_msg(101, 300, "bad receipt")
-
-        send = tasks.create_task(send_bad_receipt())
-        action = await peer.receive_json(timeout=1)
-        await peer.send_json({**response, "echo": action["echo"]})
-        await asyncio.wait_for(send, timeout=1)
+        sent = tasks.create_task(
+            gateway.send_group_image(
+                101, 300, image, workspace_root=workspace, caption=caption, reply_to_msg_id=reply_to
+            )
+        )
+        request = await peer.receive_json(timeout=1)
+        segments = [{"type": "image", "data": {"file": f"base64://{_PNG_BASE64}"}}]
+        if reply_to:
+            segments.insert(0, {"type": "reply", "data": {"id": reply_to}})
+        if caption:
+            segments.append({"type": "text", "data": {"text": caption}})
+        assert request["action"] == "send_group_msg"
+        assert request["params"] == {"group_id": 300, "message": segments}
+        await peer.send_json(_receipt(request, 705))
+        assert await asyncio.wait_for(sent, timeout=1) == "705"
         assert not gateway.pending_echoes
+
+
+async def test_workspace_image_rejects_outside_paths_and_symlinks(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace / "artworks"
+    folder.mkdir(parents=True)
+    valid = folder / "inside.png"
+    outside = tmp_path / "outside.png"
+    for image in (valid, outside):
+        image.write_bytes(base64.b64decode(_PNG_BASE64))
+    inside_link = folder / "inside_link.png"
+    outside_link = folder / "outside_link.png"
+    inside_link.symlink_to(valid)
+    outside_link.symlink_to(outside)
+    gateway = OneBotWSGateway(OneBotWSConfig())
+
+    for path in (outside, folder / ".." / "artworks" / "inside.png", inside_link, outside_link):
+        with pytest.raises(OneBotSendError, match="inside the workspace"):
+            await gateway.send_group_image(101, 300, path, workspace_root=workspace)
+        assert not gateway.pending_echoes
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "error"),
+    [
+        ("note.txt", b"text", "Unsupported workspace image type"),
+        ("fake.png", b"text", "Invalid workspace image content"),
+        ("empty.png", b"", "Workspace image size"),
+        ("large.png", None, "Workspace image size"),
+    ],
+)
+async def test_workspace_image_rejects_invalid_content(
+    tmp_path: Path, filename: str, content: bytes | None, error: str
+) -> None:
+    image = tmp_path / filename
+    if content is None:
+        with image.open("wb") as file:
+            file.truncate(5 * 1024 * 1024 + 1)
+    else:
+        image.write_bytes(content)
+    gateway = OneBotWSGateway(OneBotWSConfig())
+
+    with pytest.raises(OneBotSendError, match=error):
+        await gateway.send_group_image(101, 300, image, workspace_root=tmp_path)
+    assert not gateway.pending_echoes
 
 
 @pytest.mark.parametrize("set_like", [True, False])

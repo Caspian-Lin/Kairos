@@ -1,7 +1,9 @@
 """Interpret the model's speaking protocol and filter repeated replies."""
 
+import json
 import re
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 
 from kairos.models import ActionType, BotAction
@@ -9,6 +11,9 @@ from kairos.models import ActionType, BotAction
 SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:m?(-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
+_PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
+_EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
+_MAX_REPLY_BUBBLES = 3
 
 
 @dataclass(slots=True)
@@ -16,6 +21,7 @@ class PostProcessResult:
     content: str
     vetoed: bool = False
     repeated_dropped: bool = False
+    max_similarity: float = 0.0
     action: BotAction = field(default_factory=lambda: BotAction(action=ActionType.SILENT))
 
 
@@ -31,6 +37,8 @@ def process_llm_output(
     similarity_threshold: float = 0.70,
     *,
     enable_react: bool = True,
+    strict: bool = False,
+    split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
     text = raw_text.strip()
@@ -49,10 +57,50 @@ def process_llm_output(
         if _INVALID_REACT_ACTION.fullmatch(text):
             return PostProcessResult(content="")
 
+    bubbles = split_reply_bubbles(text, strict=strict, split_lines=split_lines)
+    if len(bubbles) > 1 and bubbles == list(recent_bot_replies[-len(bubbles) :]):
+        return PostProcessResult(content="", repeated_dropped=True, max_similarity=1.0)
+
     generated_grams = _character_grams(text)
+    max_similarity = 0.0
     for recent_reply in recent_bot_replies[-2:]:
         recent_grams = _character_grams(recent_reply.strip())
-        similarity = len(generated_grams & recent_grams) / len(generated_grams | recent_grams)
+        union = generated_grams | recent_grams
+        similarity = len(generated_grams & recent_grams) / len(union) if union else 0.0
+        max_similarity = max(max_similarity, similarity)
         if similarity > similarity_threshold:
-            return PostProcessResult(content="", repeated_dropped=True)
-    return PostProcessResult(content=text, action=BotAction(action=ActionType.REPLY, content=text))
+            return PostProcessResult(
+                content="",
+                repeated_dropped=True,
+                max_similarity=round(max_similarity, 3),
+            )
+    return PostProcessResult(
+        content=text,
+        max_similarity=round(max_similarity, 3),
+        action=BotAction(action=ActionType.REPLY, content=text),
+    )
+
+
+def split_reply_bubbles(text: str, *, strict: bool = False, split_lines: bool = False) -> list[str]:
+    """Split a reply into bounded short bubbles without discarding text."""
+    stripped = text.strip()
+    if not stripped:
+        return []
+    if "```" in stripped or "~~~" in stripped:
+        return [stripped]
+    if stripped.startswith(("{", "[", '"')):
+        with suppress(ValueError, RecursionError):
+            json.loads(stripped)
+            return [stripped]
+    if strict:
+        raw_parts = _EXPLICIT_SPLIT.split(stripped)
+    else:
+        raw_parts = stripped.split("||") if "||" in stripped else _PARAGRAPH_SPLIT.split(stripped)
+    if split_lines:
+        raw_parts = [line for part in raw_parts for line in part.splitlines()]
+    chunks = [part.strip() for part in raw_parts if part.strip()]
+    if not chunks:
+        return [stripped]
+    if len(chunks) > _MAX_REPLY_BUBBLES:
+        return [*chunks[: _MAX_REPLY_BUBBLES - 1], "\n".join(chunks[_MAX_REPLY_BUBBLES - 1 :])]
+    return chunks

@@ -105,6 +105,14 @@ class PipelineTraceStore:
                 return trace.model_copy(deep=True)
         return None
 
+    def group_ids_by_bot(self) -> dict[str, list[str]]:
+        groups: dict[str, set[int]] = {}
+        for trace in self._ring.snapshots():
+            groups.setdefault(trace.bot_id, set()).add(trace.group_id)
+        return {
+            bot_id: [str(group_id) for group_id in sorted(ids)] for bot_id, ids in groups.items()
+        }
+
     @asynccontextmanager
     async def subscribe(self) -> AsyncIterator[asyncio.Queue[PipelineTrace]]:
         async with self._ring.subscribe() as queue:

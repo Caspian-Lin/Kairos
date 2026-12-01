@@ -12,6 +12,7 @@ dependencies = [
     "alembic",
     "asyncpg",
     "httpx[http2]",
+    "pillow>=13.0.0",
     "pydantic>=2.7",
     "pyyaml",
     "sqlalchemy[asyncio]",

@@ -1,0 +1,317 @@
+import type { BotGroupStatus, BotStatus, PipelineStep } from "./types";
+
+export const EMOJI_LABELS: Record<string, string> = {
+  "76": "赞",
+  "66": "爱心",
+  "13": "呲牙",
+  "79": "胜利",
+  "63": "玫瑰",
+};
+
+export const OUTCOME_LABELS: Record<string, string> = {
+  SEND_DIRECT: "直接发送",
+  SEND_WITH_REPLY: "引用发送",
+  DROP_STALE: "过期丢弃",
+  VETOED: "主模型沉默",
+  DROPPED_REPEAT: "重复回复拦截",
+  GATE_SILENT: "门控沉默",
+  GATE_REACT: "表情反馈后结束",
+  GATE_REACT_FAILED: "表情反馈失败",
+  MAIN_REACT: "主模型贴表情",
+  MAIN_REACT_FAILED: "主模型表情失败",
+  MAIN_REACT_INVALID: "无效表情目标",
+  FILTERED: "规则拦截",
+  FSM_SLEEPING: "作息休眠拦截",
+  TOOL_REQUESTED: "工具请求中断",
+  CONTEXT_RESET: "上下文已重置",
+  ERROR: "执行异常",
+  CANCELLED: "已取消",
+};
+
+export const STAGE_META: Record<
+  string,
+  { code: string; title: string; subtitle: string; band: 1 | 2 }
+> = {
+  L0_ingest: {
+    code: "L0",
+    title: "规范化与聚合",
+    subtitle: "映射发言人短 ID、合并连发、写入群缓冲",
+    band: 1,
+  },
+  L1a_rule_gate: {
+    code: "L1-a",
+    title: "回复触发检查",
+    subtitle: "命中触发词或 @ Bot 后直接要求回复",
+    band: 1,
+  },
+  L1b_model_gate: {
+    code: "L1-b",
+    title: "模型门控",
+    subtitle: "为普通消息判断沉默、反馈或放行",
+    band: 1,
+  },
+  L1c_reaction: {
+    code: "L1-c",
+    title: "表情反馈",
+    subtitle: "独立模型选目标消息和表情，执行后回到门控",
+    band: 1,
+  },
+  hot_memory_and_tools: {
+    code: "HotContext",
+    title: "读取热记忆",
+    subtitle: "读取历史记录中的热记忆和工具挂载",
+    band: 1,
+  },
+  L2_context_build: {
+    code: "L2",
+    title: "Context 组装",
+    subtitle: "组装群历史、触发要求和已有的成功反馈",
+    band: 2,
+  },
+  main_llm: {
+    code: "LLM",
+    title: "主聊天模型",
+    subtitle: "按消息路径生成群聊回复",
+    band: 2,
+  },
+  postprocess: {
+    code: "Post",
+    title: "后处理与防复读",
+    subtitle: "解析模型输出并检查重复回复",
+    band: 2,
+  },
+  L3_stale_check: {
+    code: "L3",
+    title: "发送前过期校验",
+    subtitle: "按群消息增量决定直发、补引用或丢弃",
+    band: 2,
+  },
+  dispatch: {
+    code: "Send",
+    title: "动作派发与留档",
+    subtitle: "短句分段发送，逐条记录 OneBot 回执",
+    band: 2,
+  },
+};
+
+export function formatMs(ms: number | undefined | null): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) return "—";
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${Math.round(ms)} ms`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function parseGroupId(value: string): string | null {
+  if (!/^[0-9]{1,19}$/.test(value)) return null;
+  const groupId = BigInt(value);
+  return groupId > 0n && groupId <= 9_223_372_036_854_775_807n ? groupId.toString() : null;
+}
+
+export function exactGroupId(group: Pick<BotGroupStatus, "group_id" | "group_id_text">): string | null {
+  if (group.group_id_text !== undefined) return parseGroupId(group.group_id_text);
+  return Number.isSafeInteger(group.group_id) && group.group_id > 0
+    ? String(group.group_id)
+    : null;
+}
+
+export function groupIdsForBot(bot: BotStatus | undefined): string[] {
+  if (!bot) return [];
+  return [...new Set([
+    ...bot.groups.map(exactGroupId),
+    ...(bot.configured_group_ids ?? []).map(parseGroupId),
+  ].filter((id): id is string => id !== null))];
+}
+
+export function formatTime(iso: string): string {
+  try {
+    return new Date(iso).toLocaleTimeString("zh-CN", { hour12: false });
+  } catch {
+    return iso;
+  }
+}
+
+export function prettyJson(value: unknown): string {
+  return JSON.stringify(value, null, 2);
+}
+
+export function emojiLabel(id: unknown): string {
+  if (id === null || id === undefined || id === "") return "—";
+  const key = String(id);
+  const name = EMOJI_LABELS[key];
+  return name ? `#${key} (${name})` : `#${key}`;
+}
+
+export function gateActionLabel(action: unknown): string {
+  if (action === "pass") return "放行";
+  if (action === "silent") return "沉默";
+  if (action === "react") return "转表情反馈";
+  return typeof action === "string" && action ? action : "—";
+}
+
+export const REACTION_STATUS_LABELS: Record<string, string> = {
+  sent: "已发送",
+  failed: "发送失败",
+  invalid: "反馈参数无效",
+  duplicate: "重复反馈已跳过",
+};
+
+export function reasonLabel(reason: unknown): string {
+  const raw = typeof reason === "string" ? reason : "";
+  const map: Record<string, string> = {
+    pass: "放行",
+    forced_trigger: "命中触发词或 @ Bot",
+    forced_reply: "命中必回触发，直达 L2",
+    model_gate: "普通消息进入模型门控",
+    reaction_limit: "本轮反馈次数已用完",
+    fsm_sleeping: "作息休眠拦截",
+    low_energy: "群精力不足",
+    peer_bot_limit: "同群 Bot 互聊达上限",
+    cooldown: "处于发言冷却期",
+    mention_only: "仅响应直接提及",
+    not_addressed: "未被直接提及",
+    gate_disabled: "未启用模型门控",
+    direct_address: "直接提及放行",
+    gate_fallback_open: "门控异常·放行兜底",
+    gate_fallback_closed: "门控异常·沉默兜底",
+    gate_invalid_reaction: "表情参数无效转沉默",
+    vetoed: "主模型选择沉默",
+    repeated_dropped: "已因复读丢弃",
+    tool_request: "仅输出工具调用",
+  };
+  return map[raw] ?? (raw || "—");
+}
+
+export function summarizeStep(step: PipelineStep): string {
+  const d = step.detail || {};
+  if (step.status === "error") {
+    return stepErrorSummary(step);
+  }
+  switch (step.stage) {
+    case "L0_ingest": {
+      const tags: string[] = [];
+      if (d.is_at_bot) tags.push("@Bot");
+      else if (d.is_reply_to_bot) tags.push("引用");
+      else if (d.mentions_bot_name) tags.push("喊名");
+      else tags.push("普通群聊");
+      if (d.merged) tags.push("连发合并");
+      if (typeof d.debounce_wait_ms === "number" && d.debounce_wait_ms > 0) {
+        tags.push(`防抖 ${formatMs(d.debounce_wait_ms)}`);
+      }
+      return tags.join(" · ");
+    }
+    case "L1a_rule_gate": {
+      if (step.status === "skipped") return "未到达";
+      return reasonLabel(d.forced_reply ? "forced_reply" : d.reason);
+    }
+    case "L1b_model_gate": {
+      if (step.status === "skipped") return reasonLabel(d.skip_reason || "gate_disabled");
+      const rounds = Array.isArray(d.rounds) ? `${d.rounds.length} 轮` : "";
+      const reason = typeof d.reason === "string" && d.reason ? reasonLabel(d.reason) : "";
+      return [gateActionLabel(d.action), rounds, reason].filter(Boolean).join(" · ");
+    }
+    case "L1c_reaction": {
+      if (step.status === "skipped") return "未触发表情反馈";
+      const reactions = Array.isArray(d.reactions) ? d.reactions : [];
+      return reactions.length
+        ? `已成功 ${reactions.filter((item) => item?.status === "sent").length} / ${reactions.length} 次`
+        : "已结束反馈";
+    }
+    case "hot_memory_and_tools": {
+      if (step.status === "skipped") return "未到达";
+      const parts: string[] = [];
+      if (d.warm) {
+        parts.push(
+          `摘要${Number(d.summaries_count ?? 0)} 画像${Number(d.impressions_count ?? 0)} 笔记${Number(d.notes_count ?? 0)}`
+        );
+      } else {
+        parts.push("未读取热缓存");
+      }
+      const tools = Array.isArray(d.attached_tools) ? d.attached_tools : [];
+      if (tools.length) parts.push(`工具×${tools.length}`);
+      if (d.inspiration_count) parts.push(`灵感×${d.inspiration_count}`);
+      if (d.workspace_files_count) parts.push(`工作区×${d.workspace_files_count}`);
+      return parts.join(" · ");
+    }
+    case "L2_context_build": {
+      if (step.status === "skipped") return "未到达";
+      const turns = typeof d.turns === "number" ? `${d.turns} 轮` : "";
+      const tok =
+        typeof d.estimated_usage === "number"
+          ? `${d.estimated_usage.toLocaleString()} tok`
+          : "";
+      return [d.forced_reply ? "要求回复" : "", turns, tok].filter(Boolean).join(" · ") || "已组装";
+    }
+    case "main_llm": {
+      if (step.status === "skipped") return "未调用";
+      const model = typeof d.model === "string" ? d.model : "主模型";
+      const chars = typeof d.output_chars === "number" ? `${d.output_chars} 字` : "";
+      const tools = Array.isArray(d.tool_results) && d.tool_results.length ? `沙箱工具×${d.tool_results.length}` : "";
+      return [model, chars, tools].filter(Boolean).join(" · ");
+    }
+    case "postprocess": {
+      if (step.status === "skipped") return reasonLabel(d.reason || "");
+      if (d.forced_reply_fallback) return "已采用必回兜底";
+      if (d.forced_reply_retried) return "必回触发 · 已重试";
+      if (d.vetoed) return "主模型选择沉默";
+      if (d.repeated) return `复读拦截 (${d.max_similarity ?? "?"})`;
+      if (d.action === "react") return `贴表情 ${emojiLabel(d.emoji_id)}`;
+      return `放行正文 · 相似度 ${d.max_similarity ?? 0}`;
+    }
+    case "L3_stale_check": {
+      if (step.status === "skipped") return reasonLabel(d.skip_reason || "");
+      const delta = typeof d.delta === "number" ? `Δ=${d.delta}` : "";
+      const act = typeof d.action === "string" ? OUTCOME_LABELS[d.action] || d.action : "";
+      return [delta, act].filter(Boolean).join(" · ");
+    }
+    case "dispatch": {
+      if (step.status === "skipped") return "无需发送";
+      const act = typeof d.action === "string" ? OUTCOME_LABELS[d.action] || d.action : "已派发";
+      if (d.media_kind) return `${act} · ${d.media_kind === "sticker" ? "表情包" : "图片"}`;
+      if (typeof d.sent_bubbles === "number" && d.sent_bubbles > 1) return `${act} · ${d.sent_bubbles} 条`;
+      if (typeof d.message_id === "string" && d.message_id) return `${act} · m${d.message_id}`;
+      if (d.emoji_id) return `${act} · ${emojiLabel(d.emoji_id)}`;
+      return act;
+    }
+    default:
+      return step.status;
+  }
+}
+
+export function errorLabel(error: unknown): string {
+  const labels: Record<string, string> = {
+    timeout: "模型请求超时",
+    TimeoutError: "请求等待超时",
+    provider_error: "模型服务请求失败",
+    invalid_json: "模型输出没有通过 JSON 校验",
+    LLMConfigError: "模型配置有误",
+    LLMRequestError: "模型服务请求失败",
+    LLMResponseError: "模型回复无法解析",
+    BotOfflineError: "QQ 账号离线或 OneBot 连接已断开",
+    OneBotSendError: "OneBot 发送失败，请查看实时日志中的回执",
+    ValidationError: "数据校验未通过",
+  };
+  return typeof error === "string" && error ? labels[error] ?? `处理失败（${error}）` : "处理失败";
+}
+
+export function stepErrorSummary(step: PipelineStep): string {
+  const detail = step.detail ?? {};
+  const rounds = Array.isArray(detail.rounds) ? detail.rounds : [];
+  const failedRound = [...rounds].reverse().find((round) => typeof round?.error_type === "string");
+  const error = detail.error_type ?? failedRound?.error_type;
+  if (step.stage === "L1b_model_gate") {
+    const timeout = detail.timeout_seconds;
+    const status = error === "timeout" && typeof timeout === "number"
+      ? `门控模型未在 ${timeout} 秒内返回`
+      : errorLabel(error);
+    const fallback = detail.reason === "gate_fallback_closed" ? "本轮已按配置沉默"
+      : detail.reason === "gate_fallback_open" ? "本轮已按配置放行" : "";
+    return [status, fallback].filter(Boolean).join(" · ");
+  }
+  if (step.stage === "L1c_reaction" && !error) return "没有表情反馈发送成功，请查看每轮执行结果";
+  return errorLabel(error);
+}

@@ -9,17 +9,15 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import count
-from pathlib import Path
 from typing import Any
 
 import aiohttp
 import httpx
 import pytest
-import yaml
 from aiohttp import web
 from structlog.testing import capture_logs
 
-from kairos.config import load_bot_profiles, load_global_config
+from kairos.config import BotProfile, OneBotWSConfig
 from kairos.gateway.onebot_ws import OneBotWSGateway
 from kairos.llm.router import LLMRouter
 from kairos.main import MultiBotManager
@@ -208,6 +206,11 @@ class OneBotPeer:
         async for frame in self._socket:
             assert frame.type is aiohttp.WSMsgType.TEXT
             action = frame.json()
+            if action["action"] == "get_status":
+                await self._socket.send_json(
+                    {"status": "ok", "retcode": 0, "data": {"online": True}, "echo": action["echo"]}
+                )
+                continue
             if action["action"] == "set_msg_emoji_like":
                 await self._socket.send_json(
                     {"status": "ok", "retcode": 0, "data": {"result": True}, "echo": action["echo"]}
@@ -272,8 +275,7 @@ class Replay:
     close: Callable[[], Awaitable[None]]
 
 
-def _config_files(
-    tmp_path: Path,
+def _replay_profiles(
     api_port: int,
     normal: float,
     trigger_mode: str | None,
@@ -281,19 +283,8 @@ def _config_files(
     gemini: bool,
     debug: bool,
     lin_options: dict[str, Any],
-) -> Path:
-    global_path = tmp_path / "settings.yaml"
-    global_path.write_text(
-        yaml.safe_dump(
-            {
-                "postgres": {"dsn": "postgresql://unused"},
-                "onebot_ws": {"port": 0, "access_token": "${KAIROS_E2E_WS_TOKEN}"},
-            }
-        ),
-        encoding="utf-8",
-    )
-    bots = tmp_path / "bots"
-    bots.mkdir()
+) -> list[BotProfile]:
+    profiles = []
     for bot_id, self_id, nickname, model_key in (
         (_LIN_BOT_ID, _LIN_ID, "林小满", _CHAT_MODEL),
         (_CHEN_BOT_ID, _CHEN_ID, "陈阿呆", "chen_adai"),
@@ -301,7 +292,7 @@ def _config_files(
         model = {
             "provider": "openai_compatible",
             "base_url": f"http://127.0.0.1:{api_port}/v1",
-            "api_key": "${KAIROS_E2E_MODEL_KEY}",
+            "api_key": _MODEL_KEY,
             "model": model_key,
             "max_retries": 0,
         }
@@ -317,30 +308,28 @@ def _config_files(
             model.update(
                 provider="google_ai_studio",
                 base_url=f"http://127.0.0.1:{api_port}/v1beta",
-                api_key="${KAIROS_E2E_GEMINI_KEY}",
+                api_key=_GEMINI_KEY,
                 model="gemini-3.5-flash-lite",
                 thinking_level="minimal",
             )
-        (bots / f"{bot_id}.yaml").write_text(
-            yaml.safe_dump(
+        profiles.append(
+            BotProfile.model_validate(
                 {
+                    "bot_id": bot_id,
                     "self_id": self_id,
                     "nickname": nickname,
                     "persona_prompt": f"我是{nickname}。",
                     "llm": models,
                     "allowed_groups": [_GROUP],
-                    **({"trigger_mode": trigger_mode} if trigger_mode is not None else {}),
+                    "trigger_mode": trigger_mode,
                     "debug_groups": [_GROUP] if debug and bot_id == _LIN_BOT_ID else [],
                     "debounce": {"normal_seconds": normal, "mention_seconds": 0.015},
                     "rate_limit": {"cooldown_seconds": 0, "peer_bot_max_turns": 2},
                     **options,
-                },
-                allow_unicode=True,
-            ),
-            encoding="utf-8",
+                }
+            )
         )
-    (bots / "3.yaml").write_text("self_id: ${KAIROS_UNUSED_BOT}", encoding="utf-8")
-    return global_path
+    return profiles
 
 
 async def _cancel(task: asyncio.Task[None]) -> None:
@@ -350,14 +339,7 @@ async def _cancel(task: asyncio.Task[None]) -> None:
 
 
 @pytest.fixture
-async def make_replay(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> AsyncIterator[Callable[..., Awaitable[Replay]]]:
-    monkeypatch.setenv("KAIROS_E2E_WS_TOKEN", _TOKEN)
-    monkeypatch.setenv("KAIROS_E2E_MODEL_KEY", _MODEL_KEY)
-    monkeypatch.setenv("KAIROS_E2E_GEMINI_KEY", _GEMINI_KEY)
-    monkeypatch.setenv("KAIROS_ENABLED_BOTS", f"{_LIN_BOT_ID},{_CHEN_BOT_ID}")
-    case_numbers = count()
+async def make_replay() -> AsyncIterator[Callable[..., Awaitable[Replay]]]:
     async with AsyncExitStack() as fixture_resources:
 
         async def start(
@@ -380,29 +362,21 @@ async def make_replay(
             resources.push_async_callback(runner.cleanup)
             await web.TCPSite(runner, "127.0.0.1", 0).start()
 
-            directory = tmp_path / f"replay-{next(case_numbers)}"
-            directory.mkdir()
-            config = load_global_config(
-                _config_files(
-                    directory,
-                    runner.addresses[0][1],
-                    normal,
-                    trigger_mode,
-                    gemini=gemini,
-                    debug=debug,
-                    lin_options=lin_options or {},
-                )
+            profiles = _replay_profiles(
+                runner.addresses[0][1],
+                normal,
+                trigger_mode,
+                gemini=gemini,
+                debug=debug,
+                lin_options=lin_options or {},
             )
-            profiles = load_bot_profiles(directory / "bots", config)
             assert {profile.self_id for profile in profiles} == {_LIN_ID, _CHEN_ID}
             store = store if store is not None else MemoryStore()
-            llm = LLMRouter(
-                config.llm_models, transport=httpx.AsyncHTTPTransport(http2=True, trust_env=False)
-            )
+            llm = LLMRouter({}, transport=httpx.AsyncHTTPTransport(http2=True, trust_env=False))
             resources.push_async_callback(llm.aclose)
             audit = AuditLogger(store)
             resources.push_async_callback(audit.drain)
-            gateway = OneBotWSGateway(config.onebot_ws)
+            gateway = OneBotWSGateway(OneBotWSConfig(port=0, access_token=_TOKEN))
             manager = MultiBotManager(
                 profiles,
                 store,
@@ -428,7 +402,7 @@ async def make_replay(
             for self_id in (_LIN_ID, _CHEN_ID):
                 socket = await resources.enter_async_context(
                     client.ws_connect(
-                        f"http://127.0.0.1:{gateway.port}{config.onebot_ws.path}",
+                        f"http://127.0.0.1:{gateway.port}{gateway.config.path}",
                         headers={"X-Self-ID": str(self_id), "Authorization": f"Bearer {_TOKEN}"},
                     )
                 )
@@ -534,7 +508,8 @@ async def test_model_endpoint_error_is_delivered_to_a_group_without_debug(make_r
 
 async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_replay) -> None:
     case = await make_replay(trigger_mode=None, gemini=True, debug=True)
-    long_reply = "我在。\n\n" + "这是一段可以完整发出去的说明。" * 120
+    reply_parts = ["我在。", "这是一段可以完整发出去的说明。" * 120]
+    long_reply = "\n\n".join(reply_parts)
     reply_thought = "直接问候适合回一句。"
     silent_thought = "话题已经由另一位群友回答。"
     case.model.planned.extend(
@@ -550,15 +525,15 @@ async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_repl
     assert first["generationConfig"] == {
         "thinkingConfig": {"thinkingLevel": "MINIMAL"},
     }
-    reply = await case.lin.next_send()
-    assert reply.segments == _text(long_reply)
-    (saved,) = await case.store.written(_LIN_BOT_ID, reply.msg_id)
-    assert saved.content == long_reply
+    replies = [await case.lin.next_send() for _ in reply_parts]
+    assert [reply.segments for reply in replies] == [_text(part) for part in reply_parts]
+    saved = await case.store.written(_LIN_BOT_ID, *(reply.msg_id for reply in replies))
+    assert [message.content for message in saved] == reply_parts
 
     await case.lin.group_message(72, _text("林小满，再确认一下？"))
     later = await case.model.next_request()
     assert [item["parts"] for item in later["contents"] if item["role"] == "model"] == [
-        [{"text": long_reply}]
+        [{"text": "\n".join(reply_parts)}]
     ]
     assert all(reply_thought not in str(item) for item in later["contents"])
     silent_debug = await case.lin.next_send()
