@@ -36,6 +36,20 @@ _SELECT_RECENT_MESSAGES = """
     LIMIT $3
 """
 
+_SELECT_RECENT_MESSAGES_AFTER_RESET = """
+    WITH anchor AS (
+        SELECT id FROM group_messages
+        WHERE bot_id = $1 AND group_id = $2 AND msg_id = $4
+    )
+    SELECT bot_id, group_id, msg_id, sender_qq, sender_alias, content,
+           reply_to_msg_id, is_bot, created_at
+    FROM group_messages
+    WHERE bot_id = $1 AND group_id = $2
+      AND ($4::text IS NULL OR COALESCE(id > (SELECT id FROM anchor), created_at > $5))
+    ORDER BY id DESC
+    LIMIT $3
+"""
+
 _INSERT_AUDIT_LOG = """
     INSERT INTO decision_audit_logs (
         bot_id, group_id, context_snapshot, gate_output, main_vetoed, final_reply,
@@ -71,17 +85,25 @@ _INSERT_RESET_SUMMARY = """
 
 _SELECT_RECENT_SUMMARIES = """
     WITH latest_reset AS (
-        SELECT max(created_at) AS reset_at FROM context_summaries
+        SELECT * FROM context_summaries
         WHERE bot_id = $1 AND group_id = $2 AND summary_text = ''
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+    ), recent AS (
+        SELECT * FROM context_summaries
+        WHERE bot_id = $1 AND group_id = $2 AND summary_text <> ''
+          AND created_at > COALESCE((SELECT created_at FROM latest_reset), '-infinity')
+        ORDER BY covered_until_at DESC, id DESC
+        LIMIT $3
     )
     SELECT bot_id, group_id, summary_text, covered_until_msg_id, covered_until_at,
            token_estimate, created_at
-    FROM context_summaries CROSS JOIN latest_reset
-    WHERE bot_id = $1 AND group_id = $2
-      AND (reset_at IS NULL OR (summary_text <> '' AND created_at > reset_at)
-           OR (summary_text = '' AND created_at = reset_at))
+    FROM (
+        SELECT * FROM recent
+        UNION ALL
+        SELECT * FROM latest_reset
+    ) AS history
     ORDER BY covered_until_at DESC, id DESC
-    LIMIT $3
 """
 
 _UPSERT_IMPRESSION = """
@@ -255,25 +277,27 @@ class PgStore:
     ) -> list[NormalizedMessage]:
         """Restore individual arrivals in chronological order for session warmup."""
         rows = await self._connected_pool().fetch(_SELECT_RECENT_MESSAGES, bot_id, group_id, limit)
-        return [
-            NormalizedMessage(
-                bot_id=row["bot_id"],
-                group_id=row["group_id"],
-                msg_id=row["msg_id"],
-                last_msg_id=row["msg_id"],
-                sender_qq=row["sender_qq"],
-                sender_alias=row["sender_alias"],
-                content=row["content"],
-                reply_to_msg_id=row["reply_to_msg_id"],
-                is_bot=row["is_bot"],
-                is_at_bot=False,
-                is_reply_to_bot=False,
-                is_peer_bot=False,
-                created_at=row["created_at"],
-                latest_at=row["created_at"],
-            )
-            for row in reversed(rows)
-        ]
+        return _restored_messages(rows)
+
+    async def load_recent_messages_after_reset(
+        self, bot_id: str, group_id: int, watermark: ContextSummary | None = None, limit: int = 40
+    ) -> list[NormalizedMessage]:
+        """Restore receipt order, applying a persisted reset boundary when supplied."""
+        if watermark is not None and (
+            watermark.bot_id != bot_id or watermark.group_id != group_id or watermark.summary_text
+        ):
+            raise ValueError("A reset marker for the requested group is required")
+        if limit <= 0:
+            return []
+        rows = await self._connected_pool().fetch(
+            _SELECT_RECENT_MESSAGES_AFTER_RESET,
+            bot_id,
+            group_id,
+            limit,
+            watermark.covered_until_msg_id if watermark is not None else None,
+            watermark.covered_until_at if watermark is not None else None,
+        )
+        return _restored_messages(rows)
 
     async def save_audit_log(self, record: AuditRecord) -> None:
         await self._connected_pool().execute(
@@ -469,3 +493,25 @@ class PgStore:
             return result == 1
         except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
             return False
+
+
+def _restored_messages(rows: Sequence[asyncpg.Record]) -> list[NormalizedMessage]:
+    return [
+        NormalizedMessage(
+            bot_id=row["bot_id"],
+            group_id=row["group_id"],
+            msg_id=row["msg_id"],
+            last_msg_id=row["msg_id"],
+            sender_qq=row["sender_qq"],
+            sender_alias=row["sender_alias"],
+            content=row["content"],
+            reply_to_msg_id=row["reply_to_msg_id"],
+            is_bot=row["is_bot"],
+            is_at_bot=False,
+            is_reply_to_bot=False,
+            is_peer_bot=False,
+            created_at=row["created_at"],
+            latest_at=row["created_at"],
+        )
+        for row in reversed(rows)
+    ]

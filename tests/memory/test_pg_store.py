@@ -19,7 +19,7 @@ from alembic.config import Config
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from kairos.config import PostgresConfig
+from kairos.config import BotProfile, PostgresConfig
 from kairos.memory.pg_store import PgStore
 from kairos.models import (
     AuditRecord,
@@ -30,6 +30,7 @@ from kairos.models import (
     NormalizedMessage,
     UserImpression,
 )
+from kairos.runtime.group_session import GroupSession
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _MOCK_DSN = "postgresql://example.invalid/kairos"
@@ -708,3 +709,59 @@ async def test_real_postgres_proactive_share_quota_serializes_and_survives_new_p
             )
         finally:
             await observer.execute("DELETE FROM decision_audit_logs WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_disagree() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_reset_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("first", bot_id=bot_id, created_at=_NOW + timedelta(seconds=3))
+    old_reply = _message(
+        "old_reply", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=750_000)
+    ).model_copy(update={"is_bot": True})
+    new = _message("new", bot_id=bot_id, created_at=_NOW)
+    following = _message("following", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            await store.save_message(first)
+            await store.save_message(old_reply)
+            cold = GroupSession(profile, 200)
+            cold.warmup(await store.load_recent_messages_after_reset(bot_id, 200))
+            marker = await cold.reset_context_durably(store.save_summary)
+            assert marker.covered_until_msg_id == old_reply.msg_id
+            assert marker.covered_until_at == first.created_at
+
+            await store.save_message(new)
+            await store.save_message(following)
+            # The fallback time is later than both arrivals, so receiving both proves
+            # that the stored reset anchor is used and applied before the history limit.
+            rows = await store.load_recent_messages_after_reset(bot_id, 200, marker, limit=2)
+            assert rows == [new, following]
+            restored = GroupSession(profile, 200)
+            restored.warmup(rows, [marker], history_after_reset=True)
+            assert [message.last_msg_id for message in restored.buffer] == [following.msg_id]
+            assert len(restored.buffer) == 1 and restored.buffer[-1].msg_id == new.msg_id
+
+            summary = _summary(bot_id, "covered", at=marker.created_at + timedelta(seconds=1))
+            await store.save_summary(summary)
+            assert await store.load_recent_summaries(bot_id, 200, limit=1) == [marker, summary]
+
+            unknown = marker.model_copy(
+                update={"covered_until_msg_id": "missing", "covered_until_at": _NOW}
+            )
+            assert await store.load_recent_messages_after_reset(bot_id, 200, unknown, limit=1) == [
+                following
+            ]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)

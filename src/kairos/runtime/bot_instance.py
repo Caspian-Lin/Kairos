@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -56,6 +57,7 @@ from kairos.protocols import (
     LLMClient,
     MessageStore,
     OneBotSender,
+    ResetHistoryStore,
     SummaryStore,
     ToolRegistryProtocol,
     ToolSandboxProtocol,
@@ -288,12 +290,14 @@ class BotRuntime:
         )
         self._initializing: dict[int, asyncio.Lock] = {}
         self._write_locks: dict[int, asyncio.Lock] = {}
-        self._writes: set[asyncio.Task[None]] = set()
+        self._writes: dict[asyncio.Task[None], int] = {}
         self._background: set[asyncio.Task[None]] = set()
+        self._pending_resets: Counter[int] = Counter()
         self._closing = False
+        self.background_started = False
 
     async def handle_online(self) -> None:
-        self._start_slow_brain()
+        self.start_background()
         if not self._closing and self.profile.allowed_groups and self.fsm.allows_proactive_share():
             hour = datetime.now(_GREETING_TIMEZONE).hour
             await self._send_status(
@@ -356,7 +360,7 @@ class BotRuntime:
 
         received_at = monotonic()
         self._last_inbound[event.group_id] = received_at
-        self._start_slow_brain()
+        self.start_background()
         try:
             session = await self._get_session(event.group_id)
         except Exception as error:
@@ -401,9 +405,15 @@ class BotRuntime:
         if self._owns_memory_worker and self._memory_worker is not None:
             await self._memory_worker.shutdown()
 
-    def _start_slow_brain(self) -> None:
-        if not self._closing and self.slow_brain is not None:
+    def start_background(self) -> None:
+        if self._closing:
+            return
+        self.background_started = True
+        if self.slow_brain is not None:
             self.slow_brain.start()
+
+    def _context_superseded(self, session: GroupSession, generation: int) -> bool:
+        return session.context_generation != generation or session.group_id in self._pending_resets
 
     def gate_stats(self) -> dict[str, int]:
         stats = (
@@ -448,6 +458,10 @@ class BotRuntime:
         worker = self._memory_worker
 
         async def save_watermark(watermark: ContextSummary) -> None:
+            # The latest pre-reset arrival must be visible as the database replay anchor.
+            await asyncio.gather(
+                *(task for task, group in self._writes.items() if group == group_id)
+            )
             if worker is None:
                 await store.save_summary(watermark)
             else:
@@ -455,19 +469,25 @@ class BotRuntime:
                     self.profile.bot_id, group_id, watermark, clear_hot_memory=clear_hot_memory
                 )
 
-        async with session.pipeline_lock:
-            before_count, before_tokens = len(session.buffer), self._context_size(session)
-            await session.reset_context_durably(save_watermark)
-            result = ContextOperationResult(
-                bot_id=self.profile.bot_id,
-                group_id=group_id,
-                operation="reset",
-                status="succeeded",
-                before_tokens=before_tokens,
-                after_tokens=self._context_size(session),
-                cleared_messages=before_count,
-                context_generation=session.context_generation,
-            )
+        self._pending_resets[group_id] += 1
+        try:
+            async with session.pipeline_lock:
+                before_count, before_tokens = len(session.buffer), self._context_size(session)
+                await session.reset_context_durably(save_watermark)
+                result = ContextOperationResult(
+                    bot_id=self.profile.bot_id,
+                    group_id=group_id,
+                    operation="reset",
+                    status="succeeded",
+                    before_tokens=before_tokens,
+                    after_tokens=self._context_size(session),
+                    cleared_messages=before_count,
+                    context_generation=session.context_generation,
+                )
+        finally:
+            self._pending_resets[group_id] -= 1
+            if self._pending_resets[group_id] == 0:
+                del self._pending_resets[group_id]
         _log.info("manual_context_reset", **result.model_dump(mode="json"))
         return result
 
@@ -532,12 +552,23 @@ class BotRuntime:
             if (session := self.sessions.get(group_id)) is not None:
                 return session
 
-            history, summaries = await asyncio.gather(
-                self._store.load_recent_messages(
-                    self.profile.bot_id, group_id, limit=self.profile.ring_buffer_size
-                ),
-                self._restore_summaries(group_id),
+            summaries = await self._restore_summaries(group_id)
+            reset_marker = max(
+                (summary for summary in summaries if not summary.summary_text),
+                key=lambda summary: summary.created_at,
+                default=None,
             )
+            limit = self.profile.ring_buffer_size
+            if isinstance(self._store, ResetHistoryStore):
+                history = await self._store.load_recent_messages_after_reset(
+                    self.profile.bot_id, group_id, reset_marker, limit=limit
+                )
+                history_after_reset = reset_marker is not None
+            else:
+                history = await self._store.load_recent_messages(
+                    self.profile.bot_id, group_id, limit=limit
+                )
+                history_after_reset = False
             if self._closing:
                 return None
             # PostgreSQL stores each arrival, while peer status depends on current hosting.
@@ -548,7 +579,12 @@ class BotRuntime:
                     message = message.model_copy(update={"is_peer_bot": is_peer})
                 restored.append(message)
             session = GroupSession(self.profile, group_id, self._gate_hook)
-            session.warmup(restored, summaries, compactor=self._compactor)
+            session.warmup(
+                restored,
+                summaries,
+                compactor=self._compactor,
+                history_after_reset=history_after_reset,
+            )
             self._write_locks[group_id] = asyncio.Lock()
             self.sessions[group_id] = session
             self._initializing.pop(group_id)
@@ -568,19 +604,19 @@ class BotRuntime:
             return await self._summary_store.load_recent_summaries(
                 self.profile.bot_id, group_id, limit=self.profile.compaction.max_persisted_summaries
             )
-        except Exception as exc:  # noqa: BLE001 - A cold summary read failure leaves raw history usable.
+        except Exception as exc:
             _log.warning(
                 "context_summary_restore_failed",
                 bot_id=self.profile.bot_id,
                 group_id=group_id,
                 error_type=type(exc).__name__,
             )
-            return []
+            raise
 
     def _schedule_write(self, message: NormalizedMessage) -> None:
         task = asyncio.create_task(self._persist_message(message))
-        self._writes.add(task)
-        task.add_done_callback(self._writes.discard)
+        self._writes[task] = message.group_id
+        task.add_done_callback(self._writes.pop)
 
     async def _persist_message(self, message: NormalizedMessage) -> None:
         # Preserve insertion order when arrivals share a OneBot timestamp.
@@ -639,9 +675,12 @@ class BotRuntime:
                 trace.set_step_detail(
                     "L0_ingest", debounce_wait_ms=max(0, int((monotonic() - received_at) * 1000))
                 )
-                if queued_generation != session.context_generation and not any(
-                    trigger_message.last_msg_id in (msg.msg_id, msg.last_msg_id)
-                    for msg in session.buffer
+                if session.group_id in self._pending_resets or (
+                    queued_generation != session.context_generation
+                    and not any(
+                        trigger_message.last_msg_id in (msg.msg_id, msg.last_msg_id)
+                        for msg in session.buffer
+                    )
                 ):
                     outcome = "CONTEXT_RESET"
                 else:
@@ -649,11 +688,17 @@ class BotRuntime:
                         session, received_at, trigger_message, trace
                     )
         except Exception as error:
-            outcome = "ERROR"
-            trace.end("error", error_type=type(error).__name__)
-            if self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
-                await self._report_group_error(session.group_id, trigger_message.last_msg_id, error)
-            raise
+            if session.group_id in self._pending_resets:
+                outcome = "CONTEXT_RESET"
+                trace.end("skipped", reason="context_reset")
+            else:
+                outcome = "ERROR"
+                trace.end("error", error_type=type(error).__name__)
+                if self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
+                    await self._report_group_error(
+                        session.group_id, trigger_message.last_msg_id, error
+                    )
+                raise
         finally:
             self._veto_count += int(trace.vetoed)
             trace.finish(outcome, self._trace_store)
@@ -754,7 +799,7 @@ class BotRuntime:
                 recent_messages_limit=self.profile.gate.recent_messages_limit,
                 gate_latency_ms=gate_decision.latency_ms,
             )
-            if generation != session.context_generation:
+            if self._context_superseded(session, generation):
                 return "CONTEXT_RESET"
             if not self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
                 return "FSM_SLEEPING"
@@ -803,6 +848,8 @@ class BotRuntime:
         else:
             trace.end("skipped", skip_reason="gate_disabled")
 
+        if self._context_superseded(session, generation):
+            return "CONTEXT_RESET"
         trace.start("hot_memory_and_tools")
         tools = (
             registry.resolve_definitions(
@@ -818,7 +865,12 @@ class BotRuntime:
         )
         targets_history = history
         warm_memory = None
-        if session.m2_enabled or self.profile.activity.enabled or self.workspace is not None:
+        if (
+            session.m2_enabled
+            or session.summaries
+            or self.profile.activity.enabled
+            or self.workspace is not None
+        ):
             warm_memory, history = self._hot_context(session, history, threads)
         active_threads = warm_memory.threads if warm_memory is not None else threads
         trace.end(
@@ -909,6 +961,7 @@ class BotRuntime:
             session.llm_session_id,
             tools,
             lambda facts: build_context(tool_facts=facts),
+            lambda: not self._context_superseded(session, generation),
         )
         trace.end(
             model=result.model,
@@ -921,7 +974,7 @@ class BotRuntime:
             tool_calls=[call.name for call in result.tool_calls],
             tool_results=[fact.model_dump(mode="json") for fact in facts],
         )
-        if generation != session.context_generation:
+        if self._context_superseded(session, generation):
             return "CONTEXT_RESET"
         if not self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
             return "FSM_SLEEPING"
@@ -932,7 +985,7 @@ class BotRuntime:
             enable_react=session.m2_enabled,
         )
         reply_text, media = await self._resolve_media(processed.content)
-        if generation != session.context_generation:
+        if self._context_superseded(session, generation):
             trace.end("skipped", reason="context_reset")
             return "CONTEXT_RESET"
         if processed.content and not (reply_text or media):
@@ -1065,6 +1118,7 @@ class BotRuntime:
         session_id: str,
         tools: list[ToolDefinition],
         build_followup: Callable[[Sequence[ToolExecutionResult]], list[ChatMessage]],
+        context_is_current: Callable[[], bool],
     ) -> tuple[LLMResult, list[ToolExecutionResult]]:
         sandbox = self._tool_sandbox
         overrides: dict[str, list[ToolDefinition]] = {"tools": tools} if tools else {}
@@ -1076,9 +1130,11 @@ class BotRuntime:
             allowed_names = {tool.name for tool in tools}
             for round_index in range(sandbox.max_rounds):
                 calls = [call for call in result.tool_calls if call.name in allowed_names]
-                if not calls:
+                if not calls or not context_is_current():
                     break
                 facts.extend(await sandbox.execute(self.profile, calls, round_index=round_index))
+                if not context_is_current():
+                    break
                 followup = build_followup(facts)
                 result = await self._llm.chat_completion(
                     self.profile.chat_model_key,
@@ -1134,7 +1190,7 @@ class BotRuntime:
                 if delay > 0:
                     await asyncio.sleep(delay)
             if (
-                generation != session.context_generation
+                self._context_superseded(session, generation)
                 or not self.fsm.allows_ambient_reply(addressed=addressed)[0]
             ):
                 break
@@ -1166,9 +1222,11 @@ class BotRuntime:
         if message_id is None:
             raise OneBotSendError("Reply has no message receipt")
         stored_text = text if media is None else f"{text} [图片:{media.relpath}]".strip()
-        if generation == session.context_generation:
+        if not self._context_superseded(session, generation):
             self._schedule_write(
-                session.record_bot_message(message_id, stored_text, datetime.now(UTC), reply_to)
+                session.record_bot_message(
+                    message_id, stored_text, datetime.now(UTC).replace(microsecond=0), reply_to
+                )
             )
         if media is not None and workspace is not None:
             self._start_background(
@@ -1435,7 +1493,7 @@ class SlowBrainScheduler:
         return (
             self._can_share(event.group_id)
             and event.sequence == session.seq
-            and event.context_generation == session.context_generation
+            and not self._runtime._context_superseded(session, event.context_generation)
             and event.item.expires_at > datetime.now(UTC)
         )
 
@@ -1487,10 +1545,10 @@ class SlowBrainScheduler:
         )
         if not reserved:
             return False
-        async with session.pipeline_lock:
-            if not self._still_eligible(event, session):
-                return False
-            await runtime._send_bubble(session, caption, media, None)
+        # Never hold up a real conversation while a proactive send waits for OneBot's receipt.
+        if session.pipeline_lock.locked() or not self._still_eligible(event, session):
+            return False
+        await runtime._send_bubble(session, caption, media, None)
         await runtime._mark_inspiration(event.item, InspirationStatus.SHARED)
         _log.info("proactive_share_sent", bot_id=profile.bot_id, group_id=event.group_id)
         return True

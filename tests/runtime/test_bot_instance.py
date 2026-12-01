@@ -1,18 +1,22 @@
 import asyncio
 import json
+import logging
 import signal
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from itertools import count
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from aiohttp import ClientSession
 from conftest import FakeSender, FakeStore
 from structlog.testing import capture_logs
 
 from kairos import main as entry_point
+from kairos.activities.twitter_rss import TwitterRssActivity
 from kairos.config import (
     BotProfile,
     DebounceConfig,
@@ -21,6 +25,7 @@ from kairos.config import (
     PostgresConfig,
     RateLimitConfig,
     ReplySplitConfig,
+    WorkspaceConfig,
 )
 from kairos.gateway.onebot_ws import OneBotSendError, OneBotWSGateway
 from kairos.harness.tool_registry import ToolRegistry
@@ -28,7 +33,10 @@ from kairos.llm import LLMRequestError
 from kairos.main import MultiBotManager
 from kairos.models import (
     AuditRecord,
+    BotFsmState,
     ContextSummary,
+    InspirationItem,
+    InspirationStatus,
     LLMResult,
     MemoryNote,
     MessageSegment,
@@ -37,8 +45,9 @@ from kairos.models import (
     ToolDefinition,
     ToolSpec,
 )
-from kairos.protocols import LLMClient
+from kairos.protocols import InspirationStore, LLMClient
 from kairos.runtime import bot_instance
+from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.trace_store import PipelineTraceStore
 
@@ -728,6 +737,167 @@ async def test_manual_reset_persists_before_erasing_context_with_compaction_disa
     assert marker.summary_text == "" and marker.covered_until_msg_id == "1001"
 
 
+async def test_cancelled_admin_reset_finishes_the_persisted_change(make_case) -> None:
+    case = make_case([_profile()])
+    await case.manager.handle_group_event(_event("10"))
+    await case.next_audit()
+    session = case.manager.get_runtime("first").sessions[_GROUP]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def persist(_marker: ContextSummary) -> None:
+        entered.set()
+        await release.wait()
+
+    case.store.save_summary.side_effect = persist
+    task = asyncio.create_task(case.manager.manual_reset_group_context("first", _GROUP))
+    await asyncio.wait_for(entered.wait(), 1)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert session.context_generation == 1
+    assert not session.buffer
+
+
+async def test_admin_reset_discards_the_active_model_response(make_case) -> None:
+    case = make_case([_profile()])
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def waiting_model(*_args: object, **_kwargs: object) -> LLMResult:
+        entered.set()
+        await release.wait()
+        return _result("已经被重置的旧回答")
+
+    case.llm.chat_completion.side_effect = waiting_model
+    await case.manager.handle_group_event(_event("10", mention=True))
+    await asyncio.wait_for(entered.wait(), 1)
+    runtime = case.manager.get_runtime("first")
+    reset = asyncio.create_task(case.manager.manual_reset_group_context("first", _GROUP))
+    try:
+        async with asyncio.timeout(1):
+            while _GROUP not in runtime._pending_resets:
+                await asyncio.sleep(0)
+    finally:
+        release.set()
+    result = await asyncio.wait_for(reset, 1)
+    assert result.status == "succeeded"
+    case.sender.send_group_msg.assert_not_awaited()
+    assert case.traces.list_recent(limit=1)[0].outcome == "CONTEXT_RESET"
+
+
+async def test_manual_compaction_preserves_model_context_with_automatic_features_off(
+    make_case,
+) -> None:
+    profile = _profile()
+    profile.worker_model_key = profile.chat_model_key
+    case = make_case([profile])
+    case.store.load_recent_messages.return_value = [
+        _history("1", 42, "U1", "已经商量过周五的安排"),
+        _history("2", 43, "U2", "第二件事"),
+        _history("3", 44, "U3", "最近消息"),
+    ]
+    summary = "大家决定周五见"
+    case.llm.chat_completion.side_effect = [_result(summary), _result()]
+    result = await case.manager.manual_compact_group_context("first", _GROUP)
+    assert result.status == "succeeded" and result.summary_preview == summary
+    assert case.manager.memory_worker is None
+    await case.manager.handle_group_event(_event("10", text="接着聊", mention=True))
+    audit = await case.next_audit()
+    context = " ".join(turn["content"] for turn in audit.context_snapshot)
+    assert summary in context
+    assert "已经商量过周五的安排" not in context
+
+
+async def test_cold_context_load_retries_before_replaying_history_if_watermark_query_fails(
+    make_case,
+) -> None:
+    case = make_case([_profile()])
+    old = _history("8", 42, "U1", "重置前的历史")
+    case.store.load_recent_messages.return_value = [old]
+    marker = ContextSummary(
+        bot_id="first",
+        group_id=_GROUP,
+        summary_text="",
+        covered_until_msg_id=old.msg_id,
+        covered_until_at=old.latest_at,
+        token_estimate=0,
+        created_at=_TIME,
+    )
+    case.store.load_recent_summaries.side_effect = [OSError("summary read failed"), [marker]]
+
+    with pytest.raises(OSError, match="summary read failed"):
+        await case.manager.handle_group_event(_event("9"))
+    assert _GROUP not in case.manager.get_runtime("first").sessions
+    case.store.load_recent_messages.assert_not_awaited()
+    case.llm.chat_completion.assert_not_awaited()
+
+    await case.manager.handle_group_event(_event("10", text="重置后的消息", mention=True))
+    audit = await case.next_audit()
+    rendered = " ".join(turn["content"] for turn in audit.context_snapshot)
+    assert "重置后的消息" in rendered
+    assert "重置前的历史" not in rendered
+
+
+async def test_proactive_receipt_does_not_block_next_chat_turn(tmp_path: Path, make_case) -> None:
+    profile = _profile()
+    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.activity.enabled = True
+    profile.activity.quiet_window_minutes = (0, 5)
+    case = make_case([_profile()])
+    store = Mock(spec=InspirationStore)
+    now = datetime.now(UTC)
+    store.pick_shareable_inspiration.return_value = InspirationItem(
+        id=7,
+        bot_id=profile.bot_id,
+        source="rss",
+        external_id="inspiration",
+        summary="一件很有意思的事",
+        score=9.5,
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    store.reserve_proactive_share.return_value = True
+    store.mark_inspiration_status.return_value = True
+    runtime = bot_instance.BotRuntime(
+        profile,
+        {1},
+        case.store,
+        case.llm,
+        case.sender,
+        case.audit,
+        inspiration_store=store,
+        workspace=BotWorkspaceSandbox(profile.bot_id, profile.workspace),
+    )
+    runtime.fsm.override(BotFsmState.CHATTING)
+    runtime._last_inbound[_GROUP] = bot_instance.monotonic()
+    await runtime._get_session(_GROUP)
+    assert runtime.slow_brain is not None
+    proactive_started, release = asyncio.Event(), asyncio.Event()
+    case.llm.chat_completion.side_effect = lambda *args, **kwargs: _result(
+        "刚想起这事" if kwargs["session_id"].endswith(":proactive_share") else _REPLY
+    )
+
+    async def send(_self_id: int, _group_id: int, text: str, **_kwargs: object) -> str:
+        if text == "刚想起这事":
+            proactive_started.set()
+            await release.wait()
+            return "proactive"
+        return "fast"
+
+    case.sender.send_group_msg.side_effect = send
+    job = asyncio.create_task(runtime.slow_brain.run_cycle())
+    try:
+        await asyncio.wait_for(proactive_started.wait(), 1)
+        await runtime.handle_group_event(_event("10", mention=True))
+        assert (await case.next_audit()).final_reply == _REPLY
+        assert not job.done()
+    finally:
+        release.set()
+        await job
+        await runtime.shutdown()
+    store.mark_inspiration_status.assert_awaited_once_with("first", 7, InspirationStatus.SHARED)
+
+
 @pytest.mark.parametrize("start_fails, restart", [(False, False), (True, False), (False, True)])
 async def test_main_cleans_up_in_order_after_signal_or_start_failure(
     monkeypatch: pytest.MonkeyPatch, start_fails: bool, restart: bool
@@ -803,6 +973,52 @@ async def test_main_cleans_up_in_order_after_signal_or_start_failure(
     assert not signals
 
 
+async def test_main_keeps_private_rss_urls_out_of_httpx_request_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    subscription = "synthetic-rss-subscription"
+    profile = _profile()
+    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.activity.enabled = True
+    profile.activity.rss_feeds = [f"https://feeds.invalid/rss?subscription={subscription}"]
+    profile.worker_model_key = "worker"
+    workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
+    controller = entry_point.RestartController()
+    received = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        received.append(request)
+        return httpx.Response(403)
+
+    async def start() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            activity = TwitterRssActivity(client, Mock(spec=LLMClient))
+            assert await activity.run(profile, workspace) == []
+        controller.stop.set()
+
+    logger = logging.getLogger("httpx")
+    monkeypatch.setattr(logger, "filters", [])
+    store = Mock(connect=AsyncMock(), close=AsyncMock())
+    monkeypatch.setattr(entry_point, "PgStore", Mock(return_value=store))
+    monkeypatch.setattr(
+        entry_point,
+        "OneBotWSGateway",
+        Mock(return_value=Mock(port=8080, start=AsyncMock(side_effect=start), stop=AsyncMock())),
+    )
+    config = GlobalConfig(postgres=PostgresConfig(dsn="postgresql://mock"))
+    with caplog.at_level(logging.INFO, logger="httpx"), capture_logs() as events:
+        await entry_point.run(config, [profile], restart_controller=controller)
+        assert logger.level == logging.INFO
+
+    assert len(received) == 1 and received[0].url.params["subscription"] == subscription
+    assert "HTTP Request:" not in caplog.text and subscription not in caplog.text
+    assert any(
+        entry["event"] == "slow_brain_activity_failed" and entry["error_type"] == "HTTPStatusError"
+        for entry in events
+    )
+    assert subscription not in repr(events)
+
+
 @pytest.mark.parametrize("requested", [False, True])
 async def test_dynamic_tool_gating_and_trace_request_context(make_case, requested: bool) -> None:
     profile = _gated_profile()
@@ -874,10 +1090,15 @@ async def test_tracing_keeps_short_circuits_and_errors(make_case, mode: str) -> 
     assert (trace.request_context is not None) is (mode == "error")
 
 
-async def test_reload_switches_profile_on_same_websocket_and_rolls_back(make_case) -> None:
+async def test_reload_switches_profile_on_same_websocket_and_rolls_back(
+    make_case, tmp_path: Path
+) -> None:
     old, new = _profile(), _profile("second", 1)
+    old.allowed_groups = new.allowed_groups = [_GROUP]
+    new.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
     case = make_case([old])
     gateway = OneBotWSGateway(OneBotWSConfig(port=0), case.manager.handle_group_event)
+    gateway.on_bot_online = case.manager.handle_bot_online
     await gateway.start()
     try:
         async with (
@@ -888,11 +1109,17 @@ async def test_reload_switches_profile_on_same_websocket_and_rolls_back(make_cas
             ) as socket,
         ):
             original = case.manager.runtimes[1]
+            greeted, group, _, _ = await asyncio.wait_for(case.sends.get(), timeout=1)
+            assert (greeted, group) == (1, _GROUP)
+            assert original.background_started and original.slow_brain is None
             with pytest.raises(ValueError, match="distinct"):
                 await case.manager.reload_profiles([old, new], {})
             assert case.manager.runtimes[1] is original
             await case.manager.reload_profiles([new], {})
-            assert case.manager.runtimes[1].profile.bot_id == "second"
+            replacement = case.manager.runtimes[1]
+            assert replacement.profile.bot_id == "second"
+            assert replacement.slow_brain is not None and replacement.slow_brain._task is not None
+            case.sender.send_group_msg.assert_awaited_once()
             assert gateway.connected_self_ids == {1}
             await socket.send_json(
                 {

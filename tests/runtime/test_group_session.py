@@ -465,3 +465,21 @@ async def test_empty_durable_reset_saves_marker_and_snapshot_survives_live_chang
     restored = GroupSession(session.profile, _GROUP)
     restored.warmup([first], [marker])
     assert list(restored.buffer) == [first]
+
+
+async def test_durable_reset_anchors_latest_receipt_after_compaction_reorders_buffer(
+    session: GroupSession,
+) -> None:
+    sent = session.record_bot_message("sent", "旧回复", _NOW + timedelta(microseconds=750_000))
+    incoming = _event(1, "同秒后收到").model_copy(update={"timestamp": _NOW})
+    arrival, _ = session.ingest_event(incoming, _HOSTED)
+    assert arrival is not None
+
+    # Compaction can rebuild its uncovered buffer in source-time order.
+    session.buffer.clear()
+    session.buffer.extend([arrival, sent])
+    async with session.pipeline_lock:
+        marker = await session.reset_context_durably(AsyncMock())
+
+    assert marker.covered_until_msg_id == arrival.msg_id
+    assert marker.covered_until_at == sent.created_at

@@ -131,6 +131,13 @@ class MessageStore(Protocol):
     async def health_check(self) -> bool: ...
 
 
+@runtime_checkable
+class ResetHistoryStore(Protocol):
+    async def load_recent_messages_after_reset(
+        self, bot_id: str, group_id: int, watermark: ContextSummary | None = None, limit: int = 40
+    ) -> list[NormalizedMessage]: ...
+
+
 class SummaryStore(Protocol):
     async def save_summary(self, summary: ContextSummary) -> None: ...
 

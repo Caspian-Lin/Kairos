@@ -20,6 +20,7 @@ from kairos.config import (
     MemoryConfig,
     WorkspaceConfig,
 )
+from kairos.llm.router import LLMRequestError
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.models import (
     CompactionOutcome,
@@ -153,6 +154,35 @@ async def test_invalid_feed_and_redirect_do_not_stop_other_feeds(tmp_path: Path)
     assert paths == ["/xml", "/redirect", "/valid"]
     assert [item.summary for item in result] == ["旧房子"]
     llm.chat_completion.assert_awaited_once()
+
+
+async def test_rss_rating_error_preserves_valid_entries_before_and_after(tmp_path: Path) -> None:
+    profile = _profile(
+        tmp_path,
+        activity=ActivityConfig(enabled=True, rss_feeds=["https://feed.example.test/rss"]),
+    )
+    workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
+    feed = (
+        "<rss><channel>"
+        "<item><title>旧楼</title></item>"
+        "<item><title>本条评分失败</title></item>"
+        "<item><title>雨巷</title></item>"
+        "</channel></rss>"
+    )
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.side_effect = [
+        _completion('{"score": 9}'),
+        LLMRequestError("Model temporarily unavailable", 503),
+        _completion('{"score": 9}'),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, text=feed))
+    ) as client:
+        items = await TwitterRssActivity(client, llm).run(profile, workspace)
+
+    assert [item.summary for item in items] == ["旧楼", "雨巷"]
+    assert {entry.caption for entry in workspace.list_files("notes")} == {"旧楼", "雨巷"}
+    assert llm.chat_completion.await_count == 3
 
 
 async def test_image_provider_uses_inline_bytes_and_per_bot_cooldown(tmp_path: Path) -> None:

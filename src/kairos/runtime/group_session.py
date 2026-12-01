@@ -53,6 +53,7 @@ class GroupSession:
         self.context_generation = 0
         self._reset_watermark: ContextSummary | None = None
         self._arrivals_during_reset: int | None = None
+        self._latest_receipt: tuple[datetime, str] | None = None
         self.energy = profile.gate.energy_max
         self._energy_updated_at = monotonic()
         self.buffer: deque[NormalizedMessage] = deque(maxlen=profile.ring_buffer_size)
@@ -80,6 +81,7 @@ class GroupSession:
         summaries: Sequence[ContextSummary] = (),
         *,
         compactor: ContextCompactor | None = None,
+        history_after_reset: bool = False,
     ) -> None:
         """Rebuild a fresh session from persisted individual arrivals in time order."""
         scoped = [
@@ -109,21 +111,29 @@ class GroupSession:
                     for summary in scoped_summaries
                     if summary.summary_text and summary.created_at > marker.created_at
                 ]
-                # The store returns tied timestamps in arrival order.
-                anchor = next(
-                    (
-                        index
+                if not history_after_reset:
+                    # The store returns tied timestamps in arrival order.
+                    anchor = next(
+                        (
+                            index
+                            for index, message in enumerate(scoped)
+                            if message.last_msg_id == marker.covered_until_msg_id
+                        ),
+                        len(scoped),
+                    )
+                    anchor_matches_time = (
+                        anchor < len(scoped) and scoped[anchor].latest_at == marker.covered_until_at
+                    )
+                    replay = [
+                        message
                         for index, message in enumerate(scoped)
-                        if message.last_msg_id == marker.covered_until_msg_id
-                    ),
-                    len(scoped),
-                )
-                replay = [
-                    message
-                    for index, message in enumerate(scoped)
-                    if message.latest_at > marker.covered_until_at
-                    or (index > anchor and message.latest_at == marker.covered_until_at)
-                ]
+                        if message.latest_at > marker.covered_until_at
+                        or (
+                            anchor_matches_time
+                            and index > anchor
+                            and message.latest_at == marker.covered_until_at
+                        )
+                    ]
             if compactor is not None:
                 self.summaries, replay = compactor.merge_restored_context(scoped_summaries, replay)
             # Covered messages still identify known speakers and earlier bot receipts.
@@ -138,6 +148,8 @@ class GroupSession:
             if not message.is_bot:
                 self.alias_table.restore_alias(message.sender_qq, message.sender_alias)
             self._append_message(message)
+        if scoped:
+            self._latest_receipt = (scoped[-1].latest_at, scoped[-1].last_msg_id)
 
     def reset_context(self, keep_latest: int = 0) -> ContextSummary | None:
         """Drop the failed context and return the cutoff for the durable replay."""
@@ -147,7 +159,10 @@ class GroupSession:
         keep_latest = max(0, keep_latest)
         split = max(0, len(self.buffer) - keep_latest)
         old = list(self.buffer)[:split]
-        marker = self._make_reset_watermark(old) if old or keep_latest == 0 else None
+        latest_receipt = self._latest_receipt if keep_latest == 0 else None
+        marker = (
+            self._make_reset_watermark(old, latest_receipt) if old or keep_latest == 0 else None
+        )
         self._apply_context_reset(keep_latest, marker)
         return marker
 
@@ -157,7 +172,7 @@ class GroupSession:
         """Persist the reset before applying it, preserving arrivals during the write."""
         if self._arrivals_during_reset is not None:
             raise RuntimeError("Context reset already in progress")
-        marker = self._make_reset_watermark(list(self.buffer))
+        marker = self._make_reset_watermark(list(self.buffer), self._latest_receipt)
         self._arrivals_during_reset = 0
         try:
             await save_watermark(marker)
@@ -192,7 +207,9 @@ class GroupSession:
             self._pending = None
             self._arm_timer()
 
-    def _make_reset_watermark(self, old: list[NormalizedMessage]) -> ContextSummary:
+    def _make_reset_watermark(
+        self, old: list[NormalizedMessage], latest_receipt: tuple[datetime, str] | None
+    ) -> ContextSummary:
         boundaries = [
             (summary.covered_until_at, summary.covered_until_msg_id) for summary in self.summaries
         ]
@@ -206,6 +223,13 @@ class GroupSession:
             key=lambda boundary: boundary[0],
             default=(datetime.min.replace(tzinfo=UTC), f"reset:{uuid4().hex}"),
         )
+        # Timestamps can disagree with receipt order, such as after a bot reply
+        # with microseconds. Retain the latest time for a missing-anchor fallback.
+        if latest_receipt is not None:
+            covered_at = max(covered_at, latest_receipt[0])
+            covered_id = latest_receipt[1]
+        elif old:
+            covered_id = old[-1].last_msg_id
         return ContextSummary(
             bot_id=self.profile.bot_id,
             group_id=self.group_id,
@@ -350,6 +374,7 @@ class GroupSession:
             await gather(self._trigger_task, return_exceptions=True)
 
     def _append_message(self, incoming: NormalizedMessage) -> bool:
+        self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
         if self.thread_tracker is not None:
             self.thread_tracker.observe(incoming)
         # A database write can suspend a reset while the gateway keeps ingesting.

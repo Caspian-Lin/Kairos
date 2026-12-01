@@ -6,7 +6,7 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -63,6 +63,18 @@ from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
+
+
+async def _finish_context_change(
+    operation: Coroutine[Any, Any, ContextOperationResult],
+) -> ContextOperationResult:
+    # A disconnected Admin client must not leave a committed watermark unapplied in memory.
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
 
 
 class _WorkerLLM(LLMClient):
@@ -280,15 +292,15 @@ class MultiBotManager:
         self, bot_id: str, group_id: int, *, clear_hot_memory: bool = False
     ) -> ContextOperationResult:
         async with self._context_runtime(bot_id) as runtime:
-            return await runtime.manual_reset_group_context(
-                group_id, clear_hot_memory=clear_hot_memory
+            return await _finish_context_change(
+                runtime.manual_reset_group_context(group_id, clear_hot_memory=clear_hot_memory)
             )
 
     async def manual_compact_group_context(
         self, bot_id: str, group_id: int
     ) -> ContextOperationResult:
         async with self._context_runtime(bot_id) as runtime:
-            return await runtime.manual_compact_group_context(group_id)
+            return await _finish_context_change(runtime.manual_compact_group_context(group_id))
 
     async def reload_profiles(
         self,
@@ -326,6 +338,15 @@ class MultiBotManager:
                 await self._context_idle.wait()
                 self.runtimes, self.memory_worker = replacement
                 await self._stop_runtimes(*previous)
+                activated = {
+                    self_id
+                    for self_id, runtime in previous[0].items()
+                    if runtime.background_started
+                }
+                if isinstance(self._sender, OneBotWSGateway):
+                    activated.update(self._sender.connected_self_ids)
+                for self_id in activated & self.runtimes.keys():
+                    self.runtimes[self_id].start_background()
 
             cleanup = asyncio.create_task(replace())
             try:
@@ -396,6 +417,7 @@ async def run(
     bots_dir: str | Path = "config/bots",
 ) -> None:
     """Serve the configured bots until a shutdown signal."""
+    logging.getLogger("httpx").addFilter(_hide_httpx_request_log)
     loop = asyncio.get_running_loop()
     controller = RestartController() if restart_controller is None else restart_controller
     stop = controller.stop
@@ -516,6 +538,15 @@ async def run(
         )
         await stop.wait()
     controller.restart_after_shutdown()
+
+
+def _hide_httpx_request_log(record: logging.LogRecord) -> bool:
+    # HTTPX logs full request URLs, which can include private feed subscriptions.
+    return not (
+        record.levelno == logging.INFO
+        and isinstance(record.msg, str)
+        and record.msg.startswith("HTTP Request: ")
+    )
 
 
 def _admin_secrets(config: GlobalConfig, profiles: Sequence[BotProfile]) -> set[str]:

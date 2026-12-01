@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from kairos.activities.base import clean_text, clean_topics, read_response, report_activity_error
 from kairos.config import BotProfile
+from kairos.llm.router import LLMError
 from kairos.models import ChatMessage, InspirationItem
 from kairos.protocols import LLMClient, WorkspaceSandboxProtocol
 
@@ -200,7 +201,7 @@ class TwitterRssActivity:
             for entry in entries:
                 try:
                     digest, created_at = await self._rate(profile, model_key, entry)
-                except (ValueError, httpx.HTTPError, TimeoutError) as exc:
+                except (LLMError, ValueError, httpx.HTTPError, TimeoutError) as exc:
                     report_activity_error("twitter_rss_rating", profile.bot_id, exc)
                     continue
                 if digest.score < settings.min_interest_score:
