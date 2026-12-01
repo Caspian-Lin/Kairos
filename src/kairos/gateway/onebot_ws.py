@@ -1,10 +1,15 @@
 """Single-port OneBot v11 reverse WebSocket server and action sender."""
 
 import asyncio
+import base64
 import json
+import os
+import stat
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from secrets import compare_digest
 from typing import Any
 from uuid import uuid4
@@ -16,6 +21,8 @@ from kairos.config import OneBotWSConfig
 from kairos.models import MessageSegment, RawGroupEvent
 
 _log = structlog.get_logger()
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_IMAGE_SUFFIXES = {".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"}
 
 
 class OneBotSendError(RuntimeError):
@@ -48,6 +55,7 @@ class OneBotWSGateway:
         self._tasks: set[asyncio.Task[None]] = set()
         self._runner: web.AppRunner | None = None
         self._lifecycle_lock = asyncio.Lock()
+        self._image_send_lock = asyncio.Lock()
         self._closing = False
 
     @property
@@ -255,9 +263,34 @@ class OneBotWSGateway:
     async def send_group_msg(
         self, self_id: int, group_id: int, text: str, reply_to_msg_id: str | None = None
     ) -> str | None:
-        segments = [{"type": "text", "data": {"text": text}}]
+        segments: list[dict[str, Any]] = [{"type": "text", "data": {"text": text}}]
         if reply_to_msg_id:
             segments.insert(0, {"type": "reply", "data": {"id": str(reply_to_msg_id)}})
+        return await self._send_group_segments(self_id, group_id, segments)
+
+    async def send_group_image(
+        self,
+        self_id: int,
+        group_id: int,
+        file_path: Path,
+        *,
+        workspace_root: Path,
+        caption: str = "",
+        reply_to_msg_id: str | None = None,
+    ) -> str | None:
+        async with self._image_send_lock:
+            payload = await asyncio.to_thread(_workspace_image_payload, file_path, workspace_root)
+            segments: list[dict[str, Any]] = []
+            if reply_to_msg_id:
+                segments.append({"type": "reply", "data": {"id": str(reply_to_msg_id)}})
+            segments.append({"type": "image", "data": {"file": payload}})
+            if caption:
+                segments.append({"type": "text", "data": {"text": caption}})
+            return await self._send_group_segments(self_id, group_id, segments)
+
+    async def _send_group_segments(
+        self, self_id: int, group_id: int, segments: list[dict[str, Any]]
+    ) -> str:
         response = await self._call_action(
             self_id,
             "send_group_msg",
@@ -330,6 +363,67 @@ class OneBotWSGateway:
             _log.warning("onebot_send_rejected", self_id=self_id, **log_fields)
             raise OneBotSendError(f"Bot {self_id} rejected the {action} action")
         return response
+
+
+def _workspace_image_payload(file_path: Path, workspace_root: Path) -> str:
+    path = file_path.absolute()
+    root = workspace_root.absolute()
+    try:
+        relative = path.relative_to(root)
+        if not relative.parts or ".." in path.parts or root.resolve(strict=True) != root:
+            raise ValueError
+        if path.resolve(strict=True) != path:
+            raise ValueError
+    except (OSError, RuntimeError, ValueError):
+        raise OneBotSendError("Image path must stay inside the workspace") from None
+    suffix = path.suffix.casefold()
+    if suffix not in _IMAGE_SUFFIXES:
+        raise OneBotSendError("Unsupported workspace image type")
+    try:
+        image = _read_workspace_image(root, relative)
+    except OSError:
+        raise OneBotSendError("Could not read workspace image") from None
+    if not _valid_image_header(suffix, image):
+        raise OneBotSendError("Invalid workspace image content")
+    # Send the checked bytes so the OneBot peer never opens a local filesystem path.
+    return "base64://" + base64.b64encode(image).decode("ascii")
+
+
+def _read_workspace_image(root: Path, relative: Path) -> bytes:
+    # Open each component without following symlinks, even if paths change after resolve().
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = os.open(root.anchor, directory_flags)
+        stack.callback(os.close, directory)
+        for part in (*root.parts[1:], *relative.parts[:-1]):
+            directory = os.open(part, directory_flags, dir_fd=directory)
+            stack.callback(os.close, directory)
+        descriptor = os.open(
+            relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+        with os.fdopen(descriptor, "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OneBotSendError("Workspace image must be a regular file without links")
+            if not 0 < info.st_size <= _MAX_IMAGE_BYTES:
+                raise OneBotSendError("Workspace image size is outside the allowed range")
+            data = file.read(_MAX_IMAGE_BYTES + 1)
+            if not 0 < len(data) <= _MAX_IMAGE_BYTES:
+                raise OneBotSendError("Workspace image size is outside the allowed range")
+            return data
+
+
+def _valid_image_header(suffix: str, data: bytes) -> bool:
+    if suffix == ".webp":
+        return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    headers = {
+        ".bmp": (b"BM",),
+        ".gif": (b"GIF87a", b"GIF89a"),
+        ".jpeg": (b"\xff\xd8\xff",),
+        ".jpg": (b"\xff\xd8\xff",),
+        ".png": (b"\x89PNG\r\n\x1a\n",),
+    }
+    return data.startswith(headers[suffix])
 
 
 async def _close_socket(socket: web.WebSocketResponse) -> None:

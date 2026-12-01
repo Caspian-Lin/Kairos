@@ -1,7 +1,9 @@
 import asyncio
+import base64
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,6 +12,10 @@ from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError
 from kairos.config import OneBotWSConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError, OneBotWSGateway
 from kairos.models import MessageSegment, RawGroupEvent
+
+_PNG_BASE64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
+)
 
 
 @asynccontextmanager
@@ -255,6 +261,84 @@ async def test_failed_or_invalid_receipts_clean_pending_echoes(
         await peer.send_json({**response, "echo": action["echo"]})
         await asyncio.wait_for(send, timeout=1)
         assert not gateway.pending_echoes
+
+
+@pytest.mark.parametrize(("caption", "reply_to"), [("", None), ("旧建筑的画", "505")])
+async def test_workspace_image_sends_segments_and_accepts_receipt(
+    tmp_path: Path, caption: str, reply_to: str | None
+) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace / "artworks"
+    folder.mkdir(parents=True)
+    image = folder / "画作.PNG"
+    image.write_bytes(base64.b64decode(_PNG_BASE64))
+
+    async with (
+        _gateway() as (gateway, client, url),
+        client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
+        asyncio.TaskGroup() as tasks,
+    ):
+        sent = tasks.create_task(
+            gateway.send_group_image(
+                101, 300, image, workspace_root=workspace, caption=caption, reply_to_msg_id=reply_to
+            )
+        )
+        request = await peer.receive_json(timeout=1)
+        segments = [{"type": "image", "data": {"file": f"base64://{_PNG_BASE64}"}}]
+        if reply_to:
+            segments.insert(0, {"type": "reply", "data": {"id": reply_to}})
+        if caption:
+            segments.append({"type": "text", "data": {"text": caption}})
+        assert request["action"] == "send_group_msg"
+        assert request["params"] == {"group_id": 300, "message": segments}
+        await peer.send_json(_receipt(request, 705))
+        assert await asyncio.wait_for(sent, timeout=1) == "705"
+        assert not gateway.pending_echoes
+
+
+async def test_workspace_image_rejects_outside_paths_and_symlinks(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace / "artworks"
+    folder.mkdir(parents=True)
+    valid = folder / "inside.png"
+    outside = tmp_path / "outside.png"
+    for image in (valid, outside):
+        image.write_bytes(base64.b64decode(_PNG_BASE64))
+    inside_link = folder / "inside_link.png"
+    outside_link = folder / "outside_link.png"
+    inside_link.symlink_to(valid)
+    outside_link.symlink_to(outside)
+    gateway = OneBotWSGateway(OneBotWSConfig())
+
+    for path in (outside, folder / ".." / "artworks" / "inside.png", inside_link, outside_link):
+        with pytest.raises(OneBotSendError, match="inside the workspace"):
+            await gateway.send_group_image(101, 300, path, workspace_root=workspace)
+        assert not gateway.pending_echoes
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "error"),
+    [
+        ("note.txt", b"text", "Unsupported workspace image type"),
+        ("fake.png", b"text", "Invalid workspace image content"),
+        ("empty.png", b"", "Workspace image size"),
+        ("large.png", None, "Workspace image size"),
+    ],
+)
+async def test_workspace_image_rejects_invalid_content(
+    tmp_path: Path, filename: str, content: bytes | None, error: str
+) -> None:
+    image = tmp_path / filename
+    if content is None:
+        with image.open("wb") as file:
+            file.truncate(5 * 1024 * 1024 + 1)
+    else:
+        image.write_bytes(content)
+    gateway = OneBotWSGateway(OneBotWSConfig())
+
+    with pytest.raises(OneBotSendError, match=error):
+        await gateway.send_group_image(101, 300, image, workspace_root=tmp_path)
+    assert not gateway.pending_echoes
 
 
 @pytest.mark.parametrize("set_like", [True, False])
