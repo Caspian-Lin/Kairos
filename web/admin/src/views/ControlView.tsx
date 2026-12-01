@@ -1,7 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, Power, RefreshCw, SlidersHorizontal } from "lucide-react";
 import type { ApiClient } from "../api";
-import type { StatusPayload } from "../types";
+import { ContextActions } from "../components/ContextActions";
+import type { GateStats, StatusPayload } from "../types";
+import { formatBytes } from "../utils";
+
+function GateSummary({ stats }: { stats: GateStats }) {
+  const total = stats.pass_count + stats.silent_count + stats.react_count;
+  if (!total && !stats.veto_count) return null;
+  const counts = [
+    { label: "放行", count: stats.pass_count },
+    { label: "沉默", count: stats.silent_count },
+    { label: "贴表情", count: stats.react_count },
+  ];
+  return (
+    <div className="gate-stats">
+      {total > 0 && counts.map(({ label, count }) => (
+        <div key={label}>{label} {count} · {Math.round(count * 100 / total)}%</div>
+      ))}
+      <div>主脑 Veto {stats.veto_count}{stats.pass_count > 0 && ` · 占放行 ${Math.round(stats.veto_count * 100 / stats.pass_count)}%`}</div>
+      {stats.fallback_count > 0 && <div>门控兜底 {stats.fallback_count}</div>}
+    </div>
+  );
+}
 
 interface ControlViewProps {
   api: ApiClient;
@@ -88,7 +109,7 @@ export function ControlView({
             <tr>
               <th>Bot 实例</th>
               <th>OneBot 连接</th>
-              <th>活跃群 & 精力水位</th>
+              <th>活跃群上下文</th>
               <th>启用特性</th>
               <th>快捷操作</th>
             </tr>
@@ -113,20 +134,20 @@ export function ControlView({
                     <span className={`badge ${bot.online ? "ok" : "skipped"}`}>
                       {bot.online ? "在线" : "离线"}
                     </span>
+                    <div className="gate-stats"><span className={`badge mono ${bot.fsm_state === "SLEEPING" ? "skipped" : "info-blue"}`}>{bot.fsm_state}</span></div>
                   </td>
                   <td>
                     <div className="mono" style={{ fontWeight: 600 }}>
                       {bot.active_sessions} 个活跃群
                     </div>
                     {bot.groups.length > 0 && (
-                      <div style={{ display: "grid", gap: 4, marginTop: 6 }}>
+                      <div className="group-controls">
                         {bot.groups.map((g) => (
-                          <div
-                            key={g.group_id}
-                            className="mono"
-                            style={{ fontSize: "0.76rem", color: "var(--ink-secondary)" }}
-                          >
-                            群 {g.group_id} · 精力 {g.energy}
+                          <div key={g.group_id} className="group-controls-item">
+                            <div className="mono">
+                              群 {g.group_id} · 精力 {g.energy} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
+                            </div>
+                            <ContextActions api={api} botId={bot.bot_id} groupId={g.group_id} onUpdated={() => void refresh()} />
                           </div>
                         ))}
                       </div>
@@ -148,6 +169,12 @@ export function ControlView({
                         <span className="badge info-blue mono">工具×{bot.features.tools}</span>
                       )}
                     </div>
+                    <GateSummary stats={bot.gate_stats} />
+                    {bot.workspace_usage && (
+                      <div className="gate-stats">
+                        工作区 {formatBytes(bot.workspace_usage.total_bytes)} / {formatBytes(bot.workspace_usage.max_total_bytes)}
+                      </div>
+                    )}
                   </td>
                   <td>
                     <div className="actions-row">

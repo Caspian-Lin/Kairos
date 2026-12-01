@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
+from mimetypes import guess_type
 from pathlib import Path
 from secrets import compare_digest
 from typing import TYPE_CHECKING, Any
@@ -12,10 +13,12 @@ from aiohttp import web
 
 from kairos.admin.config_editor import BotConfigEditor
 from kairos.config import AdminUIConfig
-from kairos.gateway.onebot_ws import OneBotWSGateway
+from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
 from kairos.harness.context_builder import ContextBuilder
 from kairos.harness.normalizer import build_roster
 from kairos.models import NormalizedMessage
+from kairos.protocols import WorkspaceSandboxProtocol
+from kairos.sandbox.workspace import is_workspace_image
 from kairos.telemetry.log_buffer import LogRingBuffer, redact_payload
 from kairos.telemetry.trace_store import PipelineTraceStore
 
@@ -92,6 +95,12 @@ class AdminServer:
                 web.get("/api/bots/{bot_id}/config", self._read_config),
                 web.put("/api/bots/{bot_id}/config", self._write_config),
                 web.post("/api/bots/{bot_id}/context-preview", self._preview),
+                web.post(
+                    "/api/bots/{bot_id}/groups/{group_id}/context/{operation:reset|compact}",
+                    self._context_operation,
+                ),
+                web.get("/api/bots/{bot_id}/workspace", self._workspace_files),
+                web.get("/api/bots/{bot_id}/workspace/file/{relpath:.+}", self._workspace_image),
                 web.get("/api/traces", self._traces),
                 web.get("/api/traces/stream", self._trace_stream),
                 web.get("/api/traces/{trace_id}", self._trace),
@@ -134,8 +143,8 @@ class AdminServer:
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self' 'unsafe-inline'; "
-            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
+            "default-src 'none'; script-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' blob:; font-src 'self'; "
             "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         )
 
@@ -154,6 +163,12 @@ class AdminServer:
         bots = []
         for runtime in self.manager.runtimes.values():
             profile = runtime.profile
+            workspace_usage = None
+            if runtime.workspace is not None:
+                try:
+                    workspace_usage = await asyncio.to_thread(runtime.workspace.usage)
+                except (OSError, ValueError):
+                    pass
             bots.append(
                 {
                     "bot_id": profile.bot_id,
@@ -161,14 +176,21 @@ class AdminServer:
                     "nickname": redact_payload(profile.nickname, secrets=self._secrets()),
                     "online": profile.self_id in online,
                     "active_sessions": len(runtime.sessions),
-                    "groups": [
-                        {"group_id": session.group_id, "energy": round(session.energy, 2)}
-                        for session in runtime.sessions.values()
-                    ],
+                    "fsm_state": runtime.fsm.current_state(),
+                    "gate_stats": {
+                        "pass_count": 0,
+                        "silent_count": 0,
+                        "react_count": 0,
+                        "fallback_count": 0,
+                        **runtime.gate_stats(),
+                    },
+                    "groups": runtime.group_status(),
+                    "workspace_usage": workspace_usage,
                     "features": {
                         "gate": profile.gate.enabled,
                         "compaction": profile.compaction.enabled,
                         "memory": profile.memory.enabled,
+                        "workspace": runtime.workspace is not None,
                         "prompt_style": profile.prompt_style,
                         "tools": len(profile.enabled_tools),
                         "trace": self.manager.trace_store is not None,
@@ -182,6 +204,74 @@ class AdminServer:
                 "configurable_bots": await asyncio.to_thread(self.editor.list_bot_ids),
             }
         )
+
+    async def _context_operation(self, request: web.Request) -> web.Response:
+        body = await _object_body(request)
+        group = request.match_info["group_id"]
+        if not group.isascii() or not group.isdecimal() or len(group) > 19:
+            raise web.HTTPBadRequest(text="群号无效")
+        group_id = int(group)
+        if not 0 < group_id < 2**63:
+            raise web.HTTPBadRequest(text="群号无效")
+        bot_id = request.match_info["bot_id"]
+        clear_hot = body.get("clear_hot_memory", False)
+        reset = request.match_info["operation"] == "reset"
+        allowed_fields = {"clear_hot_memory"} if reset else set()
+        if not body.keys() <= allowed_fields or type(clear_hot) is not bool:
+            raise web.HTTPBadRequest(text="上下文操作参数无效")
+        try:
+            if reset:
+                result = await self.manager.manual_reset_group_context(
+                    bot_id, group_id, clear_hot_memory=clear_hot
+                )
+            else:
+                result = await self.manager.manual_compact_group_context(bot_id, group_id)
+        except KeyError:
+            raise web.HTTPNotFound(text="Bot 或群不存在，或该群未获授权") from None
+        except (RuntimeError, OSError):
+            raise web.HTTPServiceUnavailable(text="当前无法执行上下文操作") from None
+        payload = result.model_dump(mode="json")
+        payload["summary_preview"] = redact_payload(result.summary_preview, secrets=self._secrets())
+        return web.json_response(payload)
+
+    def _workspace(self, bot_id: str) -> WorkspaceSandboxProtocol:
+        try:
+            workspace = self.manager.get_runtime(bot_id).workspace
+        except KeyError:
+            raise web.HTTPNotFound() from None
+        if workspace is None:
+            raise web.HTTPNotFound(text="该 Bot 未启用工作区")
+        return workspace
+
+    async def _workspace_files(self, request: web.Request) -> web.Response:
+        bot_id = request.match_info["bot_id"]
+        workspace = self._workspace(bot_id)
+        try:
+            entries = await asyncio.to_thread(workspace.list_files)
+            usage = await asyncio.to_thread(workspace.usage)
+        except (OSError, ValueError):
+            raise web.HTTPServiceUnavailable(text="当前无法读取工作区") from None
+        secrets = tuple(self._secrets())
+        files = [
+            redact_payload(entry.model_dump(mode="json"), secrets=secrets) for entry in entries
+        ]
+        return web.json_response({"bot_id": bot_id, "files": files, "usage": usage})
+
+    async def _workspace_image(self, request: web.Request) -> web.Response:
+        rel_path = request.match_info["relpath"]
+        if rel_path.partition("/")[0] not in {"artworks", "stickers"} or not is_workspace_image(
+            rel_path
+        ):
+            raise web.HTTPNotFound()
+        workspace = self._workspace(request.match_info["bot_id"])
+        try:
+            data = await asyncio.to_thread(workspace.read_file, rel_path)
+        except (OSError, ValueError):
+            raise web.HTTPNotFound() from None
+        if not _valid_image_header(Path(rel_path).suffix.lower(), data):
+            raise web.HTTPNotFound()
+        content_type = guess_type(rel_path)[0]
+        return web.Response(body=data, content_type=content_type)
 
     async def _logs(self, request: web.Request) -> web.Response:
         options = _log_filters(request)
@@ -252,16 +342,28 @@ class AdminServer:
         tools = []
         if session is not None and runtime is not None:
             history = list(session.buffer)
-            if profile.memory.enabled or profile.compaction.enabled or profile.gate.enabled:
+            if (
+                session.summaries
+                or profile.memory.enabled
+                or profile.compaction.enabled
+                or profile.gate.enabled
+                or profile.activity.enabled
+                or profile.workspace.enabled
+            ):
                 threads = (
                     session.thread_tracker.active_threads(now) if session.thread_tracker else []
                 )
                 warm_memory, history = runtime._hot_context(session, history, threads)
                 warm_memory = warm_memory.model_copy(
                     update={
-                        "summaries": warm_memory.summaries if profile.compaction.enabled else [],
                         "impressions": warm_memory.impressions if profile.memory.enabled else [],
                         "notes": warm_memory.notes if profile.memory.enabled else [],
+                        "inspirations": warm_memory.inspirations
+                        if profile.activity.enabled
+                        else [],
+                        "workspace_files": warm_memory.workspace_files
+                        if profile.workspace.enabled
+                        else [],
                     }
                 )
             if profile.gate.enabled and profile.enabled_tools:

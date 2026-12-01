@@ -11,6 +11,7 @@ interface TracesViewProps {
   api: ApiClient;
   authNonce: number;
   initialBotFilter?: string;
+  initialTraceId?: string;
   onError: (msg: string) => void;
   onCountChange?: (count: number) => void;
 }
@@ -44,6 +45,7 @@ export function TracesView({
   api,
   authNonce,
   initialBotFilter = "",
+  initialTraceId = "",
   onError,
   onCountChange,
 }: TracesViewProps) {
@@ -55,8 +57,10 @@ export function TracesView({
   const [reloadTick, setReloadTick] = useState(0);
 
   const [items, setItems] = useState<PipelineTrace[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [pinnedId, setPinnedId] = useState(initialTraceId);
+  const [selectedId, setSelectedId] = useState<string | null>(initialTraceId || null);
   const [detail, setDetail] = useState<PipelineTrace | null>(null);
+  const [detailError, setDetailError] = useState("");
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [selectedStage, setSelectedStage] = useState<string>("L0_ingest");
 
@@ -77,6 +81,8 @@ export function TracesView({
   const loadDetail = useCallback(
     async (traceId: string, signal?: AbortSignal) => {
       setLoadingDetail(true);
+      setDetail(null);
+      setDetailError("");
       try {
         const full = await api.getTraceDetail(traceId, signal);
         if (signal?.aborted) return;
@@ -84,13 +90,13 @@ export function TracesView({
         setSelectedStage(pickDefaultStage(full));
       } catch (err) {
         if ((err as Error).name !== "AbortError") {
-          onError((err as Error).message || "加载流水线详情失败。");
+          setDetailError("无法读取这条流程图，记录可能已移出缓存。");
         }
       } finally {
         if (!signal?.aborted) setLoadingDetail(false);
       }
     },
-    [api, onError]
+    [api]
   );
 
   useEffect(() => {
@@ -102,25 +108,15 @@ export function TracesView({
         const list = await api.getTraces(queryParams, signal);
         if (signal.aborted) return;
         setItems(list);
-        onCountChange?.(list.length);
-        if (list.length > 0) {
-          setSelectedId((prev) =>
-            prev && list.some((t) => t.trace_id === prev) ? prev : list[0].trace_id
-          );
-        } else {
-          setSelectedId(null);
-          setDetail(null);
-        }
+        setSelectedId((prev) =>
+          prev && (prev === pinnedId || list.some((t) => t.trace_id === prev)) ? prev : list[0]?.trace_id ?? null
+        );
         if (!paused) {
           await api.streamTraces(queryParams, signal, (incoming) => {
-            setItems((prev) => {
-              const next = [
+            setItems((prev) => [
                 incoming,
                 ...prev.filter((item) => item.trace_id !== incoming.trace_id),
-              ].slice(0, 60);
-              onCountChange?.(next.length);
-              return next;
-            });
+            ].slice(0, 60));
             setSelectedId((prev) => prev ?? incoming.trace_id);
           });
         }
@@ -132,29 +128,37 @@ export function TracesView({
     })();
 
     return () => controller.abort();
-  }, [api, queryParams, paused, reloadTick, authNonce, onError, onCountChange]);
+  }, [api, queryParams, paused, reloadTick, authNonce, onError, pinnedId]);
+
+  useEffect(() => {
+    onCountChange?.(items.length);
+  }, [items.length, onCountChange]);
 
   useEffect(() => {
     if (!selectedId) {
       setDetail(null);
+      setDetailError("");
       return;
     }
     const controller = new AbortController();
     void loadDetail(selectedId, controller.signal);
     return () => controller.abort();
-  }, [selectedId, loadDetail]);
+  }, [selectedId, loadDetail, authNonce]);
 
   const visibleItems = useMemo(() => {
+    const entries = detail && detail.trace_id === pinnedId && !items.some((item) => item.trace_id === pinnedId)
+      ? [detail, ...items]
+      : items;
     const q = searchText.trim().toLowerCase();
-    if (!q) return items;
-    return items.filter(
+    if (!q) return entries;
+    return entries.filter(
       (t) =>
         t.input_preview.toLowerCase().includes(q) ||
         t.sender_alias.toLowerCase().includes(q) ||
         t.msg_id.toLowerCase().includes(q) ||
         t.outcome.toLowerCase().includes(q)
     );
-  }, [items, searchText]);
+  }, [items, detail, pinnedId, searchText]);
 
   const activeStep: PipelineStep | null = useMemo(() => {
     if (!detail) return null;
@@ -237,7 +241,10 @@ export function TracesView({
                 type="button"
                 className="trace-item"
                 aria-pressed={item.trace_id === selectedId}
-                onClick={() => setSelectedId(item.trace_id)}
+                onClick={() => {
+                  if (item.trace_id !== pinnedId) setPinnedId("");
+                  setSelectedId(item.trace_id);
+                }}
               >
                 <div className="trace-item-head">
                   <span className="trace-item-id mono">
@@ -275,7 +282,7 @@ export function TracesView({
         <div className="trace-detail-stack">
           {!detail ? (
             <div className="panel empty-state">
-              {loadingDetail ? "正在加载该次执行的决策详情…" : "从左侧选择一条消息记录查看完整决策流程图。"}
+              {loadingDetail ? "正在加载该次执行的决策详情…" : detailError || "从左侧选择一条消息记录查看完整决策流程图。"}
             </div>
           ) : (
             <>
@@ -314,7 +321,7 @@ export function TracesView({
                 />
               </div>
 
-              {activeStep && <StageDetailPanel step={activeStep} />}
+              {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
 
               {detail.request_context ? (
                 <ContextInspector context={detail.request_context} />

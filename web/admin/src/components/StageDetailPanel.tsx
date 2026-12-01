@@ -1,10 +1,14 @@
 import { useState } from "react";
 import { Code2, Layers } from "lucide-react";
+import type { ApiClient } from "../api";
 import type { PipelineStep } from "../types";
 import { STAGE_META, emojiLabel, formatMs, prettyJson, reasonLabel, OUTCOME_LABELS } from "../utils";
+import { WorkspaceImage } from "./WorkspaceImage";
 
 interface StageDetailPanelProps {
   step: PipelineStep;
+  api: ApiClient;
+  botId: string;
 }
 
 function asNumber(v: unknown): number | null {
@@ -32,7 +36,7 @@ function Kv({ label, value, mono = false }: { label: string; value: string | num
   );
 }
 
-export function StageDetailPanel({ step }: StageDetailPanelProps) {
+export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
   const [showRaw, setShowRaw] = useState(false);
   const meta = STAGE_META[step.stage] ?? {
     code: step.stage,
@@ -100,8 +104,14 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
         const peerTurns = asNumber(d.peer_bot_turns);
         const peerMax = asNumber(d.peer_bot_max_turns);
         const reason = asString(d.reason);
+        const fsmState = asString(d.fsm_state);
 
         const checks = [
+          ...(fsmState ? [{
+            name: "Bot 作息",
+            detail: fsmState,
+            pass: reason !== "fsm_sleeping",
+          }] : []),
           {
             name: "触发模式 / 直接提及",
             detail: `${asString(d.trigger_mode) || "mention_only"} · addresses_bot=${String(Boolean(d.addresses_bot))}`,
@@ -151,14 +161,14 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
               </div>
             )}
             <div className="check-list">
-              {checks.map((c) => (
+              {checks.map((c, index) => (
                 <div key={c.name} className="check-row" data-pass={c.pass}>
                   <div>
                     <strong>{c.name}</strong>
                     <div style={{ fontSize: "0.78rem", color: "var(--ink-secondary)" }}>{c.detail}</div>
                   </div>
-                  <span className={`badge ${c.pass ? "ok" : "filtered"}`}>
-                    {c.pass ? "通过" : "命中拦截"}
+                  <span className={`badge ${reason === "fsm_sleeping" && index > 0 ? "skipped" : c.pass ? "ok" : "filtered"}`}>
+                    {reason === "fsm_sleeping" && index > 0 ? "未执行" : c.pass ? "通过" : "命中拦截"}
                   </span>
                 </div>
               ))}
@@ -222,11 +232,13 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
         return (
           <>
             <div className="kv-grid">
-              <Kv label="热缓存状态" value={asBool(d.warm) ? "已命中热缓存" : "未启用 M2 缓存"} />
+              <Kv label="热缓存状态" value={asBool(d.warm) ? "已命中热缓存" : "未读取热缓存"} />
               <Kv label="滚动摘要" value={asNumber(d.summaries_count) ?? 0} mono />
               <Kv label="群友画像" value={asNumber(d.impressions_count) ?? 0} mono />
               <Kv label="召回笔记" value={asNumber(d.notes_count) ?? 0} mono />
               <Kv label="活跃线程" value={asNumber(d.threads_count) ?? 0} mono />
+              <Kv label="命中潜伏灵感" value={asNumber(d.inspiration_count) ?? 0} mono />
+              <Kv label="工作区参考文件" value={asNumber(d.workspace_files_count) ?? 0} mono />
               <Kv label="按需挂载工具" value={`${attached.length} / ${enabled.length}`} mono />
             </div>
 
@@ -366,6 +378,9 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
       case "main_llm": {
         if (step.status === "skipped") return <div className="note">未调用主模型（已在前置阶段分流）。</div>;
         const toolCalls = asStringArray(d.tool_calls);
+        const toolResults = Array.isArray(d.tool_results)
+          ? d.tool_results.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+          : [];
         return (
           <>
             <div className="kv-grid">
@@ -384,6 +399,24 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
                     <span key={name} className="badge info-blue mono">{name}</span>
                   ))}
                 </div>
+              </div>
+            )}
+            {toolResults.length > 0 && (
+              <div>
+                <div className="kv-label">工具沙箱事实摘要</div>
+                <ul className="tool-sandbox-results">
+                  {toolResults.map((result, index) => (
+                    <li key={`${asString(result.tool_name)}:${index}`}>
+                      <div className="chips-row">
+                        <strong className="mono">{asString(result.tool_name)}</strong>
+                        <span className={`badge ${asBool(result.ok) ? "ok" : "error"}`}>{asBool(result.ok) ? "成功" : "失败"}</span>
+                        <span className="badge mono">{formatMs(asNumber(result.latency_ms))}</span>
+                        {asBool(result.truncated) && <span className="badge filtered">已截断</span>}
+                      </div>
+                      <p>{asString(result.fact_summary) || asString(result.error_type) || "—"}</p>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
             {asString(d.raw_output_preview) && (
@@ -485,6 +518,7 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
           return <div className="note">本轮未触发外部 OneBot 发送动作。</div>;
         }
         const act = asString(d.action);
+        const mediaPath = asString(d.media_relpath);
         return (
           <>
             <div className="kv-grid">
@@ -508,6 +542,18 @@ export function StageDetailPanel({ step }: StageDetailPanelProps) {
                 <Kv label="剩余群精力" value={String(d.energy_after)} mono />
               )}
             </div>
+            {mediaPath && (
+              <figure className="dispatch-preview">
+                <WorkspaceImage
+                  key={`${botId}:${mediaPath}`}
+                  api={api}
+                  botId={botId}
+                  relPath={mediaPath}
+                  alt={asString(d.media_kind) === "sticker" ? "已派发表情包" : "已派发图片"}
+                />
+                <figcaption>{asString(d.media_kind) === "sticker" ? "表情包" : "图片"} · {mediaPath}</figcaption>
+              </figure>
+            )}
             {asString(d.sent_preview) && (
               <div>
                 <div className="kv-label" style={{ marginBottom: 4 }}>已发送群聊正文</div>

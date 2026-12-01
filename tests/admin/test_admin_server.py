@@ -1,7 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -11,11 +11,18 @@ from aiohttp import ClientSession
 from kairos import main as entry_point
 from kairos.admin.config_editor import BotConfigEditor
 from kairos.admin.server import AdminServer
-from kairos.config import AdminUIConfig, OneBotWSConfig, load_bot_profiles, load_global_config
+from kairos.config import (
+    AdminUIConfig,
+    OneBotWSConfig,
+    WorkspaceConfig,
+    load_bot_profiles,
+    load_global_config,
+)
 from kairos.gateway.onebot_ws import OneBotWSGateway
 from kairos.main import MultiBotManager
-from kairos.models import PipelineStep, PipelineTrace
-from kairos.protocols import LLMClient, MessageStore
+from kairos.models import BotFsmState, ContextSummary, LLMResult, PipelineStep, PipelineTrace
+from kairos.protocols import LLMClient, MessageStore, SummaryStore
+from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
@@ -30,6 +37,9 @@ async def admin(config_tree: tuple[Path, Path]) -> AsyncIterator[tuple[AdminServ
     config = load_global_config(global_path)
     gateway = OneBotWSGateway(OneBotWSConfig(port=0))
     store = Mock(spec=MessageStore)
+    store.load_recent_messages.return_value = []
+    summaries = Mock(spec=SummaryStore)
+    summaries.load_recent_summaries.return_value = []
     traces = PipelineTraceStore(secrets=[_TOKEN, config.postgres.dsn])
     logs = LogRingBuffer(secrets=[_TOKEN, config.postgres.dsn])
     manager = MultiBotManager(
@@ -38,6 +48,7 @@ async def admin(config_tree: tuple[Path, Path]) -> AsyncIterator[tuple[AdminServ
         Mock(spec=LLMClient),
         gateway,
         AuditLogger(store),
+        summary_store=summaries,
         trace_store=traces,
     )
     editor = BotConfigEditor(bots_dir, config)
@@ -200,6 +211,187 @@ async def test_admin_controls_call_reload_and_graceful_restart_hooks(admin) -> N
             assert response.status == 202
     server._reload_profiles.assert_awaited_once()
     server._request_restart.assert_called_once()
+
+
+async def test_context_operation_permissions_and_body_validation(admin) -> None:
+    server, url, _ = admin
+    server.manager.get_runtime("1").profile.allowed_groups = [42]
+    context = f"{url}/api/bots/1/groups/42/context"
+    async with ClientSession() as client:
+        async with client.post(f"{context}/reset", json={}) as response:
+            assert response.status == 401
+        async with client.post(
+            f"{context}/reset",
+            json={},
+            headers={
+                **_AUTH,
+                "Origin": "http://foreign.invalid",
+            },
+        ) as response:
+            assert response.status == 403
+        async with client.post(f"{context}/compact", data="{}", headers=_AUTH) as response:
+            assert response.status == 415
+        for endpoint, body, status in (
+            (f"{context}/reset", {"clear_hot_memory": 1}, 400),
+            (f"{context}/reset", {"unsupported": True}, 400),
+            (f"{context}/compact", {"clear_hot_memory": True}, 400),
+            (f"{context}/compact", ["not-an-object"], 400),
+            (f"{url}/api/bots/1/groups/invalid/context/reset", {}, 400),
+            (f"{url}/api/bots/1/groups/9223372036854775808/context/reset", {}, 400),
+            (f"{url}/api/bots/1/groups/43/context/reset", {}, 404),
+            (f"{url}/api/bots/missing/groups/42/context/compact", {}, 404),
+        ):
+            async with client.post(endpoint, headers=_AUTH, json=body) as response:
+                assert response.status == status
+
+
+async def test_context_preview_includes_live_manual_summary_without_auto_compaction(admin) -> None:
+    server, url, _ = admin
+    runtime = server.manager.get_runtime("1")
+    assert not runtime.profile.compaction.enabled
+    session = await runtime._get_session(42)
+    now = datetime.now(UTC)
+    session.summaries.append(
+        ContextSummary(
+            bot_id="1",
+            group_id=42,
+            summary_text="手动压缩生成的摘要",
+            covered_until_msg_id="old",
+            covered_until_at=now,
+            created_at=now,
+            token_estimate=10,
+        )
+    )
+
+    async with (
+        ClientSession(headers=_AUTH) as client,
+        client.post(f"{url}/api/bots/1/context-preview", json={"group_id": 42}) as response,
+    ):
+        assert response.status == 200
+        preview = await response.json()
+        assert not preview["sample"]
+        assert any("手动压缩生成的摘要" in item["content"] for item in preview["system_sections"])
+
+
+async def test_context_compact_and_reset_serialize_then_restore_from_watermark(
+    admin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, url, _ = admin
+    runtime = server.manager.get_runtime("1")
+    runtime.profile.worker_model_key = "chat"
+    runtime.fsm.override(BotFsmState.BROWSING)
+    session = await runtime._get_session(42)
+    assert session is not None
+    start = datetime.now(UTC)
+    messages = [
+        session.record_bot_message(str(index), "旧对话" * 30, start + timedelta(seconds=index))
+        for index in range(4)
+    ]
+    runtime._store.load_recent_messages.return_value = messages
+    summaries = []
+    runtime._summary_store.save_summary.side_effect = summaries.append
+    runtime._summary_store.load_recent_summaries.return_value = summaries
+    compact_started = asyncio.Event()
+    finish_compaction = asyncio.Event()
+    reset_requested = asyncio.Event()
+
+    async def summarize(*_args, **_kwargs) -> LLMResult:
+        assert session.pipeline_lock.locked()
+        compact_started.set()
+        await finish_compaction.wait()
+        return LLMResult(
+            content=f"当前计划 {_TOKEN}",
+            model="test",
+            latency_ms=1,
+            prompt_tokens=None,
+            completion_tokens=None,
+        )
+
+    original_reset = server.manager.manual_reset_group_context
+
+    async def observe_reset(*args, **kwargs):
+        reset_requested.set()
+        return await original_reset(*args, **kwargs)
+
+    runtime._llm.chat_completion.side_effect = summarize
+    monkeypatch.setattr(server.manager, "manual_reset_group_context", observe_reset)
+    context = f"{url}/api/bots/1/groups/42/context"
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(f"{url}/api/status") as response:
+            (bot,) = (await response.json())["bots"]
+            assert bot["fsm_state"] == "BROWSING"
+            assert bot["groups"][0]["buffered_messages"] == 4
+            assert bot["groups"][0]["estimated_tokens"] > 0
+        compact = asyncio.create_task(client.post(f"{context}/compact", json={}))
+        try:
+            await asyncio.wait_for(compact_started.wait(), timeout=2)
+            reset = asyncio.create_task(
+                client.post(f"{context}/reset", json={"clear_hot_memory": True})
+            )
+            await asyncio.wait_for(reset_requested.wait(), timeout=2)
+            assert not reset.done() and summaries == [] and session.context_generation == 0
+        finally:
+            finish_compaction.set()
+        async with await asyncio.wait_for(compact, timeout=2) as response:
+            result = await response.json()
+            assert response.status == 200 and result["status"] == "succeeded"
+            assert result["operation"] == "compact" and result["attempts"] == 1
+            assert result["before_tokens"] > result["after_tokens"]
+            assert result["summary_preview"] == "当前计划 [REDACTED]"
+        async with await asyncio.wait_for(reset, timeout=2) as response:
+            result = await response.json()
+            assert response.status == 200 and result["status"] == "succeeded"
+            assert result["context_generation"] == 1 and result["cleared_messages"] == 2
+
+    compressed, watermark = summaries
+    assert compressed.summary_text and watermark.summary_text == ""
+    assert watermark.covered_until_msg_id == messages[-1].msg_id
+    assert not session.buffer and not session.summaries
+    session.close()
+    del runtime.sessions[42]
+    restored = await runtime._get_session(42)
+    assert restored is not None
+    assert not restored.buffer and not restored.summaries
+
+
+async def test_workspace_gallery_requires_auth_and_serves_only_valid_workspace_images(
+    admin, tmp_path: Path
+) -> None:
+    server, url, _ = admin
+    base = f"{url}/api/bots/1/workspace"
+    runtime = server.manager.get_runtime("1")
+    png = b"\x89PNG\r\n\x1a\n" + b"image contents"
+    workspace = BotWorkspaceSandbox(
+        "1", WorkspaceConfig(enabled=True, root_dir=str(tmp_path / "bots"))
+    )
+    workspace.write_file("artworks/painting.png", png, caption=f"Caption {_TOKEN}")
+    workspace.write_file("stickers/invalid.png", b"not an image")
+    workspace.write_file("notes/private.png", png)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(png)
+    (workspace.root / "artworks/link.png").symlink_to(outside)
+    runtime.workspace = workspace
+    async with ClientSession() as client:
+        async with client.get(f"{base}/file/artworks/painting.png") as response:
+            assert response.status == 401
+        async with client.get(base, headers=_AUTH) as response:
+            data = await response.json()
+            assert response.status == 200 and data["usage"]["files"] == 3
+            assert data["files"][0]["caption"] == "Caption [REDACTED]"
+            assert _TOKEN not in json.dumps(data)
+        async with client.get(f"{base}/file/artworks/painting.png", headers=_AUTH) as response:
+            assert response.status == 200 and response.content_type == "image/png"
+            assert response.headers["Cache-Control"] == "no-store"
+            assert await response.read() == png
+        for rel_path in (
+            "artworks/link.png",
+            "artworks/..%2F..%2Foutside.png",
+            "notes/private.png",
+            "stickers/invalid.png",
+            "artworks/settings.yaml",
+        ):
+            async with client.get(f"{base}/file/{rel_path}", headers=_AUTH) as response:
+                assert response.status == 404
 
 
 async def test_run_mounts_admin_reloads_yaml_and_shuts_down_before_restart(

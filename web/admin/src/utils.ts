@@ -21,6 +21,7 @@ export const OUTCOME_LABELS: Record<string, string> = {
   MAIN_REACT_FAILED: "主脑表情失败",
   MAIN_REACT_INVALID: "无效表情目标",
   FILTERED: "规则拦截",
+  FSM_SLEEPING: "作息休眠拦截",
   TOOL_REQUESTED: "工具请求中断",
   CONTEXT_RESET: "上下文已重置",
   ERROR: "执行异常",
@@ -93,6 +94,12 @@ export function formatMs(ms: number | undefined | null): string {
   return `${Math.round(ms)} ms`;
 }
 
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 export function formatTime(iso: string): string {
   try {
     return new Date(iso).toLocaleTimeString("zh-CN", { hour12: false });
@@ -116,13 +123,14 @@ export function reasonLabel(reason: unknown): string {
   const raw = typeof reason === "string" ? reason : "";
   const map: Record<string, string> = {
     pass: "全部规则通过",
+    fsm_sleeping: "作息休眠拦截",
     low_energy: "群精力不足",
     peer_bot_limit: "同群 Bot 互聊达上限",
     cooldown: "处于发言冷却期",
     mention_only: "仅响应直接提及",
     not_addressed: "未被直接提及",
     gate_disabled: "未启用模型门控",
-    direct_address: "直接 @/引用放行",
+    direct_address: "直接提及放行",
     gate_fallback_open: "门控异常·放行兜底",
     gate_fallback_closed: "门控异常·沉默兜底",
     gate_invalid_reaction: "表情参数无效转沉默",
@@ -153,13 +161,13 @@ export function summarizeStep(step: PipelineStep): string {
     }
     case "L1a_rule_gate": {
       const r = reasonLabel(d.reason);
-      if (typeof d.energy === "number") return `${r} · 精力 ${d.energy}`;
-      return r;
+      return [d.fsm_state, r, typeof d.energy === "number" ? `精力 ${d.energy}` : ""]
+        .filter(Boolean).join(" · ");
     }
     case "L1b_model_gate": {
       if (step.status === "skipped") return reasonLabel(d.skip_reason || "gate_disabled");
       const act = typeof d.action === "string" ? d.action.toUpperCase() : "EVAL";
-      if (d.direct_bypass) return `${act} · 直接提及跳过模型`;
+      if (d.direct_bypass) return `${act} · 直接提及放行`;
       if (typeof d.reason === "string" && d.reason) return `${act} · ${d.reason}`;
       return act;
     }
@@ -171,10 +179,12 @@ export function summarizeStep(step: PipelineStep): string {
           `摘要${Number(d.summaries_count ?? 0)} 画像${Number(d.impressions_count ?? 0)} 笔记${Number(d.notes_count ?? 0)}`
         );
       } else {
-        parts.push("冷路径（未开 M2）");
+        parts.push("未读取热缓存");
       }
       const tools = Array.isArray(d.attached_tools) ? d.attached_tools : [];
       if (tools.length) parts.push(`工具×${tools.length}`);
+      if (d.inspiration_count) parts.push(`灵感×${d.inspiration_count}`);
+      if (d.workspace_files_count) parts.push(`工作区×${d.workspace_files_count}`);
       return parts.join(" · ");
     }
     case "L2_context_build": {
@@ -190,7 +200,8 @@ export function summarizeStep(step: PipelineStep): string {
       if (step.status === "skipped") return "未调用";
       const model = typeof d.model === "string" ? d.model : "主模型";
       const chars = typeof d.output_chars === "number" ? `${d.output_chars} 字` : "";
-      return [model, chars].filter(Boolean).join(" · ");
+      const tools = Array.isArray(d.tool_results) && d.tool_results.length ? `沙箱工具×${d.tool_results.length}` : "";
+      return [model, chars, tools].filter(Boolean).join(" · ");
     }
     case "postprocess": {
       if (step.status === "skipped") return reasonLabel(d.reason || "");
@@ -208,6 +219,7 @@ export function summarizeStep(step: PipelineStep): string {
     case "dispatch": {
       if (step.status === "skipped") return "无需发送";
       const act = typeof d.action === "string" ? OUTCOME_LABELS[d.action] || d.action : "已派发";
+      if (d.media_kind) return `${act} · ${d.media_kind === "sticker" ? "表情包" : "图片"}`;
       if (typeof d.message_id === "string" && d.message_id) return `${act} · m${d.message_id}`;
       if (d.emoji_id) return `${act} · ${emojiLabel(d.emoji_id)}`;
       return act;

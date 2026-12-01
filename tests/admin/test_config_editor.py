@@ -113,6 +113,9 @@ def test_update_preserves_comments_empty_heads_and_file_permissions(editor) -> N
         {"llm": {"chat": {"base_url": "https://account:secret@host.example"}}},
         {"llm": {"unknown": {"model": "unused"}}},
         {"persona_prompt": {"api_key": "hidden"}},
+        {"workspace": {"root_dir": "/private"}},
+        {"activity": {"rss_feeds": ["https://example.invalid"]}},
+        {"image_gen": {"api_key": "overwrite-secret"}},
     ],
 )
 def test_invalid_patch_leaves_original_bytes_and_no_temp_files(editor, patch) -> None:
@@ -187,3 +190,38 @@ def test_updates_preserve_flow_comments_and_support_small_float(editor) -> None:
     info = tool.update_safe("1", {"gate": {"energy_recover_per_min": 1e-7}})
     assert info["gate"]["energy_recover_per_min"] == 1e-7
     assert "# flow comment" in path.read_text(encoding="utf-8")
+
+
+def test_m3_settings_preserve_workspace_boundary_and_image_credentials(editor, monkeypatch) -> None:
+    tool, path = editor
+    monkeypatch.setenv("KAIROS_TEST_IMAGE_KEY", "image-provider-secret")
+    path.write_text(
+        _YAML
+        + 'workspace: {root_dir: "/private/data"}\n'
+        + 'image_gen: {api_key: "${KAIROS_TEST_IMAGE_KEY}"}\n'
+        + 'activity: {rss_feeds: ["https://example.invalid/feed?signature=private"]}\n'
+        + 'instruction_reminder: "image-provider-secret"\n',
+        encoding="utf-8",
+    )
+    view = tool.update_safe(
+        "1",
+        {
+            "trigger_mode": "all_with_veto",
+            "gate": {"energy_max": 90},
+            "schedule": {"enabled": True, "sleep_hours": [23, 7]},
+            "workspace": {"enabled": True, "max_files": 23},
+            "activity": {"max_daily_shares_per_group": 1},
+            "image_gen": {"cooldown_minutes": 80},
+        },
+    )
+    assert view["trigger_mode"] == "all_with_veto"
+    assert view["schedule"] == {"enabled": True, "sleep_hours": [23, 7]}
+    assert view["gate"]["energy_max"] == 90
+    assert view["workspace"] == {"enabled": True, "max_files": 23}
+    assert view["activity"] == {"max_daily_shares_per_group": 1}
+    assert view["image_gen"] == {"cooldown_minutes": 80}
+    assert view["instruction_reminder"] == "[REDACTED]"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert raw["workspace"]["root_dir"] == "/private/data"
+    assert raw["image_gen"]["api_key"] == "${KAIROS_TEST_IMAGE_KEY}"
+    assert raw["activity"]["rss_feeds"] == ["https://example.invalid/feed?signature=private"]

@@ -33,10 +33,24 @@ interface BranchDef {
 const STAGE_BRANCHES: Partial<Record<StageKey, BranchDef[]>> = {
   L1a_rule_gate: [
     {
+      label: "休眠拦截",
+      code: "FSM_SLEEPING",
+      tone: "warn",
+      hit: (_trace, step) => step?.detail.reason === "fsm_sleeping",
+    },
+    {
       label: "规则拦截",
       code: "FILTERED",
       tone: "warn",
       hit: (t) => t.outcome === "FILTERED",
+    },
+  ],
+  main_llm: [
+    {
+      label: "工具沙箱",
+      code: "TOOL_SANDBOX",
+      tone: "ok",
+      hit: (_trace, step) => Array.isArray(step?.detail.tool_results) && step.detail.tool_results.length > 0,
     },
   ],
   L1b_model_gate: [
@@ -94,6 +108,20 @@ const STAGE_BRANCHES: Partial<Record<StageKey, BranchDef[]>> = {
       code: "DROP_STALE",
       tone: "warn",
       hit: (t) => t.outcome === "DROP_STALE",
+    },
+  ],
+  dispatch: [
+    {
+      label: "工作区图片",
+      code: "WORKSPACE_IMAGE",
+      tone: "ok",
+      hit: (_trace, step) => step?.detail.media_kind === "image",
+    },
+    {
+      label: "工作区表情包",
+      code: "WORKSPACE_STICKER",
+      tone: "ok",
+      hit: (_trace, step) => step?.detail.media_kind === "sticker",
     },
   ],
 };

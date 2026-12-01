@@ -7,6 +7,7 @@ export const CONFIG_DEFAULTS: BotConfigFormValues = {
   nickname: "",
   trigger_names: [],
   poke_reply: "QAQ",
+  trigger_mode: null,
   prompt_style: "companion",
   persona_prompt: "",
   instruction_reminder: "",
@@ -15,6 +16,10 @@ export const CONFIG_DEFAULTS: BotConfigFormValues = {
   "reply_split.max_bubbles": 3,
   "gate.enabled": false,
   "gate.persona_card": "",
+  "gate.energy_max": 100,
+  "gate.energy_recover_per_min": 5,
+  "gate.energy_cost_reply": 25,
+  "gate.energy_cost_react": 5,
   "rate_limit.cooldown_seconds": 3,
   "rate_limit.peer_bot_max_turns": 2,
   "compaction.enabled": false,
@@ -25,7 +30,35 @@ export const CONFIG_DEFAULTS: BotConfigFormValues = {
   "memory.enabled": false,
   "memory.warm_trigger_messages": 6,
   "memory.max_notes_recalled": 5,
+  "schedule.enabled": false,
+  "schedule.timezone": "Asia/Shanghai",
+  "schedule.sleep_hours": [1, 8],
+  "schedule.wake_on_direct_address": true,
+  "schedule.browsing_interval_minutes": 45,
+  "workspace.enabled": false,
+  "workspace.max_files": 500,
+  "workspace.max_file_bytes": 5 * 1024 * 1024,
+  "workspace.max_total_bytes": 128 * 1024 * 1024,
+  "activity.enabled": false,
+  "activity.max_daily_shares_per_group": 2,
+  "activity.min_share_gap_hours": 4,
+  "activity.quiet_window_minutes": [15, 45],
+  "activity.min_interest_score": 8.5,
+  "activity.default_ttl_hours": 8,
+  "image_gen.enabled": false,
+  "image_gen.model": "",
+  "image_gen.base_url": null,
+  "image_gen.cooldown_minutes": 60,
+  "image_gen.timeout_seconds": 30,
 };
+
+type NumberField = {
+  [Key in keyof BotConfigFormValues]: BotConfigFormValues[Key] extends number ? Key : never;
+}[keyof BotConfigFormValues];
+type ToggleField = {
+  [Key in keyof BotConfigFormValues]: BotConfigFormValues[Key] extends boolean ? Key : never;
+}[keyof BotConfigFormValues];
+type IntervalField = "schedule.sleep_hours" | "activity.quiet_window_minutes";
 
 export function extractFormValues(data: Record<string, unknown>): BotConfigFormValues {
   const getPath = (path: keyof BotConfigFormValues) => {
@@ -45,6 +78,10 @@ export function extractFormValues(data: Record<string, unknown>): BotConfigFormV
         next.trigger_names = Array.isArray(v)
           ? v.filter((item): item is string => typeof item === "string")
           : [];
+      } else if (k === "schedule.sleep_hours" || k === "activity.quiet_window_minutes") {
+        if (Array.isArray(v) && v.length === 2 && v.every((item) => typeof item === "number")) {
+          next[k] = [v[0], v[1]];
+        }
       } else {
         (next as Record<string, unknown>)[k] = v;
       }
@@ -184,14 +221,54 @@ export function ConfigView({
     key: K,
     value: BotConfigFormValues[K]
   ) => {
-    setForm((prev) => {
-      const next = { ...prev, [key]: value };
-      if (baseline && selectedBot) {
-        onDraftChange(selectedBot, buildConfigPatch(next, baseline));
-      }
-      return next;
-    });
+    const next = { ...form, [key]: value };
+    setForm(next);
+    if (baseline && selectedBot) onDraftChange(selectedBot, buildConfigPatch(next, baseline));
   };
+
+  const numberField = (
+    key: NumberField,
+    label: string,
+    options: { min?: number; max?: number; step?: number | "any" } = {},
+  ) => (
+    <label className="field">
+      <span>{label}</span>
+      <input
+        type="number"
+        min={options.min ?? 0}
+        max={options.max}
+        step={options.step ?? 1}
+        required
+        value={Number.isFinite(form[key]) ? form[key] : ""}
+        onChange={(e) => updateField(key, e.target.valueAsNumber)}
+      />
+    </label>
+  );
+
+  const toggleField = (key: ToggleField, label: string) => (
+    <label className="toggle-row">
+      <input type="checkbox" checked={form[key]} onChange={(e) => updateField(key, e.target.checked)} />
+      {label}
+    </label>
+  );
+
+  const intervalField = (key: IntervalField, index: 0 | 1, label: string, max?: number) => (
+    <label className="field">
+      <span>{label}</span>
+      <input
+        type="number"
+        min={0}
+        max={max}
+        required
+        value={Number.isFinite(form[key][index]) ? form[key][index] : ""}
+        onChange={(e) => {
+          const next: [number, number] = [...form[key]];
+          next[index] = e.target.valueAsNumber;
+          updateField(key, next);
+        }}
+      />
+    </label>
+  );
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -279,6 +356,16 @@ export function ConfigView({
               >
                 <option value="companion">Companion（群友伴聊）</option>
                 <option value="strict">Strict（严格格式遵循）</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>群聊触发模式</span>
+              <select
+                value={form.trigger_mode ?? "mention_only"}
+                onChange={(e) => updateField("trigger_mode", e.target.value as "mention_only" | "all_with_veto")}
+              >
+                <option value="mention_only">仅响应直接提及</option>
+                <option value="all_with_veto">普通群聊也参与门控</option>
               </select>
             </label>
             <label className="field">
@@ -394,7 +481,65 @@ export function ConfigView({
                       }
                     />
                   </label>
+                  {numberField("gate.energy_max", "精力上限", { step: "any" })}
+                  {numberField("gate.energy_recover_per_min", "每分钟恢复精力", { step: "any" })}
+                  {numberField("gate.energy_cost_reply", "回复消耗精力", { step: "any" })}
+                  {numberField("gate.energy_cost_react", "贴表情消耗精力", { step: "any" })}
                 </div>
+              </div>
+            </details>
+
+            <details className="section-box">
+              <summary>Bot 作息</summary>
+              <div className="section-box-body">
+                {toggleField("schedule.enabled", "启用休眠时段")}
+                {toggleField("schedule.wake_on_direct_address", "休眠时允许直接提及唤醒")}
+                <div className="form-grid">
+                  <label className="field">
+                    <span>作息时区（IANA）</span>
+                    <input required value={form["schedule.timezone"]} onChange={(e) => updateField("schedule.timezone", e.target.value)} />
+                  </label>
+                  {numberField("schedule.browsing_interval_minutes", "浏览间隔（分钟）", { min: 1 })}
+                  {intervalField("schedule.sleep_hours", 0, "休眠开始小时", 23)}
+                  {intervalField("schedule.sleep_hours", 1, "休眠结束小时", 23)}
+                </div>
+              </div>
+            </details>
+
+            <details className="section-box">
+              <summary>慢脑活动与工作区</summary>
+              <div className="section-box-body">
+                {toggleField("workspace.enabled", "启用 Bot 沙箱工作区")}
+                {toggleField("activity.enabled", "启用慢脑活动与潜伏灵感分享")}
+                <div className="form-grid">
+                  {numberField("workspace.max_files", "工作区文件数上限", { min: 1 })}
+                  {numberField("workspace.max_file_bytes", "单文件大小上限（B）", { min: 1 })}
+                  {numberField("workspace.max_total_bytes", "工作区容量上限（B）", { min: 1 })}
+                  {numberField("activity.max_daily_shares_per_group", "每群每日分享上限")}
+                  {numberField("activity.min_share_gap_hours", "最短分享间隔（小时）", { step: "any" })}
+                  {numberField("activity.min_interest_score", "最低兴趣分", { max: 10, step: "any" })}
+                  {intervalField("activity.quiet_window_minutes", 0, "群静默窗口下限（分钟）")}
+                  {intervalField("activity.quiet_window_minutes", 1, "群静默窗口上限（分钟）")}
+                  {numberField("activity.default_ttl_hours", "灵感有效期（小时）", { min: 1 })}
+                </div>
+                {toggleField("image_gen.enabled", "启用异步生图")}
+                <div className="form-grid">
+                  <label className="field">
+                    <span>生图模型</span>
+                    <input value={form["image_gen.model"]} onChange={(e) => updateField("image_gen.model", e.target.value)} />
+                  </label>
+                  <label className="field">
+                    <span>生图 API 地址</span>
+                    <input
+                      inputMode="url"
+                      value={form["image_gen.base_url"] ?? ""}
+                      onChange={(e) => updateField("image_gen.base_url", e.target.value || null)}
+                    />
+                  </label>
+                  {numberField("image_gen.cooldown_minutes", "生图冷却（分钟）")}
+                  {numberField("image_gen.timeout_seconds", "生图请求超时（秒）", { step: "any" })}
+                </div>
+                <p className="note">RSS 地址、生图密钥与工作区根目录在 Bot YAML 中配置。</p>
               </div>
             </details>
 

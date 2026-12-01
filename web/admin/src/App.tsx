@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Eye,
+  FolderOpen,
   GitBranch,
   ScrollText,
   Server,
@@ -14,6 +15,9 @@ import { ContextPreviewView } from "./views/ContextPreviewView";
 import { ControlView } from "./views/ControlView";
 import { LogsView } from "./views/LogsView";
 import { TracesView } from "./views/TracesView";
+import { WorkspaceView } from "./views/WorkspaceView";
+
+const EMPTY_DRAFT = {};
 
 export function App() {
   const tokenRef = useRef("");
@@ -25,6 +29,7 @@ export function App() {
 
   const [selectedBot, setSelectedBot] = useState("");
   const [traceBotFilter, setTraceBotFilter] = useState("");
+  const [traceFocus, setTraceFocus] = useState("");
   const [draftPatches, setDraftPatches] = useState<Record<string, Record<string, unknown>>>({});
   const [traceCount, setTraceCount] = useState<number>(0);
 
@@ -62,6 +67,7 @@ export function App() {
     { key: "logs", label: "实时日志", icon: <ScrollText size={15} /> },
     { key: "config", label: "Bot 配置", icon: <SlidersHorizontal size={15} /> },
     { key: "context", label: "Context 预览", icon: <Eye size={15} /> },
+    { key: "workspace", label: "沙箱工作区", icon: <FolderOpen size={15} /> },
     { key: "control", label: "运行控制", icon: <Server size={15} /> },
   ];
 
@@ -151,13 +157,23 @@ export function App() {
               api={api}
               authNonce={authNonce}
               initialBotFilter={traceBotFilter}
+              initialTraceId={traceFocus}
               onError={handleError}
               onCountChange={setTraceCount}
             />
           )}
 
           {view === "logs" && (
-            <LogsView api={api} authNonce={authNonce} onError={handleError} />
+            <LogsView
+              api={api}
+              authNonce={authNonce}
+              onOpenTrace={(traceId, botId) => {
+                setTraceFocus(traceId);
+                setTraceBotFilter(botId);
+                setView("traces");
+              }}
+              onError={handleError}
+            />
           )}
 
           {view === "config" && (
@@ -177,7 +193,17 @@ export function App() {
               api={api}
               authNonce={authNonce}
               selectedBot={selectedBot}
-              draftPatch={draftPatches[selectedBot] ?? {}}
+              draftPatch={draftPatches[selectedBot] ?? EMPTY_DRAFT}
+              onSelectBot={setSelectedBot}
+              onError={handleError}
+            />
+          )}
+
+          {view === "workspace" && (
+            <WorkspaceView
+              api={api}
+              authNonce={authNonce}
+              selectedBot={selectedBot}
               onSelectBot={setSelectedBot}
               onError={handleError}
             />
@@ -192,6 +218,7 @@ export function App() {
                 setView("config");
               }}
               onJumpTraces={(id) => {
+                setTraceFocus("");
                 setTraceBotFilter(id);
                 setView("traces");
               }}

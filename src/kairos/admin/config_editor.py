@@ -15,16 +15,20 @@ from pydantic import BaseModel
 
 from kairos.config import (
     _ENV_PLACEHOLDER,
+    ActivityConfig,
     BotProfile,
     CompactionConfig,
     DebounceConfig,
     GateConfig,
     GlobalConfig,
+    ImageGenConfig,
     LLMModelConfig,
     MemoryConfig,
     RateLimitConfig,
     ReplySplitConfig,
+    ScheduleConfig,
     StaleCheckConfig,
+    WorkspaceConfig,
     _expand_env,
 )
 from kairos.telemetry.log_buffer import redact_payload
@@ -35,6 +39,7 @@ _PUBLIC_FIELDS = (
     "nickname",
     "trigger_names",
     "poke_reply",
+    "trigger_mode",
     "profile_type",
     "prompt_style",
     "persona_prompt",
@@ -43,7 +48,7 @@ _PUBLIC_FIELDS = (
     "debug_groups",
     "enabled_tools",
 )
-_SECTIONS: dict[str, type[BaseModel]] = {
+_SECTION_SCHEMAS: dict[str, type[BaseModel]] = {
     "gate": GateConfig,
     "compaction": CompactionConfig,
     "memory": MemoryConfig,
@@ -51,6 +56,20 @@ _SECTIONS: dict[str, type[BaseModel]] = {
     "rate_limit": RateLimitConfig,
     "stale_check": StaleCheckConfig,
     "reply_split": ReplySplitConfig,
+    "schedule": ScheduleConfig,
+    "workspace": WorkspaceConfig,
+    "activity": ActivityConfig,
+    "image_gen": ImageGenConfig,
+}
+# Feed URLs may contain private authentication or subscription identifiers.
+_PRIVATE_SECTION_FIELDS = {
+    "workspace": {"root_dir"},
+    "activity": {"rss_feeds"},
+    "image_gen": {"api_key"},
+}
+_SECTIONS = {
+    name: set(schema.model_fields) - _PRIVATE_SECTION_FIELDS.get(name, set())
+    for name, schema in _SECTION_SCHEMAS.items()
 }
 _MODEL_FIELDS = set(LLMModelConfig.model_fields) - {"api_key"}
 _COMMENT = re.compile(r"(?<!\S)#[^\r\n]*")
@@ -104,7 +123,7 @@ def _validate_patch(data: dict[str, Any], patch: Mapping[str, Any]) -> None:
     _within_keys(patch, {*_PUBLIC_FIELDS, *_SECTIONS, "llm"})
     for key, value in patch.items():
         if key in _SECTIONS:
-            _within_keys(value, set(_SECTIONS[key].model_fields))
+            _within_keys(value, _SECTIONS[key])
         elif key == "llm":
             for fields in _within_keys(value, set(_mapping(data.get("llm")))).values():
                 _within_keys(fields, _MODEL_FIELDS)
@@ -308,7 +327,8 @@ class BotConfigEditor:
     @staticmethod
     def _model_secrets(data: dict[str, Any]) -> tuple[str, ...]:
         found = []
-        for model in _mapping(data.get("llm")).values():
+        models = (*_mapping(data.get("llm")).values(), data.get("image_gen"))
+        for model in models:
             key = _mapping(model).get("api_key")
             if isinstance(key, str) and key:
                 found.append(key)
@@ -323,12 +343,12 @@ class BotConfigEditor:
         safe = {
             key: redact_payload(data[key], secrets=secrets) for key in _PUBLIC_FIELDS if key in data
         }
-        for name, schema in _SECTIONS.items():
+        for name, fields in _SECTIONS.items():
             if name in data:
                 safe[name] = {
                     key: redact_payload(value, secrets=secrets)
                     for key, value in _mapping(data[name]).items()
-                    if key in schema.model_fields
+                    if key in fields
                 }
         if "llm" in data:
             safe["llm"] = {}

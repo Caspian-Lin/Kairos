@@ -1,9 +1,11 @@
 import type {
+  ContextOperationResult,
   LogEntry,
   PipelineTrace,
   RequestContext,
   SafeBotConfigResponse,
   StatusPayload,
+  WorkspacePayload,
 } from "./types";
 
 export class AuthRequiredError extends Error {
@@ -35,8 +37,13 @@ export interface ApiClient {
   ) => Promise<SafeBotConfigResponse>;
   previewContext: (
     botId: string,
-    payload: { patch: Record<string, unknown>; group_id?: number }
+    payload: { patch: Record<string, unknown>; group_id?: number },
+    signal?: AbortSignal
   ) => Promise<RequestContext>;
+  resetContext: (botId: string, groupId: number, clearHot: boolean) => Promise<ContextOperationResult>;
+  compactContext: (botId: string, groupId: number) => Promise<ContextOperationResult>;
+  getWorkspace: (botId: string, signal?: AbortSignal) => Promise<WorkspacePayload>;
+  getWorkspaceImage: (botId: string, relPath: string, signal?: AbortSignal) => Promise<Blob>;
   reloadProfiles: () => Promise<{ ok: boolean }>;
   restartProcess: () => Promise<{ ok: boolean }>;
 }
@@ -129,11 +136,29 @@ export function createApiClient(
         method: "PUT",
         body: JSON.stringify(patch),
       }),
-    previewContext: (botId, payload) =>
+    previewContext: (botId, payload, signal) =>
       getJson<RequestContext>(`/api/bots/${encodeURIComponent(botId)}/context-preview`, {
         method: "POST",
         body: JSON.stringify(payload),
+        signal,
       }),
+    resetContext: (botId, groupId, clearHot) =>
+      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${groupId}/context/reset`, {
+        method: "POST",
+        body: JSON.stringify({ clear_hot_memory: clearHot }),
+      }),
+    compactContext: (botId, groupId) =>
+      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${groupId}/context/compact`, {
+        method: "POST",
+        body: "{}",
+      }),
+    getWorkspace: (botId, signal) =>
+      getJson<WorkspacePayload>(`/api/bots/${encodeURIComponent(botId)}/workspace`, { signal }),
+    getWorkspaceImage: async (botId, relPath, signal) => {
+      const path = relPath.split("/").map(encodeURIComponent).join("/");
+      const response = await request(`/api/bots/${encodeURIComponent(botId)}/workspace/file/${path}`, { signal });
+      return response.blob();
+    },
     reloadProfiles: () =>
       getJson<{ ok: boolean }>("/api/control/reload", { method: "POST", body: "{}" }),
     restartProcess: () =>

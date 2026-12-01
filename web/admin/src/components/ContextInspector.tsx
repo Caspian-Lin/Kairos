@@ -84,7 +84,7 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
               sections.map((section, idx) => {
                 if (section.name === "memory" && section.content) {
                   const blocks = section.content
-                    .split(/\n\n(?=(?:历史对话摘要|群友画像|相关事件笔记|活跃线程板)\n)/)
+                    .split(/\n\n(?=(?:历史对话摘要|群友画像|相关事件笔记|活跃线程板|近期见闻|可分享的图片)\n)/)
                     .filter((part) => part.includes("\n"));
                   if (blocks.length > 0) {
                     return (

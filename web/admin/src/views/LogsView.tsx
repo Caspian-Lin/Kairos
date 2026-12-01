@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pause, Play, Trash2 } from "lucide-react";
+import { GitBranch, Pause, Play, Trash2 } from "lucide-react";
 import type { ApiClient } from "../api";
 import type { LogEntry } from "../types";
 import { formatTime, prettyJson } from "../utils";
@@ -7,15 +7,25 @@ import { formatTime, prettyJson } from "../utils";
 interface LogsViewProps {
   api: ApiClient;
   authNonce: number;
+  onOpenTrace: (traceId: string, botId: string) => void;
   onError: (msg: string) => void;
 }
 
-export function LogsView({ api, authNonce, onError }: LogsViewProps) {
+function branchTone(value: string): string {
+  if (/ERROR|FAILED/.test(value)) return "error";
+  if (/silent|veto|drop|filter|sleeping/i.test(value)) return "filtered";
+  if (/pass|send|react/i.test(value)) return "ok";
+  return "info-blue";
+}
+
+export function LogsView({ api, authNonce, onOpenTrace, onError }: LogsViewProps) {
   const [level, setLevel] = useState("");
   const [botId, setBotId] = useState("");
   const [query, setQuery] = useState("");
   const [paused, setPaused] = useState(false);
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [decisionsOnly, setDecisionsOnly] = useState(false);
+  const visibleLogs = decisionsOnly ? logs.filter((entry) => entry.event === "pipeline_decision") : logs;
 
   const params = useMemo(() => {
     const p = new URLSearchParams();
@@ -101,6 +111,10 @@ export function LogsView({ api, authNonce, onError }: LogsViewProps) {
             placeholder="输入事件名、群号或关键字…"
           />
         </label>
+        <label className="toggle-row log-filter-toggle">
+          <input type="checkbox" checked={decisionsOnly} onChange={(e) => setDecisionsOnly(e.target.checked)} />
+          仅看决策日志
+        </label>
       </div>
 
       <div className="panel table-wrap">
@@ -114,14 +128,14 @@ export function LogsView({ api, authNonce, onError }: LogsViewProps) {
             </tr>
           </thead>
           <tbody>
-            {logs.length === 0 ? (
+            {visibleLogs.length === 0 ? (
               <tr>
                 <td colSpan={4}>
-                  <div className="empty-state">等待日志事件。</div>
+                  <div className="empty-state">{decisionsOnly ? "当前没有决策日志。" : "等待日志事件。"}</div>
                 </td>
               </tr>
             ) : (
-              logs.map((entry) => (
+              visibleLogs.map((entry) => (
                 <tr key={entry.id}>
                   <td className="mono" style={{ whiteSpace: "nowrap" }}>
                     {formatTime(entry.timestamp)}
@@ -133,7 +147,9 @@ export function LogsView({ api, authNonce, onError }: LogsViewProps) {
                     {entry.event}
                   </td>
                   <td>
-                    {Object.keys(entry.fields).length > 0 ? (
+                    {entry.event === "pipeline_decision" ? (
+                      <DecisionLog entry={entry} onOpenTrace={onOpenTrace} />
+                    ) : Object.keys(entry.fields).length > 0 ? (
                       <pre className="code-block" style={{ maxHeight: 160 }}>
                         {prettyJson(entry.fields)}
                       </pre>
@@ -148,5 +164,31 @@ export function LogsView({ api, authNonce, onError }: LogsViewProps) {
         </table>
       </div>
     </section>
+  );
+}
+
+function DecisionLog({ entry, onOpenTrace }: Pick<LogsViewProps, "onOpenTrace"> & { entry: LogEntry }) {
+  const { decision_branch: decisionBranch, trace_id: traceId, bot_id: botId } = entry.fields;
+  const path = typeof decisionBranch === "string" ? decisionBranch.split(/\s*(?:->|→)\s*/).filter(Boolean) : [];
+  return (
+    <div className="decision-log">
+      <div className="decision-path" aria-label="决策路径">
+        {path.map((part, index) => (
+          <span className={`badge mono ${branchTone(part)}`} key={`${index}:${part}`}>{part}</span>
+        ))}
+      </div>
+      <div className="actions-row">
+        {typeof traceId === "string" && traceId && (
+          <button type="button" onClick={() => onOpenTrace(traceId, typeof botId === "string" ? botId : "")}>
+            <GitBranch size={14} />
+            查看流程图
+          </button>
+        )}
+      </div>
+      <details>
+        <summary>结构化字段</summary>
+        <pre className="code-block">{prettyJson(entry.fields)}</pre>
+      </details>
+    </div>
   );
 }
