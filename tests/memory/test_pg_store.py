@@ -21,7 +21,15 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from kairos.config import PostgresConfig
 from kairos.memory.pg_store import PgStore
-from kairos.models import AuditRecord, ContextSummary, MemoryNote, NormalizedMessage, UserImpression
+from kairos.models import (
+    AuditRecord,
+    ContextSummary,
+    InspirationItem,
+    InspirationStatus,
+    MemoryNote,
+    NormalizedMessage,
+    UserImpression,
+)
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _MOCK_DSN = "postgresql://example.invalid/kairos"
@@ -544,3 +552,159 @@ async def test_real_postgres_m2_upgrade_and_downgrade() -> None:
             await connection.execute(sa.schema.DropSchema(schema, cascade=True))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.pg
+async def test_real_postgres_m3_inspiration_queue_and_reset_watermark() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+    bot_id = f"m3_{uuid4().hex}"
+    other_bot = f"{bot_id}_other"
+    now = datetime.now(UTC)
+    first = InspirationItem(
+        bot_id=bot_id,
+        source="rss",
+        external_id="1",
+        summary="Old railway station",
+        score=9.5,
+        topics=[" Architecture ", "architecture", "railway"],
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    second = first.model_copy(update={"external_id": "2", "score": 9.0})
+    expired = first.model_copy(
+        update={"external_id": "3", "expires_at": now - timedelta(minutes=1)}
+    )
+    out_of_retention = first.model_copy(
+        update={"external_id": "4", "expires_at": now - timedelta(days=8)}
+    )
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            await store.save_inspirations(
+                [
+                    first,
+                    second,
+                    expired,
+                    out_of_retention,
+                    first.model_copy(update={"bot_id": other_bot}),
+                ]
+            )
+            await store.save_inspirations([first.model_copy(update={"summary": "Duplicate"})])
+            recalled = await store.recall_latent_inspirations(bot_id, [" ARCHITECTURE "])
+            assert [item.external_id for item in recalled] == ["1", "2"]
+            assert recalled[0].topics == ["architecture", "railway"]
+            assert recalled[0].summary == first.summary
+            assert await store.recall_latent_inspirations(bot_id, ["landscape"]) == []
+            best = await store.pick_shareable_inspiration(bot_id, 9.5)
+            assert best == recalled[0] and best.id is not None
+            assert not await store.mark_inspiration_status(
+                other_bot, best.id, InspirationStatus.SHARED
+            )
+            assert await store.mark_inspiration_status(bot_id, best.id, InspirationStatus.MENTIONED)
+            assert not await store.mark_inspiration_status(
+                bot_id, best.id, InspirationStatus.SHARED
+            )
+            assert await store.pick_shareable_inspiration(bot_id, 9.5) is None
+            assert await store.expire_inspirations(bot_id) == 2
+            states = dict(
+                await observer.fetch(
+                    "SELECT external_id, status FROM inspiration_queue WHERE bot_id = $1", bot_id
+                )
+            )
+            assert states == {"1": "mentioned", "2": "latent", "3": "expired"}
+
+            summary = _summary(bot_id, at=now)
+            marker = summary.model_copy(
+                update={
+                    "summary_text": "",
+                    "token_estimate": 0,
+                    "created_at": now + timedelta(seconds=2),
+                }
+            )
+            await store.save_summary(summary)
+            await store.save_summary(marker)
+            await store.save_summary(_summary(bot_id, "late_old", at=now + timedelta(seconds=1)))
+            assert await store.load_recent_summaries(bot_id, 200) == [marker]
+            fresh = _summary(bot_id, "fresh", at=now + timedelta(seconds=3))
+            await store.save_summary(fresh)
+            assert await store.load_recent_summaries(bot_id, 200) == [marker, fresh]
+        finally:
+            await observer.execute(
+                "DELETE FROM inspiration_queue WHERE bot_id = ANY($1::text[])", [bot_id, other_bot]
+            )
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_proactive_share_quota_serializes_and_survives_new_pool() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+    bot_id = f"m3_quota_{uuid4().hex}"
+    config = PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=4)
+    store, next_store = PgStore(config), PgStore(config)
+    first_day = datetime(2026, 12, 1, tzinfo=UTC)
+    next_day = first_day + timedelta(days=1)
+
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        for instance in (store, next_store):
+            await instance.connect()
+            resources.push_async_callback(instance.close)
+        try:
+            reservations = await asyncio.gather(
+                *(
+                    instance.reserve_proactive_share(
+                        bot_id,
+                        200,
+                        day_start=first_day,
+                        at=next_day - timedelta(minutes=30),
+                        daily_limit=1,
+                        min_gap=timedelta(hours=2),
+                    )
+                    for instance in (store, next_store)
+                )
+            )
+            assert sorted(reservations) == [False, True]
+            assert not await next_store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(minutes=30),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert await next_store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(hours=3),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert not await store.reserve_proactive_share(
+                bot_id,
+                200,
+                day_start=next_day,
+                at=next_day + timedelta(hours=9),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+            assert await store.reserve_proactive_share(
+                bot_id,
+                201,
+                day_start=next_day,
+                at=next_day + timedelta(hours=9),
+                daily_limit=1,
+                min_gap=timedelta(hours=2),
+            )
+        finally:
+            await observer.execute("DELETE FROM decision_audit_logs WHERE bot_id = $1", bot_id)
