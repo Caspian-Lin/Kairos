@@ -133,6 +133,8 @@ class MessageStore(Protocol):
 
 @runtime_checkable
 class ResetHistoryStore(Protocol):
+    async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary: ...
+
     async def load_recent_messages_after_reset(
         self, bot_id: str, group_id: int, watermark: ContextSummary | None = None, limit: int = 40
     ) -> list[NormalizedMessage]: ...

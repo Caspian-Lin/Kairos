@@ -65,7 +65,8 @@ _SECTION_SCHEMAS: dict[str, type[BaseModel]] = {
 _PRIVATE_SECTION_FIELDS = {
     "workspace": {"root_dir"},
     "activity": {"rss_feeds"},
-    "image_gen": {"api_key"},
+    # The endpoint and credential must be provisioned together in the local YAML.
+    "image_gen": {"api_key", "base_url"},
 }
 _SECTIONS = {
     name: set(schema.model_fields) - _PRIVATE_SECTION_FIELDS.get(name, set())

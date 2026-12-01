@@ -5,7 +5,7 @@ import type { ContextOperationResult } from "../types";
 interface ContextActionsProps {
   api: ApiClient;
   botId: string;
-  groupId: number;
+  groupId: string;
   onUpdated: () => void;
 }
 

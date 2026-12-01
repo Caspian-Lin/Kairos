@@ -37,11 +37,11 @@ export interface ApiClient {
   ) => Promise<SafeBotConfigResponse>;
   previewContext: (
     botId: string,
-    payload: { patch: Record<string, unknown>; group_id?: number },
+    payload: { patch: Record<string, unknown>; group_id_text?: string },
     signal?: AbortSignal
   ) => Promise<RequestContext>;
-  resetContext: (botId: string, groupId: number, clearHot: boolean) => Promise<ContextOperationResult>;
-  compactContext: (botId: string, groupId: number) => Promise<ContextOperationResult>;
+  resetContext: (botId: string, groupId: string, clearHot: boolean) => Promise<ContextOperationResult>;
+  compactContext: (botId: string, groupId: string) => Promise<ContextOperationResult>;
   getWorkspace: (botId: string, signal?: AbortSignal) => Promise<WorkspacePayload>;
   getWorkspaceImage: (botId: string, relPath: string, signal?: AbortSignal) => Promise<Blob>;
   reloadProfiles: () => Promise<{ ok: boolean }>;
@@ -143,12 +143,12 @@ export function createApiClient(
         signal,
       }),
     resetContext: (botId, groupId, clearHot) =>
-      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${groupId}/context/reset`, {
+      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(groupId)}/context/reset`, {
         method: "POST",
         body: JSON.stringify({ clear_hot_memory: clearHot }),
       }),
     compactContext: (botId, groupId) =>
-      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${groupId}/context/compact`, {
+      getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(groupId)}/context/compact`, {
         method: "POST",
         body: "{}",
       }),

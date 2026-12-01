@@ -50,6 +50,16 @@ _SELECT_RECENT_MESSAGES_AFTER_RESET = """
     LIMIT $3
 """
 
+_SELECT_RESET_ANCHOR = """
+    SELECT msg_id, (
+        SELECT max(created_at) FROM group_messages WHERE bot_id = $1 AND group_id = $2
+    ) AS latest_source_at
+    FROM group_messages
+    WHERE bot_id = $1 AND group_id = $2
+    ORDER BY id DESC
+    LIMIT 1
+"""
+
 _INSERT_AUDIT_LOG = """
     INSERT INTO decision_audit_logs (
         bot_id, group_id, context_snapshot, gate_output, main_vetoed, final_reply,
@@ -278,6 +288,22 @@ class PgStore:
         """Restore individual arrivals in chronological order for session warmup."""
         rows = await self._connected_pool().fetch(_SELECT_RECENT_MESSAGES, bot_id, group_id, limit)
         return _restored_messages(rows)
+
+    async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary:
+        """Anchor on the last saved receipt after the caller has paused this group's writes."""
+        if watermark.summary_text:
+            raise ValueError("Only an empty reset marker can be resolved")
+        anchor = await self._connected_pool().fetchrow(
+            _SELECT_RESET_ANCHOR, watermark.bot_id, watermark.group_id
+        )
+        if anchor is None:
+            return watermark
+        return watermark.model_copy(
+            update={
+                "covered_until_msg_id": anchor["msg_id"],
+                "covered_until_at": max(watermark.covered_until_at, anchor["latest_source_at"]),
+            }
+        )
 
     async def load_recent_messages_after_reset(
         self, bot_id: str, group_id: int, watermark: ContextSummary | None = None, limit: int = 40

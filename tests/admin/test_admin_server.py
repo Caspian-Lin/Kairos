@@ -273,6 +273,71 @@ async def test_context_preview_includes_live_manual_summary_without_auto_compact
         assert any("手动压缩生成的摘要" in item["content"] for item in preview["system_sections"])
 
 
+async def test_context_admin_preserves_adjacent_group_ids_above_javascript_precision(admin) -> None:
+    server, url, _ = admin
+    runtime = server.manager.get_runtime("1")
+    neighbor_id, target_id = 2**53, 2**53 + 1
+    runtime.profile.allowed_groups = [neighbor_id, target_id]
+    runtime.profile.worker_model_key = "chat"
+    runtime._llm.chat_completion.return_value = LLMResult(
+        content="生成摘要", model="test", latency_ms=1, prompt_tokens=None, completion_tokens=None
+    )
+    now = datetime.now(UTC)
+    neighbor = await runtime._get_session(neighbor_id)
+    target = await runtime._get_session(target_id)
+    assert neighbor is not None and target is not None
+    for session, text in ((neighbor, "相邻会话"), (target, "目标会话")):
+        session.summaries.append(
+            ContextSummary(
+                bot_id="1",
+                group_id=session.group_id,
+                summary_text=text,
+                covered_until_msg_id="earlier",
+                covered_until_at=now - timedelta(seconds=1),
+                created_at=now,
+                token_estimate=4,
+            )
+        )
+        session.record_bot_message("1", "待压缩内容" * 20, now)
+        session.record_bot_message("2", "稍后消息", now + timedelta(seconds=1))
+
+    preview_url = f"{url}/api/bots/1/context-preview"
+    context_url = f"{url}/api/bots/1/groups/{target_id}/context"
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(f"{url}/api/status") as response:
+            (bot,) = (await response.json())["bots"]
+            assert [(group["group_id"], group["group_id_text"]) for group in bot["groups"]] == [
+                (neighbor_id, str(neighbor_id)),
+                (target_id, str(target_id)),
+            ]
+        async with client.post(preview_url, json={"group_id_text": str(target_id)}) as response:
+            assert response.status == 200
+            sections = (await response.json())["system_sections"]
+            assert any("目标会话" in item["content"] for item in sections)
+            assert all("相邻会话" not in item["content"] for item in sections)
+        for body in (
+            {"group_id": neighbor_id, "group_id_text": str(target_id)},
+            {"group_id_text": target_id},
+            {"group_id_text": str(2**63)},
+        ):
+            async with client.post(preview_url, json=body) as response:
+                assert response.status == 400
+        async with client.post(f"{context_url}/compact", json={}) as response:
+            assert response.status == 200
+            result = await response.json()
+            assert result["group_id"] == target_id and result["group_id_text"] == str(target_id)
+            assert result["status"] == "succeeded"
+        async with client.post(f"{context_url}/reset", json={}) as response:
+            assert response.status == 200
+            result = await response.json()
+            assert result["group_id_text"] == str(target_id)
+            assert result["context_generation"] == 1
+
+    assert not target.buffer and not target.summaries
+    assert neighbor.context_generation == 0 and len(neighbor.buffer) == 2
+    assert [item.summary_text for item in neighbor.summaries] == ["相邻会话"]
+
+
 async def test_context_compact_and_reset_serialize_then_restore_from_watermark(
     admin, monkeypatch: pytest.MonkeyPatch
 ) -> None:

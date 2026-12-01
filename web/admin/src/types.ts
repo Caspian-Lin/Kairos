@@ -67,6 +67,7 @@ export type BotFsmState = "CHATTING" | "BROWSING" | "SLEEPING";
 
 export interface BotGroupStatus {
   group_id: number;
+  group_id_text?: string;
   energy: number;
   buffered_messages: number;
   estimated_tokens: number;
@@ -83,6 +84,7 @@ export interface GateStats {
 export interface ContextOperationResult {
   bot_id: string;
   group_id: number;
+  group_id_text?: string;
   operation: "reset" | "compact";
   status: "succeeded" | "skipped" | "reset_required";
   attempts: number;
@@ -192,7 +194,6 @@ export interface BotConfigFormValues {
   "activity.default_ttl_hours": number;
   "image_gen.enabled": boolean;
   "image_gen.model": string;
-  "image_gen.base_url": string | null;
   "image_gen.cooldown_minutes": number;
   "image_gen.timeout_seconds": number;
 }

@@ -765,3 +765,51 @@ async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_dis
         finally:
             await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
             await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_real_postgres_reset_resolves_latest_unique_receipt_after_duplicate() -> None:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+
+    bot_id = f"m3_retry_{uuid4().hex}"
+    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    first = _message("a", bot_id=bot_id, created_at=_NOW + timedelta(seconds=2))
+    second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=500_000))
+    repeated = first.model_copy(update={"content": "retry"})
+    fresh = _message("c", bot_id=bot_id, created_at=_NOW)
+
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
+    async with AsyncExitStack() as resources:
+        observer = await asyncpg.connect(dsn)
+        resources.push_async_callback(observer.close)
+        await store.connect()
+        resources.push_async_callback(store.close)
+        try:
+            for message in (first, second, repeated, second.model_copy(update={"group_id": 201})):
+                await store.save_message(message)
+
+            session = GroupSession(profile, 200)
+            session.warmup([first, second, repeated])
+
+            async def save_marker(candidate: ContextSummary) -> ContextSummary:
+                assert candidate.covered_until_msg_id == repeated.msg_id
+                resolved = await store.resolve_reset_watermark(candidate)
+                await store.save_summary(resolved)
+                return resolved
+
+            marker = await session.reset_context_durably(save_marker)
+            assert marker.covered_until_msg_id == second.msg_id
+            assert marker.covered_until_at == first.created_at
+            assert await store.load_recent_summaries(bot_id, 200) == [marker]
+
+            await store.save_message(fresh)
+            restored = await store.load_recent_messages_after_reset(bot_id, 200, marker)
+            assert restored == [fresh]
+            cold = GroupSession(profile, 200)
+            cold.warmup(restored, [marker], history_after_reset=True)
+            assert list(cold.buffer) == [fresh]
+        finally:
+            await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
+            await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)

@@ -1,4 +1,4 @@
-import type { PipelineStep } from "./types";
+import type { BotGroupStatus, PipelineStep } from "./types";
 
 export const EMOJI_LABELS: Record<string, string> = {
   "76": "赞",
@@ -98,6 +98,19 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function parseGroupId(value: string): string | null {
+  if (!/^[0-9]{1,19}$/.test(value)) return null;
+  const groupId = BigInt(value);
+  return groupId > 0n && groupId <= 9_223_372_036_854_775_807n ? groupId.toString() : null;
+}
+
+export function exactGroupId(group: BotGroupStatus): string | null {
+  if (group.group_id_text !== undefined) return parseGroupId(group.group_id_text);
+  return Number.isSafeInteger(group.group_id) && group.group_id > 0
+    ? String(group.group_id)
+    : null;
 }
 
 export function formatTime(iso: string): string {

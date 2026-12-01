@@ -785,6 +785,48 @@ async def test_admin_reset_discards_the_active_model_response(make_case) -> None
     assert case.traces.list_recent(limit=1)[0].outcome == "CONTEXT_RESET"
 
 
+async def test_admin_reset_cutoff_sits_between_old_and_new_message_writes(make_case) -> None:
+    profile = _profile()
+    profile.trigger_mode = "mention_only"
+    case = make_case([profile])
+    first_started, release_first, new_written = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    writes: list[str] = []
+
+    async def write_message(message: NormalizedMessage) -> None:
+        if message.msg_id == "10":
+            first_started.set()
+            await release_first.wait()
+        writes.append(message.msg_id)
+        if message.msg_id == "12":
+            new_written.set()
+
+    async def resolve_watermark(marker: ContextSummary) -> ContextSummary:
+        assert writes == ["10", "11"]
+        return marker.model_copy(update={"covered_until_msg_id": writes[-1]})
+
+    case.store.save_message.side_effect = write_message
+    case.store.save_summary.side_effect = lambda _marker: writes.append("watermark")
+    case.store.load_recent_messages_after_reset = AsyncMock(return_value=[])
+    case.store.resolve_reset_watermark = AsyncMock(side_effect=resolve_watermark)
+
+    await case.manager.handle_group_event(_event("10"))
+    await asyncio.wait_for(first_started.wait(), 1)
+    await case.manager.handle_group_event(_event("11", sender=43))
+    session = case.manager.get_runtime("first").sessions[_GROUP]
+    reset = asyncio.create_task(case.manager.manual_reset_group_context("first", _GROUP))
+    try:
+        async with asyncio.timeout(1):
+            while session._arrivals_during_reset is None:
+                await asyncio.sleep(0)
+        await case.manager.handle_group_event(_event("12", sender=44))
+    finally:
+        release_first.set()
+    assert (await reset).status == "succeeded"
+    await asyncio.wait_for(new_written.wait(), 1)
+    assert writes == ["10", "11", "watermark", "12"]
+    assert [message.msg_id for message in session.buffer] == ["12"]
+
+
 async def test_manual_compaction_preserves_model_context_with_automatic_features_off(
     make_case,
 ) -> None:
@@ -924,11 +966,13 @@ async def test_main_cleans_up_in_order_after_signal_or_start_failure(
         else:
             signals[signal.SIGTERM]()
 
-    def router(*_args) -> Mock:
-        order.append("llm.create")
-        return Mock(aclose=operation("llm.close"))
+    def router(*_args, client: httpx.AsyncClient | None = None) -> Mock:
+        order.append("llm.create" if client is None else "slow_llm.create")
+        return Mock(aclose=operation("llm.close"), client=client)
 
-    def manager(*_args, **_kwargs) -> Mock:
+    def manager(_profiles, _store, llm, *_args, **options) -> Mock:
+        assert llm.client is None
+        assert options["slow_llm_clients"]["first"].client is options["activity_http_client"]
         order.append("manager.create")
         return Mock(runtimes={1: Mock()}, shutdown=operation("manager.shutdown"))
 
@@ -962,6 +1006,7 @@ async def test_main_cleans_up_in_order_after_signal_or_start_failure(
     assert order == [
         "pg.connect",
         "llm.create",
+        "slow_llm.create",
         "manager.create",
         "ws.start",
         "ws.stop",

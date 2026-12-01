@@ -449,7 +449,7 @@ async def test_failed_durable_reset_preserves_current_session(session: GroupSess
 async def test_empty_durable_reset_saves_marker_and_snapshot_survives_live_changes(
     session: GroupSession,
 ) -> None:
-    save = AsyncMock()
+    save = AsyncMock(return_value=None)
     async with session.pipeline_lock:
         marker = await session.reset_context_durably(save)
         save.assert_awaited_once_with(marker)
@@ -479,7 +479,7 @@ async def test_durable_reset_anchors_latest_receipt_after_compaction_reorders_bu
     session.buffer.clear()
     session.buffer.extend([arrival, sent])
     async with session.pipeline_lock:
-        marker = await session.reset_context_durably(AsyncMock())
+        marker = await session.reset_context_durably(AsyncMock(return_value=None))
 
     assert marker.covered_until_msg_id == arrival.msg_id
     assert marker.covered_until_at == sent.created_at

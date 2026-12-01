@@ -1,4 +1,4 @@
-"""Create the per-bot slow-brain inspiration queue."""
+"""Create the slow-brain inspiration queue and index persisted receipt order."""
 
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
@@ -12,6 +12,9 @@ depends_on: str | None = None
 
 
 def upgrade() -> None:
+    op.create_index(
+        "idx_group_messages_bot_group_receipt", "group_messages", ["bot_id", "group_id", "id"]
+    )
     op.create_table(
         "inspiration_queue",
         sa.Column("id", sa.BigInteger(), primary_key=True),
@@ -41,3 +44,4 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("inspiration_queue")
+    op.drop_index("idx_group_messages_bot_group_receipt", table_name="group_messages")

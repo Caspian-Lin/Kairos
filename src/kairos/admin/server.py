@@ -184,7 +184,10 @@ class AdminServer:
                         "fallback_count": 0,
                         **runtime.gate_stats(),
                     },
-                    "groups": runtime.group_status(),
+                    "groups": [
+                        {**group, "group_id_text": str(group["group_id"])}
+                        for group in runtime.group_status()
+                    ],
                     "workspace_usage": workspace_usage,
                     "features": {
                         "gate": profile.gate.enabled,
@@ -207,12 +210,7 @@ class AdminServer:
 
     async def _context_operation(self, request: web.Request) -> web.Response:
         body = await _object_body(request)
-        group = request.match_info["group_id"]
-        if not group.isascii() or not group.isdecimal() or len(group) > 19:
-            raise web.HTTPBadRequest(text="群号无效")
-        group_id = int(group)
-        if not 0 < group_id < 2**63:
-            raise web.HTTPBadRequest(text="群号无效")
+        group_id = _parse_group_id(request.match_info["group_id"])
         bot_id = request.match_info["bot_id"]
         clear_hot = body.get("clear_hot_memory", False)
         reset = request.match_info["operation"] == "reset"
@@ -231,6 +229,7 @@ class AdminServer:
         except (RuntimeError, OSError):
             raise web.HTTPServiceUnavailable(text="当前无法执行上下文操作") from None
         payload = result.model_dump(mode="json")
+        payload["group_id_text"] = str(result.group_id)
         payload["summary_preview"] = redact_payload(result.summary_preview, secrets=self._secrets())
         return web.json_response(payload)
 
@@ -322,6 +321,11 @@ class AdminServer:
         patch, group_id = body.get("patch", {}), body.get("group_id")
         if not isinstance(patch, dict) or (group_id is not None and type(group_id) is not int):
             raise web.HTTPBadRequest(text="草稿或群号格式无效")
+        if "group_id_text" in body:
+            exact_group_id = _parse_group_id(body["group_id_text"])
+            if group_id is not None and group_id != exact_group_id:
+                raise web.HTTPBadRequest(text="群号不一致")
+            group_id = exact_group_id
         bot_id = request.match_info["bot_id"]
         try:
             profile = await asyncio.to_thread(self.editor.build_preview_profile, bot_id, patch)
@@ -440,6 +444,20 @@ class AdminServer:
         await _object_body(request)
         asyncio.get_running_loop().call_soon(self._request_restart)
         return web.json_response({"ok": True}, status=202)
+
+
+def _parse_group_id(value: object) -> int:
+    if (
+        not isinstance(value, str)
+        or not value.isascii()
+        or not value.isdecimal()
+        or len(value) > 19
+    ):
+        raise web.HTTPBadRequest(text="群号无效")
+    group_id = int(value)
+    if not 0 < group_id < 2**63:
+        raise web.HTTPBadRequest(text="群号无效")
+    return group_id
 
 
 def _limit(request: web.Request, default: int, maximum: int) -> int:

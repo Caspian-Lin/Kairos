@@ -445,13 +445,20 @@ async def run(
             for profile in profiles
             if profile.llm
         }
-        slow_llm_clients = {
-            profile.bot_id: llm_client.for_models(profile.llm or config.llm_models)
-            for profile in profiles
-        }
         activity_http_client = await resources.enter_async_context(
-            httpx.AsyncClient(limits=httpx.Limits(max_connections=4, max_keepalive_connections=4))
+            httpx.AsyncClient(
+                http2=True, limits=httpx.Limits(max_connections=4, max_keepalive_connections=4)
+            )
         )
+
+        def build_slow_clients(selection: Sequence[BotProfile]) -> dict[str, LLMRouter]:
+            return {
+                profile.bot_id: LLMRouter(
+                    profile.llm or config.llm_models, client=activity_http_client
+                )
+                for profile in selection
+            }
+
         active_profiles = profiles
         audit_logger = AuditLogger(store)
         resources.push_async_callback(audit_logger.drain)
@@ -469,7 +476,7 @@ async def run(
             trace_store=trace_store,
             inspiration_store=store,
             activity_http_client=activity_http_client,
-            slow_llm_clients=slow_llm_clients,
+            slow_llm_clients=build_slow_clients(profiles),
             tool_secrets=lambda: _admin_secrets(config, active_profiles),
         )
         resources.push_async_callback(manager.shutdown)
@@ -503,12 +510,7 @@ async def run(
                         await manager.reload_profiles(
                             latest,
                             latest_clients,
-                            slow_llm_clients={
-                                profile.bot_id: llm_client.for_models(
-                                    profile.llm or config.llm_models
-                                )
-                                for profile in latest
-                            },
+                            slow_llm_clients=build_slow_clients(latest),
                         )
                     finally:
                         active_profiles = [runtime.profile for runtime in manager.runtimes.values()]

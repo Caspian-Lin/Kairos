@@ -116,6 +116,7 @@ def test_update_preserves_comments_empty_heads_and_file_permissions(editor) -> N
         {"workspace": {"root_dir": "/private"}},
         {"activity": {"rss_feeds": ["https://example.invalid"]}},
         {"image_gen": {"api_key": "overwrite-secret"}},
+        {"image_gen": {"base_url": "https://other.example.invalid/v1"}},
     ],
 )
 def test_invalid_patch_leaves_original_bytes_and_no_temp_files(editor, patch) -> None:
@@ -198,7 +199,7 @@ def test_m3_settings_preserve_workspace_boundary_and_image_credentials(editor, m
     path.write_text(
         _YAML
         + 'workspace: {root_dir: "/private/data"}\n'
-        + 'image_gen: {api_key: "${KAIROS_TEST_IMAGE_KEY}"}\n'
+        + 'image_gen: {base_url: "https://images.example.invalid/v1", api_key: "${KAIROS_TEST_IMAGE_KEY}"}\n'
         + 'activity: {rss_feeds: ["https://example.invalid/feed?signature=private"]}\n'
         + 'instruction_reminder: "image-provider-secret"\n',
         encoding="utf-8",
@@ -224,4 +225,5 @@ def test_m3_settings_preserve_workspace_boundary_and_image_credentials(editor, m
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert raw["workspace"]["root_dir"] == "/private/data"
     assert raw["image_gen"]["api_key"] == "${KAIROS_TEST_IMAGE_KEY}"
+    assert raw["image_gen"]["base_url"] == "https://images.example.invalid/v1"
     assert raw["activity"]["rss_feeds"] == ["https://example.invalid/feed?signature=private"]

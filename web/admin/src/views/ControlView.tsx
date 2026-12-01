@@ -3,7 +3,7 @@ import { Activity, Power, RefreshCw, SlidersHorizontal } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextActions } from "../components/ContextActions";
 import type { GateStats, StatusPayload } from "../types";
-import { formatBytes } from "../utils";
+import { exactGroupId, formatBytes } from "../utils";
 
 function GateSummary({ stats }: { stats: GateStats }) {
   const total = stats.pass_count + stats.silent_count + stats.react_count;
@@ -142,14 +142,17 @@ export function ControlView({
                     </div>
                     {bot.groups.length > 0 && (
                       <div className="group-controls">
-                        {bot.groups.map((g) => (
-                          <div key={g.group_id} className="group-controls-item">
-                            <div className="mono">
-                              群 {g.group_id} · 精力 {g.energy} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
+                        {bot.groups.map((g, index) => {
+                          const groupId = exactGroupId(g);
+                          return (
+                            <div key={groupId ?? `missing:${index}`} className="group-controls-item">
+                              <div className="mono">
+                                {groupId ? `群 ${groupId}` : "群号无法精确读取"} · 精力 {g.energy} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
+                              </div>
+                              {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={() => void refresh()} />}
                             </div>
-                            <ContextActions api={api} botId={bot.bot_id} groupId={g.group_id} onUpdated={() => void refresh()} />
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     )}
                   </td>

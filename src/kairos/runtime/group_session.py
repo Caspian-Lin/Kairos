@@ -167,7 +167,7 @@ class GroupSession:
         return marker
 
     async def reset_context_durably(
-        self, save_watermark: Callable[[ContextSummary], Awaitable[None]]
+        self, save_watermark: Callable[[ContextSummary], Awaitable[ContextSummary | None]]
     ) -> ContextSummary:
         """Persist the reset before applying it, preserving arrivals during the write."""
         if self._arrivals_during_reset is not None:
@@ -175,7 +175,8 @@ class GroupSession:
         marker = self._make_reset_watermark(list(self.buffer), self._latest_receipt)
         self._arrivals_during_reset = 0
         try:
-            await save_watermark(marker)
+            persisted_marker = await save_watermark(marker)
+            marker = persisted_marker if persisted_marker is not None else marker
             self._apply_context_reset(self._arrivals_during_reset, marker)
         finally:
             self._arrivals_during_reset = None

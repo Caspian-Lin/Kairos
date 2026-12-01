@@ -47,7 +47,6 @@ export const CONFIG_DEFAULTS: BotConfigFormValues = {
   "activity.default_ttl_hours": 8,
   "image_gen.enabled": false,
   "image_gen.model": "",
-  "image_gen.base_url": null,
   "image_gen.cooldown_minutes": 60,
   "image_gen.timeout_seconds": 30,
 };
@@ -528,18 +527,10 @@ export function ConfigView({
                     <span>生图模型</span>
                     <input value={form["image_gen.model"]} onChange={(e) => updateField("image_gen.model", e.target.value)} />
                   </label>
-                  <label className="field">
-                    <span>生图 API 地址</span>
-                    <input
-                      inputMode="url"
-                      value={form["image_gen.base_url"] ?? ""}
-                      onChange={(e) => updateField("image_gen.base_url", e.target.value || null)}
-                    />
-                  </label>
                   {numberField("image_gen.cooldown_minutes", "生图冷却（分钟）")}
                   {numberField("image_gen.timeout_seconds", "生图请求超时（秒）", { step: "any" })}
                 </div>
-                <p className="note">RSS 地址、生图密钥与工作区根目录在 Bot YAML 中配置。</p>
+                <p className="note">RSS 地址、生图 API 地址和密钥、工作区根目录在 Bot YAML 中配置。</p>
               </div>
             </details>
 

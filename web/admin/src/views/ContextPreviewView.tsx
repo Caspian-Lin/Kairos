@@ -4,6 +4,7 @@ import type { ApiClient } from "../api";
 import { ContextActions } from "../components/ContextActions";
 import { ContextInspector } from "../components/ContextInspector";
 import type { RequestContext, StatusPayload } from "../types";
+import { exactGroupId, parseGroupId } from "../utils";
 
 interface ContextPreviewViewProps {
   api: ApiClient;
@@ -29,10 +30,14 @@ export function ContextPreviewView({
   const [revision, setRevision] = useState(0);
   const botIds = status?.configurable_bots ?? [];
   const bot = status?.bots.find((item) => item.bot_id === selectedBot);
-  const groupNumber = groupId ? Number(groupId) : undefined;
-  const invalidGroup = groupNumber !== undefined &&
-    (!/^[0-9]+$/.test(groupId) || !Number.isSafeInteger(groupNumber) || groupNumber <= 0);
-  const group = bot?.groups.find((item) => item.group_id === (groupNumber ?? bot.groups[0]?.group_id));
+  const requestedGroup = groupId ? parseGroupId(groupId) : undefined;
+  const invalidGroup = requestedGroup === null;
+  const group = requestedGroup === undefined
+    ? bot?.groups[0]
+    : requestedGroup
+      ? bot?.groups.find((item) => exactGroupId(item) === requestedGroup)
+      : undefined;
+  const activeGroupId = group && exactGroupId(group);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -59,7 +64,7 @@ export function ContextPreviewView({
     const controller = new AbortController();
     setLoading(true);
     const timer = window.setTimeout(() => {
-      void api.previewContext(selectedBot, { patch: draftPatch, group_id: groupNumber }, controller.signal)
+      void api.previewContext(selectedBot, { patch: draftPatch, group_id_text: requestedGroup ?? undefined }, controller.signal)
         .then((data) => {
           if (!controller.signal.aborted) setResult(data);
         }).catch((err: Error) => {
@@ -72,7 +77,7 @@ export function ContextPreviewView({
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [api, authNonce, selectedBot, draftPatch, groupNumber, invalidGroup, revision, onError]);
+  }, [api, authNonce, selectedBot, draftPatch, requestedGroup, invalidGroup, revision, onError]);
 
   const refresh = () => setRevision((value) => value + 1);
 
@@ -118,7 +123,10 @@ export function ContextPreviewView({
             pattern="[0-9]*"
           />
           <datalist id="active-context-groups">
-            {bot?.groups.map((item) => <option key={item.group_id} value={item.group_id} />)}
+            {bot?.groups.flatMap((item) => {
+              const id = exactGroupId(item);
+              return id ? [<option key={id} value={id} />] : [];
+            })}
           </datalist>
         </label>
         <button type="submit" className="primary" disabled={loading || !selectedBot || invalidGroup}>
@@ -131,13 +139,13 @@ export function ContextPreviewView({
       {bot && group && (
         <div className="panel panel-pad context-group-status">
           <div className="chips-row" aria-label="活动群上下文状态">
-            <strong>群 {group.group_id}</strong>
+            <strong>{activeGroupId ? `群 ${activeGroupId}` : "群号无法精确读取"}</strong>
             <span className="badge mono">{bot.fsm_state}</span>
             <span>精力 {group.energy}</span>
             <span>{group.buffered_messages} 条缓存消息</span>
             <span>≈ {group.estimated_tokens.toLocaleString()} Token</span>
           </div>
-          <ContextActions key={`${bot.bot_id}:${group.group_id}`} api={api} botId={bot.bot_id} groupId={group.group_id} onUpdated={refresh} />
+          {activeGroupId && <ContextActions key={`${bot.bot_id}:${activeGroupId}`} api={api} botId={bot.bot_id} groupId={activeGroupId} onUpdated={refresh} />}
         </div>
       )}
 

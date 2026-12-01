@@ -290,7 +290,7 @@ class BotRuntime:
         )
         self._initializing: dict[int, asyncio.Lock] = {}
         self._write_locks: dict[int, asyncio.Lock] = {}
-        self._writes: dict[asyncio.Task[None], int] = {}
+        self._writes: set[asyncio.Task[None]] = set()
         self._background: set[asyncio.Task[None]] = set()
         self._pending_resets: Counter[int] = Counter()
         self._closing = False
@@ -457,17 +457,27 @@ class BotRuntime:
         session = await self._manual_session(group_id)
         worker = self._memory_worker
 
-        async def save_watermark(watermark: ContextSummary) -> None:
-            # The latest pre-reset arrival must be visible as the database replay anchor.
-            await asyncio.gather(
-                *(task for task, group in self._writes.items() if group == group_id)
-            )
-            if worker is None:
-                await store.save_summary(watermark)
-            else:
-                await worker.reset_group(
-                    self.profile.bot_id, group_id, watermark, clear_hot_memory=clear_hot_memory
-                )
+        async def save_watermark(watermark: ContextSummary) -> ContextSummary:
+            async def persist() -> ContextSummary:
+                async with self._write_locks[group_id]:
+                    latest = (
+                        await self._store.resolve_reset_watermark(watermark)
+                        if isinstance(self._store, ResetHistoryStore)
+                        else watermark
+                    )
+                    if worker is None:
+                        await store.save_summary(latest)
+                    else:
+                        await worker.reset_group(
+                            self.profile.bot_id,
+                            group_id,
+                            latest,
+                            clear_hot_memory=clear_hot_memory,
+                        )
+                    return latest
+
+            # Queue the cutoff after previous message writes and ahead of new arrivals.
+            return await asyncio.create_task(persist())
 
         self._pending_resets[group_id] += 1
         try:
@@ -615,8 +625,8 @@ class BotRuntime:
 
     def _schedule_write(self, message: NormalizedMessage) -> None:
         task = asyncio.create_task(self._persist_message(message))
-        self._writes[task] = message.group_id
-        task.add_done_callback(self._writes.pop)
+        self._writes.add(task)
+        task.add_done_callback(self._writes.discard)
 
     async def _persist_message(self, message: NormalizedMessage) -> None:
         # Preserve insertion order when arrivals share a OneBot timestamp.
