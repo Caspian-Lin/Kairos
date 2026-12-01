@@ -1,6 +1,6 @@
 # Kairos（知时）
 
-Kairos 在一个 Python 进程内托管 1–3 个 QQ Bot，通过 OneBot v11 反向 WebSocket 接收群消息。它使用 PostgreSQL 保存群消息和决策审计，并按每个 Bot 的模型配置生成回复。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。M2.1 增加 64k→16k 压缩、按需工具 Schema、流水线追踪与本地 Admin 管理台。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
+Kairos 在一个 Python 进程内托管 1–3 个 QQ Bot，通过 OneBot v11 反向 WebSocket 接收群消息。它使用 PostgreSQL 保存群消息和决策审计，并按每个 Bot 的模型配置生成回复。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。Stage 1-C（M3）加入作息状态机、隔离工具调用、异步 RSS 和生图、Bot 工作区，以及 Admin 上下文运维。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
 
 ## 在 WSL2 本地运行
 
@@ -178,6 +178,16 @@ memory:
 - `memory` 按消息量异步预热群友画像和相关事件笔记。主聊天流程直接读取进程内的有界热缓存。画像、笔记和摘要均按 Bot 与群隔离，事件笔记用关键词和 `pg_trgm` 召回。
 - `prompt_style: strict` 强调格式和指令遵循。`instruction_reminder` 最多 500 字，随本轮最后一个 user turn 发送。`enabled_tools` 可填写应用注册的工具名，完整 Schema 仅随门控选中的请求发送。使用同一 QQ 账号测试两种人设时，可复制严格配置示例为 `config/bots/2.yaml`，每次只启用一个 ID。 [严格配置示例](config/examples/bots/2_strict_tester.yaml)
 
+### M3 可选配置
+
+作息、工作区、慢脑活动和生图开关默认关闭。按照测试 Bot 的需要在 YAML 中启用。
+
+- `schedule.enabled` 启用 `CHATTING`、`BROWSING` 和 `SLEEPING` 状态。默认时区为 `Asia/Shanghai`，`sleep_hours: [1, 8]` 表示 01:00 到 08:00 休眠。直接提及是否可在休眠时通过由 `wake_on_direct_address` 控制。
+- `workspace.enabled` 启用 `data/bots/<bot_id>/workspace`，其中 `artworks/`、`stickers/` 可作为图片发送，`notes/` 保存慢脑笔记。默认上限为 500 个文件，单文件 5 MiB，总量 128 MiB。
+- `activity.enabled` 搭配 `rss_feeds` 和 `worker_model_key` 浏览 RSS 或 Atom，按角色兴趣归档见闻。启用 `image_gen.enabled` 时另配置兼容生图接口、模型和环境变量密钥。用 `activity.max_daily_shares_per_group: 0` 关闭主动分享。
+- `enabled_tools: [current_time]` 开放内置 UTC 时间查询。工具处理器只接收调用参数，脱敏事实交回主模型转述。
+- `trigger_names` 支持多个触发词，英文触发词忽略大小写并校验词边界。`reply_split.enabled` 允许按 `||` 或空行分气泡。`poke_reply: ""` 关闭固定戳一戳回复。 [QQ 群聊操作与验收](docs/M3_GROUP_TEST_CHECKLIST.md)
+
 ### 本地 Admin 管理台
 
 Admin 默认关闭。启用时，在 `config/global.yaml` 中填写以下配置，并在本机 `.env` 中设置 `KAIROS_ADMIN_ACCESS_TOKEN`。
@@ -192,7 +202,9 @@ admin_ui:
   trace_buffer_size: 100
 ```
 
-运行 `make kairos` 后打开 [本机 Admin 管理台](http://127.0.0.1:8081/)。页面包含实时日志、Bot 配置、Context 预览、消息流水线和运行控制。配置了令牌时，浏览器用 Bearer 头向 API 验证。日志和追踪缓冲按容量淘汰，可在流水线详情中查看实际请求的分区 Context。请保留回环地址和令牌，配置视图只返回非敏感字段及密钥占位符或掩码。
+运行 `make kairos` 后打开 [本机 Admin 管理台](http://127.0.0.1:8081/)。配置了令牌时，浏览器用 Bearer 头向 API 验证。日志和追踪缓冲按容量淘汰，流水线详情显示实际请求的分区 Context。配置视图返回非敏感字段及密钥占位符或掩码。
+
+「运行控制」和「Context 预览」按群显示缓冲和估算 Token，并提供「手动压缩上下文」和「开全新上下文」。「实时日志」可筛选决策日志，再点「查看流程图」定位到同一次流水线。「沙箱工作区」展示按 Bot 隔离的画作、表情包、笔记和占用。修改 React 前端后，先运行 `npm --prefix web/admin ci`，再运行 `make admin-build` 生成内嵌静态资源。
 
 在页面保存 Bot YAML 后点「热重载生效」，Kairos 会验证并重新装配 Bot，现有 NapCat 连接继续使用。Context 预览可直接使用未保存的草稿。全进程重启会排空并释放服务资源，再用当前进程参数和环境重新启动。更改 `.env` 后通过原启动入口重新启动 Kairos，以加载新环境。
 
@@ -204,12 +216,15 @@ uv run ruff format --check .
 uv run mypy src
 uv run pytest -q -rs
 uv run pytest tests/integration/test_e2e_pipeline.py
+uv run pytest tests/integration/test_m3_e2e.py
 uv run python scripts/bench_memory.py
 ```
 
 端到端回放用本地 WebSocket 模拟 NapCat，用本地 HTTP 模拟模型接口。M1 场景覆盖独立模型配置、角色分离、过期回复和双 Bot 防互刷。M2 场景覆盖初筛沉默、Gate 与主模型贴表情及回执、主模型 Veto、摘要重启恢复、慢查询期间使用热记忆、精力耗尽后直接 `@` 回复。
 
-内存压测开启门控、线程追踪、热记忆、滚动摘要和 Admin 日志与追踪缓冲，在 3 个 Bot、每个 10 个活跃群上回放 5,000 条消息。脚本检查缓冲区、线程表、摘要与热缓存容量，并要求 Kairos Core 的稳态 RSS 小于 180 MB。
+M3 的六项回放通过真实 WebSocket 和本地 HTTP 覆盖作息门控、工具闭环、RSS 和生图、快慢并行、Admin 上下文操作与决策日志、触发词和多气泡等。设置 `KAIROS_TEST_PG_DSN` 时，这些测试使用已迁移的独立数据库。 [M3 回放](tests/integration/test_m3_e2e.py) · [QQ 群聊验收清单](docs/M3_GROUP_TEST_CHECKLIST.md)
+
+内存压测在 3 个 Bot、30 个活跃群上回放超过 5,000 条消息，覆盖作息、工作区索引、工具调用、热记忆、滚动摘要以及决策日志与追踪缓冲。脚本检查各项容量，并要求 Kairos Core 的稳态 RSS 小于 180 MB。
 
 M2.1 验收覆盖 19 项本地协议回放，以及 Admin 鉴权、日志与追踪 SSE、安全配置写入、草稿 Context 预览和运行控制。绑定两颗逻辑 CPU、cgroup 内存上限设为 4 GiB 时，压测稳态 RSS 为 **74.02 MB**，保留 500 条日志和 100 条带上下文的流水线追踪。 [Admin 服务测试](tests/admin/test_admin_server.py) · [内存压测](scripts/bench_memory.py)
 
@@ -218,6 +233,7 @@ M2.1 验收覆盖 19 项本地协议回放，以及 Admin 鉴权、日志与追�
 ```sh
 KAIROS_PG_DSN="$KAIROS_TEST_PG_DSN" uv run alembic upgrade head
 KAIROS_TEST_PG_DSN="$KAIROS_TEST_PG_DSN" uv run pytest -m pg
+KAIROS_TEST_PG_DSN="$KAIROS_TEST_PG_DSN" uv run pytest tests/integration/test_m3_e2e.py
 ```
 
 ## 2C4G 部署检查清单

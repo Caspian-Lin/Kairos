@@ -1,6 +1,7 @@
 """Measure Kairos Core RSS after a bounded, offline group-chat workload."""
 
 import asyncio
+import base64
 import gc
 import sys
 import tracemalloc
@@ -10,8 +11,10 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+import structlog
 import uvloop
 
 from kairos.config import (
@@ -21,10 +24,13 @@ from kairos.config import (
     GateConfig,
     MemoryConfig,
     RateLimitConfig,
+    ScheduleConfig,
+    WorkspaceConfig,
 )
 from kairos.main import MultiBotManager
 from kairos.models import (
     AuditRecord,
+    BotFsmState,
     ChatMessage,
     ContextSummary,
     LLMResult,
@@ -32,15 +38,16 @@ from kairos.models import (
     MessageSegment,
     NormalizedMessage,
     RawGroupEvent,
+    ToolCall,
     UserImpression,
 )
 from kairos.telemetry.audit_logger import AuditLogger
-from kairos.telemetry.log_buffer import LogRingBuffer
+from kairos.telemetry.log_buffer import LogEntry, LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _BOTS = 3
 _GROUPS_PER_BOT = 10
-_MESSAGES = 5_000
+_MESSAGES = 5_100
 _BATCH_SIZE = 300
 _BUFFER_LIMIT = 40
 _THREAD_LIMIT = 20
@@ -52,13 +59,16 @@ _TRACE_LIMIT = 100
 _RSS_LIMIT = 180_000_000
 _MB = 1_000_000
 _REPLIES = ("今晚吃云吞", "我在上桥看河", "窗边的花开了", "这首歌循环了好久")
+_WORKSPACE_FILES = 24
+_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
+)
 
 
 class CountingStore:
     """Simulate the database with bounded summary storage and representative memory."""
 
-    def __init__(self, logs: LogRingBuffer) -> None:
-        self._logs = logs
+    def __init__(self) -> None:
         self.inbound = 0
         self.replies = 0
         self.audits = 0
@@ -82,16 +92,6 @@ class CountingStore:
             self.inbound += 1
 
     async def save_audit_log(self, record: AuditRecord) -> None:
-        self._logs.processor(
-            None,
-            "info",
-            {
-                "event": "decision_recorded",
-                "bot_id": record.bot_id,
-                "group_id": record.group_id,
-                "outcome": record.stale_action,
-            },
-        )
         self.audits += 1
         self._progress.set()
 
@@ -164,6 +164,9 @@ class MockModel:
         self.summaries = 0
         self.with_memory = 0
         self.with_summary = 0
+        self.tool_requests = 0
+        self.with_tool_facts = 0
+        self.with_workspace = 0
 
     async def chat_completion(
         self,
@@ -175,20 +178,29 @@ class MockModel:
     ) -> LLMResult:
         if len(messages) < 2 or messages[0].role != "system" or messages[-1].role != "user":
             raise ValueError("Expected a persona and a user turn in the model context")
+        tool_calls: list[ToolCall] = []
         if model_key == "gate":
             self.gates += 1
-            content = '{"action":"pass","reason":"群友分享见闻"}'
+            content = (
+                '{"action":"need_tools","need_tools":["current_time"],"reason":"群友分享见闻"}'
+            )
         elif model_key == "worker" and session_id is not None and session_id.endswith(":summary"):
             self.summaries += 1
             content = "群友聊过晚饭安排，也分享了最近的见闻。"
         elif model_key == "worker":
             content = '{"notes":[{"summary_text":"群友约饭","entity_qqs":[],"keywords":["约饭"]}]}'
+        elif overrides.get("tools") and "当前 UTC 时间：" not in messages[-1].content:
+            self.tool_requests += 1
+            tool_calls.append(ToolCall(id="clock", name="current_time", arguments={}))
+            content = ""
         else:
             self.contexts += 1
             self.with_memory += (
                 "群友画像" in messages[0].content and "相关事件笔记" in messages[0].content
             )
             self.with_summary += "历史对话摘要" in messages[0].content
+            self.with_tool_facts += "当前 UTC 时间：" in messages[-1].content
+            self.with_workspace += "基准画作" in messages[0].content
             content = self.reply
         return LLMResult(
             content=content,
@@ -196,6 +208,7 @@ class MockModel:
             latency_ms=0,
             prompt_tokens=None,
             completion_tokens=None,
+            tool_calls=tool_calls,
         )
 
 
@@ -207,7 +220,19 @@ class EchoSender:
         self, self_id: int, group_id: int, text: str, reply_to_msg_id: str | None = None
     ) -> str:
         self.sent += 1
-        return str(_MESSAGES + self.sent)
+        return str(_MESSAGES + 1 + self.sent)
+
+    async def send_group_image(
+        self,
+        self_id: int,
+        group_id: int,
+        file_path: Path,
+        *,
+        workspace_root: Path,
+        caption: str = "",
+        reply_to_msg_id: str | None = None,
+    ) -> str:
+        raise RuntimeError("The benchmark expects text replies using the workspace index")
 
     async def set_msg_emoji_like(
         self, self_id: int, message_id: str, emoji_id: str, *, set_like: bool = True
@@ -232,6 +257,9 @@ class Benchmark:
     max_summaries: int
     logs: int
     traces: int
+    tool_rounds: int
+    workspace_files: int
+    decision_logs: int
 
 
 def _rss_bytes() -> int:
@@ -264,9 +292,33 @@ def _event(index: int, profiles: list[BotProfile]) -> RawGroupEvent:
     )
 
 
-async def _exercise() -> Benchmark:
+async def _wait_for_decisions(
+    entries: asyncio.Queue[LogEntry], message_ids: set[str]
+) -> list[dict[str, Any]]:
+    pending = set(message_ids)
+    decisions = []
+    try:
+        async with asyncio.timeout(10):
+            while pending:
+                entry = await entries.get()
+                entries.task_done()
+                fields = entry["fields"]
+                if entry["event"] == "pipeline_decision" and fields["msg_id"] in pending:
+                    pending.remove(fields["msg_id"])
+                    decisions.append(fields)
+    except TimeoutError:
+        raise RuntimeError(f"Missing decisions for {sorted(pending)}") from None
+    return decisions
+
+
+async def _exercise(workspace_root: str) -> Benchmark:
     logs, traces = LogRingBuffer(_LOG_LIMIT), PipelineTraceStore(_TRACE_LIMIT)
-    store, llm, sender = CountingStore(logs), MockModel(), EchoSender()
+    structlog.configure(
+        processors=[logs.processor],
+        logger_factory=structlog.ReturnLoggerFactory(),
+        cache_logger_on_first_use=True,
+    )
+    store, llm, sender = CountingStore(), MockModel(), EchoSender()
     profiles = [
         BotProfile(
             bot_id=f"benchmark_{bot}",
@@ -277,6 +329,9 @@ async def _exercise() -> Benchmark:
             gate_model_key="gate",
             worker_model_key="worker",
             trigger_mode="all_with_veto",
+            enabled_tools=["current_time"],
+            schedule=ScheduleConfig(enabled=True, sleep_hours=(0, 0)),
+            workspace=WorkspaceConfig(enabled=True, root_dir=workspace_root),
             gate=GateConfig(enabled=True, energy_max=1_000, energy_recover_per_min=0),
             compaction=CompactionConfig(
                 enabled=True,
@@ -315,12 +370,32 @@ async def _exercise() -> Benchmark:
     async with AsyncExitStack() as resources:
         resources.push_async_callback(audit.drain)
         resources.push_async_callback(manager.shutdown)
+        decision_stream = await resources.enter_async_context(logs.subscribe())
+        workspace_files = 0
+        for runtime in manager.runtimes.values():
+            workspace, slow = runtime.workspace, runtime.slow_brain
+            if workspace is None or slow is None:
+                raise RuntimeError("Expected a workspace for each benchmark bot")
+            for index in range(_WORKSPACE_FILES):
+                workspace.write_file(
+                    f"artworks/benchmark-{index}.png", _PNG, caption=f"基准画作 {index}"
+                )
+            await slow.run_cycle()
+            workspace_files += len(workspace.list_files("artworks"))
+            runtime.fsm.override(BotFsmState.CHATTING)
+
         for batch, start in enumerate(range(0, _MESSAGES, _BATCH_SIZE)):
             llm.reply = _REPLIES[batch % len(_REPLIES)]
             stop = min(start + _BATCH_SIZE, _MESSAGES)
             for index in range(start, stop):
                 await manager.handle_group_event(_event(index, profiles))
-            expected_turns += min(stop - start, expected_sessions)
+            turns = min(stop - start, expected_sessions)
+            decisions = await _wait_for_decisions(
+                decision_stream, {str(index + 1) for index in range(stop - turns, stop)}
+            )
+            if any(item["outcome"] != "SEND_DIRECT" for item in decisions):
+                raise RuntimeError(f"Batch {batch + 1} did not send every final turn")
+            expected_turns += turns
             await store.wait_for_audits(expected_turns)
             async with asyncio.timeout(10):
                 await asyncio.gather(
@@ -375,15 +450,39 @@ async def _exercise() -> Benchmark:
         ):
             raise RuntimeError("The workload did not exercise every M2 memory path")
 
-        log_count = len(logs.recent(limit=_LOG_LIMIT + 1))
-        trace_count = len(traces._ring.snapshots())
-        latest = traces.list_recent(limit=1)
         if not (
-            log_count == min(_LOG_LIMIT, expected_turns)
-            and trace_count == min(_TRACE_LIMIT, expected_turns)
-            and latest[0].request_context is not None
+            llm.tool_requests == llm.with_tool_facts == llm.with_workspace == expected_turns
+            and workspace_files == _BOTS * _WORKSPACE_FILES
         ):
-            raise RuntimeError("M2.1 telemetry did not cover the expected turns")
+            raise RuntimeError("The workload did not exercise the tool sandbox and workspace index")
+
+        sleep_event = _event(_MESSAGES, profiles)
+        sleeping = manager.runtimes[sleep_event.self_id]
+        sleeping.fsm.override(BotFsmState.SLEEPING)
+        await manager.handle_group_event(sleep_event)
+        [sleep_decision] = await _wait_for_decisions(decision_stream, {sleep_event.msg_id})
+        if (
+            sleep_decision["decision_branch"] != "FSM:SLEEPING->L1a:fsm_sleeping->FILTERED"
+            or sender.sent != expected_turns
+        ):
+            raise RuntimeError("The FSM did not block the sleeping benchmark turn")
+        async with asyncio.timeout(10):
+            await asyncio.gather(*sleeping._writes)
+        if store.inbound != _MESSAGES + 1:
+            raise RuntimeError("The sleeping turn was not persisted")
+
+        retained_logs = logs.recent(limit=_LOG_LIMIT + 1)
+        decision_logs = sum(entry["event"] == "pipeline_decision" for entry in retained_logs)
+        log_count = len(retained_logs)
+        trace_count = len(traces._ring.snapshots())
+        latest = traces.list_recent(limit=2)
+        if not (
+            log_count == _LOG_LIMIT
+            and decision_logs >= _TRACE_LIMIT
+            and trace_count == _TRACE_LIMIT
+            and any(trace.request_context is not None for trace in latest)
+        ):
+            raise RuntimeError("M3 telemetry did not cover the expected turns")
 
         # Sample the resident data after asynchronous writes settle, with caches still live.
         gc.collect()
@@ -403,6 +502,9 @@ async def _exercise() -> Benchmark:
             max_summaries,
             log_count,
             trace_count,
+            llm.tool_requests,
+            workspace_files,
+            decision_logs,
         )
 
 
@@ -411,7 +513,8 @@ def main() -> int:
         startup_rss = _rss_bytes()
         tracemalloc.start()
         try:
-            result = uvloop.run(_exercise())
+            with TemporaryDirectory(prefix="kairos-m3-bench-") as workspace_root:
+                result = uvloop.run(_exercise(workspace_root))
             _, peak = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
@@ -434,7 +537,11 @@ def main() -> int:
         f"hot groups {result.hot_groups}/{_HOT_CACHE_LIMIT}, "
         f"max cached summaries per group {result.max_summaries}/{_SUMMARY_LIMIT}"
     )
-    print(f"M2.1 retained logs {result.logs}/{_LOG_LIMIT}, traces {result.traces}/{_TRACE_LIMIT}")
+    print(
+        f"{result.tool_rounds} tool sandbox rounds, {result.workspace_files} workspace files, "
+        f"{result.decision_logs} decision logs of {result.logs}/{_LOG_LIMIT} retained logs, "
+        f"traces {result.traces}/{_TRACE_LIMIT}"
+    )
     if result.rss >= _RSS_LIMIT:
         print("Kairos Core exceeded the steady RSS limit", file=sys.stderr)
         return 1
