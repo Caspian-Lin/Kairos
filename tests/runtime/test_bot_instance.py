@@ -687,7 +687,7 @@ async def test_shared_memory_worker_uses_each_bots_own_llm_client(make_case) -> 
     }
 
 
-async def test_m1_uses_only_existing_calls_and_preserves_literal_action_text(make_case) -> None:
+async def test_m1_restores_reset_boundary_and_preserves_literal_action_text(make_case) -> None:
     case = make_case([_profile()])
     marker = "<|act:react:10:76|>"
     case.llm.chat_completion.return_value = _result(marker)
@@ -697,10 +697,35 @@ async def test_m1_uses_only_existing_calls_and_preserves_literal_action_text(mak
     assert audit.final_reply == marker and audit.action_type is None
     case.llm.chat_completion.assert_awaited_once()
     case.store.load_recent_messages.assert_awaited_once()
-    case.store.load_recent_summaries.assert_not_awaited()
+    case.store.load_recent_summaries.assert_awaited_once_with("first", _GROUP, limit=3)
     case.store.recall_memory_notes.assert_not_awaited()
     case.store.load_user_impressions.assert_not_awaited()
     case.sender.set_msg_emoji_like.assert_not_awaited()
+
+
+async def test_manual_reset_persists_before_erasing_context_with_compaction_disabled(
+    make_case,
+) -> None:
+    case = make_case([_profile()])
+    await case.manager.handle_group_event(_event("10", text="清理前的消息"))
+    await case.next_audit()
+    session = case.manager.get_runtime("first").sessions[_GROUP]
+    before_id = session.llm_session_id
+
+    case.store.save_summary.side_effect = OSError("store unavailable")
+    with pytest.raises(OSError, match="store unavailable"):
+        await case.manager.manual_reset_group_context("first", _GROUP)
+    assert session.llm_session_id == before_id
+    assert any("清理前的消息" in msg.content for msg in session.buffer)
+
+    case.store.save_summary.side_effect = None
+    result = await case.manager.manual_reset_group_context("first", _GROUP)
+    assert result.status == "succeeded"
+    assert result.context_generation == 1
+    assert result.before_tokens > 0 and result.after_tokens == 0
+    assert not session.buffer and session.llm_session_id != before_id
+    marker = case.store.save_summary.await_args.args[0]
+    assert marker.summary_text == "" and marker.covered_until_msg_id == "1001"
 
 
 @pytest.mark.parametrize("start_fails, restart", [(False, False), (True, False), (False, True)])
@@ -952,7 +977,11 @@ async def test_reply_split_sends_multiple_bubbles_and_quotes_only_first(make_cas
     session = case.manager.runtimes[1].sessions[_GROUP]
     assert session.energy == 75
     assert [m.content for m in session.buffer if m.is_bot] == ["第一句", "第二句"]
-    saved_bot_msgs = [call.args[0].content for call in case.store.save_message.await_args_list if call.args[0].is_bot]
+    saved_bot_msgs = [
+        call.args[0].content
+        for call in case.store.save_message.await_args_list
+        if call.args[0].is_bot
+    ]
     assert saved_bot_msgs == ["第一句", "第二句"]
     (trace,) = case.traces.list_recent(limit=1)
     dispatch = next(step for step in trace.steps if step.stage == "dispatch")

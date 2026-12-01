@@ -1,9 +1,12 @@
 """Run the group-chat pipeline for a single bot profile."""
 
 import asyncio
-from collections.abc import Sequence
+import re
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from pathlib import Path
 from time import monotonic
 from typing import Any, Literal
 from uuid import uuid4
@@ -13,10 +16,11 @@ import structlog
 
 from kairos.config import BotProfile
 from kairos.gateway.onebot_ws import OneBotSendError
+from kairos.harness.compactor import estimate_tokens
 from kairos.harness.context_builder import ContextBuilder
 from kairos.harness.gate import ModelGate
 from kairos.harness.normalizer import build_roster
-from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
+from kairos.harness.postprocess import SILENT_ACTION, process_llm_output, split_reply_bubbles
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.models import (
@@ -25,9 +29,15 @@ from kairos.models import (
     ActionType,
     AuditRecord,
     BotAction,
+    BotFsmState,
+    ChatMessage,
+    ContextOperationResult,
     ContextSummary,
     GateAction,
     GateDecision,
+    InspirationItem,
+    InspirationStatus,
+    LLMResult,
     NormalizedMessage,
     PipelineStep,
     PipelineTrace,
@@ -35,17 +45,23 @@ from kairos.models import (
     StaleAction,
     ThreadSummary,
     ToolDefinition,
+    ToolExecutionResult,
     WarmMemory,
 )
 from kairos.protocols import (
+    ActivityPlugin,
     ContextCompactor,
     GateHook,
+    InspirationStore,
     LLMClient,
     MessageStore,
     OneBotSender,
     SummaryStore,
     ToolRegistryProtocol,
+    ToolSandboxProtocol,
+    WorkspaceSandboxProtocol,
 )
+from kairos.runtime.fsm import BioRhythmFSM
 from kairos.runtime.group_session import GroupSession, RuntimeGateHook
 from kairos.runtime.stale_check import evaluate_stale
 from kairos.telemetry.audit_logger import AuditLogger
@@ -53,6 +69,7 @@ from kairos.telemetry.trace_store import PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
 _GREETING_TIMEZONE = ZoneInfo("Asia/Shanghai")
+_MEDIA_ACTION = re.compile(r"<\|act:(image|sticker):([^|\r\n]*)\|>")
 
 
 def _online_greeting(hour: int) -> str:
@@ -97,15 +114,24 @@ class _TurnTrace:
         message: NormalizedMessage,
         received_at: float,
         ingested_ms: int,
+        fsm_state: BotFsmState,
         ingest_detail: dict[str, Any] | None = None,
     ) -> None:
         self.trace = None
         self.active: str | None = None
         self.started = received_at
         self.received_at = received_at
+        self.trace_id = uuid4().hex
+        self.message = message
+        self.fsm_state = fsm_state
+        self.branch: list[str] = []
+        self.gate_action: str | None = None
+        self.vetoed = False
+        self.stale_action: str | None = None
+        self.sent_bubbles = 0
         if enabled:
             self.trace = PipelineTrace(
-                trace_id=uuid4().hex,
+                trace_id=self.trace_id,
                 bot_id=message.bot_id,
                 group_id=message.group_id,
                 msg_id=message.last_msg_id,
@@ -123,23 +149,46 @@ class _TurnTrace:
             )
 
     def start(self, stage: str) -> None:
+        self.active = stage
         if self.trace is not None:
-            self.active = stage
             self.started = monotonic()
 
     def end(
         self, status: Literal["ok", "skipped", "filtered", "error"] = "ok", **detail: Any
     ) -> None:
-        if self.trace is not None and self.active is not None:
+        stage = self.active
+        if stage == "L1a_rule_gate" and "reason" in detail:
+            self.branch.append(f"L1a:{detail['reason']}")
+        elif stage == "L1b_model_gate":
+            self.gate_action = detail.get("action")
+            if self.gate_action:
+                decision = self.gate_action
+                if detail.get("direct_bypass"):
+                    decision = "direct_address"
+                elif detail.get("need_tools"):
+                    decision = "need_tools"
+                self.branch.append(f"L1b:{decision}")
+        elif stage == "main_llm" and status == "ok":
+            if count := len(detail.get("tool_results", [])):
+                self.branch.append(f"Tool:{count}")
+            self.branch.append("LLM")
+        elif stage == "postprocess":
+            self.vetoed = bool(detail.get("vetoed"))
+        elif stage == "L3_stale_check" and "action" in detail:
+            self.stale_action = detail["action"]
+            self.branch.append(f"L3:d{detail['delta']}")
+        elif stage == "dispatch":
+            self.sent_bubbles = detail.get("sent_bubbles", self.sent_bubbles)
+        if self.trace is not None and stage is not None:
             self.trace.steps.append(
                 PipelineStep(
-                    stage=self.active,
+                    stage=stage,
                     status=status,
                     latency_ms=int((monotonic() - self.started) * 1000),
                     detail=detail,
                 )
             )
-            self.active = None
+        self.active = None
 
     def set_step_detail(self, stage: str, **detail: Any) -> None:
         if self.trace is None:
@@ -150,19 +199,41 @@ class _TurnTrace:
                 return
 
     def finish(self, outcome: str, store: PipelineTraceStore | None) -> None:
-        if self.trace is None or store is None:
-            return
-        self.trace.outcome = outcome
-        self.trace.total_latency_ms = int((monotonic() - self.received_at) * 1000)
-        steps = {step.stage: step for step in self.trace.steps}
-        self.trace.steps = [
-            steps[stage] if stage in steps else PipelineStep(stage=stage, status="skipped")
-            for stage in _TRACE_STAGES
-        ]
-        try:
-            store.record(self.trace)
-        except Exception as exc:  # noqa: BLE001 - Telemetry cannot interrupt message processing.
-            _log.warning("pipeline_trace_write_failed", error_type=type(exc).__name__)
+        latency_ms = int((monotonic() - self.received_at) * 1000)
+        if self.trace is not None and store is not None:
+            self.trace.outcome = outcome
+            self.trace.total_latency_ms = latency_ms
+            steps = {step.stage: step for step in self.trace.steps}
+            self.trace.steps = [
+                steps[stage] if stage in steps else PipelineStep(stage=stage, status="skipped")
+                for stage in _TRACE_STAGES
+            ]
+            try:
+                store.record(self.trace)
+            except Exception as exc:  # noqa: BLE001 - Telemetry cannot interrupt chat.
+                _log.warning("pipeline_trace_write_failed", error_type=type(exc).__name__)
+        _log.info(
+            "pipeline_decision",
+            trace_id=self.trace_id,
+            bot_id=self.message.bot_id,
+            group_id=self.message.group_id,
+            msg_id=self.message.last_msg_id,
+            fsm_state=self.fsm_state,
+            outcome=outcome,
+            decision_branch="->".join((f"FSM:{self.fsm_state}", *self.branch, outcome)),
+            gate_action=self.gate_action,
+            vetoed=self.vetoed,
+            stale_action=self.stale_action,
+            sent_bubbles=self.sent_bubbles,
+            latency_ms=latency_ms,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _Media:
+    kind: str
+    relpath: str
+    path: Path
 
 
 class BotRuntime:
@@ -182,6 +253,11 @@ class BotRuntime:
         owns_memory_worker: bool = True,
         tool_registry: ToolRegistryProtocol | None = None,
         trace_store: PipelineTraceStore | None = None,
+        tool_sandbox: ToolSandboxProtocol | None = None,
+        workspace: WorkspaceSandboxProtocol | None = None,
+        inspiration_store: InspirationStore | None = None,
+        slow_llm: LLMClient | None = None,
+        activities: Sequence[ActivityPlugin] = (),
     ) -> None:
         self.profile = profile
         self.sessions: dict[int, GroupSession] = {}
@@ -197,13 +273,28 @@ class BotRuntime:
         self._owns_memory_worker = owns_memory_worker
         self._tool_registry = tool_registry
         self._trace_store = trace_store
+        self._tool_sandbox = tool_sandbox
+        self.fsm = BioRhythmFSM(profile.schedule)
+        self.workspace = workspace
+        self._inspiration_store = inspiration_store
+        self._last_inbound: dict[int, float] = {}
+        self._veto_count = 0
+        self.slow_brain = (
+            SlowBrainScheduler(
+                self, slow_llm or llm_client, workspace, inspiration_store, activities
+            )
+            if workspace is not None
+            else None
+        )
         self._initializing: dict[int, asyncio.Lock] = {}
         self._write_locks: dict[int, asyncio.Lock] = {}
         self._writes: set[asyncio.Task[None]] = set()
+        self._background: set[asyncio.Task[None]] = set()
         self._closing = False
 
     async def handle_online(self) -> None:
-        if not self._closing and self.profile.allowed_groups:
+        self._start_slow_brain()
+        if not self._closing and self.profile.allowed_groups and self.fsm.allows_proactive_share():
             hour = datetime.now(_GREETING_TIMEZONE).hour
             await self._send_status(
                 self.profile.allowed_groups[0], _online_greeting(hour), "online"
@@ -211,7 +302,12 @@ class BotRuntime:
 
     async def handle_group_poke(self, group_id: int) -> None:
         reply = self.profile.poke_reply.strip()
-        if not self._closing and self._allows_group(group_id) and reply:
+        if (
+            not self._closing
+            and self._allows_group(group_id)
+            and reply
+            and self.fsm.allows_ambient_reply(addressed=True)[0]
+        ):
             await self._send_status(group_id, reply, "poke")
 
     async def _send_status(
@@ -259,10 +355,13 @@ class BotRuntime:
             return
 
         received_at = monotonic()
+        self._last_inbound[event.group_id] = received_at
+        self._start_slow_brain()
         try:
             session = await self._get_session(event.group_id)
         except Exception as error:
-            await self._report_group_error(event.group_id, event.msg_id, error)
+            if self.fsm.allows_proactive_share():
+                await self._report_group_error(event.group_id, event.msg_id, error)
             raise
         if session is None:
             return
@@ -270,7 +369,9 @@ class BotRuntime:
         if message is not None:
             self._schedule_write(message)
             if self._memory_worker is not None and (
-                self.profile.memory.enabled or self.profile.compaction.enabled
+                self.profile.memory.enabled
+                or self.profile.compaction.enabled
+                or self.profile.activity.enabled
             ):
                 self._memory_worker.on_messages_updated(
                     self.profile, session.group_id, session.buffer
@@ -283,18 +384,143 @@ class BotRuntime:
                     received_at,
                     int((monotonic() - received_at) * 1000) if self._trace_store is not None else 0,
                     merged=merged,
+                    queued_generation=session.context_generation,
                 ),
                 buffered=session.buffer[-1],
             )
 
     async def shutdown(self) -> None:
         self._closing = True
+        if self.slow_brain is not None:
+            await self.slow_brain.shutdown()
         for session in self.sessions.values():
             session.close()
         await asyncio.gather(*(session.wait_closed() for session in self.sessions.values()))
         await asyncio.gather(*self._writes)
+        await asyncio.gather(*self._background)
         if self._owns_memory_worker and self._memory_worker is not None:
             await self._memory_worker.shutdown()
+
+    def _start_slow_brain(self) -> None:
+        if not self._closing and self.slow_brain is not None:
+            self.slow_brain.start()
+
+    def gate_stats(self) -> dict[str, int]:
+        stats = (
+            self._gate_hook.stats(self.profile.bot_id)
+            if isinstance(self._gate_hook, ModelGate)
+            else {}
+        )
+        return {**stats, "veto_count": self._veto_count}
+
+    def group_status(self) -> list[dict[str, int | float]]:
+        return [
+            {
+                "group_id": session.group_id,
+                "buffered_messages": len(session.buffer),
+                "estimated_tokens": self._context_size(session),
+                "energy": round(session.energy, 2),
+            }
+            for session in self.sessions.values()
+        ]
+
+    @staticmethod
+    def _context_size(session: GroupSession) -> int:
+        return sum(estimate_tokens(msg.content) for msg in session.buffer) + sum(
+            summary.token_estimate for summary in session.summaries
+        )
+
+    async def _manual_session(self, group_id: int) -> GroupSession:
+        if not self._allows_group(group_id):
+            raise KeyError(group_id)
+        session = await self._get_session(group_id)
+        if session is None:
+            raise RuntimeError("Bot runtime is shutting down")
+        return session
+
+    async def manual_reset_group_context(
+        self, group_id: int, *, clear_hot_memory: bool = False
+    ) -> ContextOperationResult:
+        store = self._summary_store
+        if store is None:
+            raise RuntimeError("Context reset requires a summary store")
+        session = await self._manual_session(group_id)
+        worker = self._memory_worker
+
+        async def save_watermark(watermark: ContextSummary) -> None:
+            if worker is None:
+                await store.save_summary(watermark)
+            else:
+                await worker.reset_group(
+                    self.profile.bot_id, group_id, watermark, clear_hot_memory=clear_hot_memory
+                )
+
+        async with session.pipeline_lock:
+            before_count, before_tokens = len(session.buffer), self._context_size(session)
+            await session.reset_context_durably(save_watermark)
+            result = ContextOperationResult(
+                bot_id=self.profile.bot_id,
+                group_id=group_id,
+                operation="reset",
+                status="succeeded",
+                before_tokens=before_tokens,
+                after_tokens=self._context_size(session),
+                cleared_messages=before_count,
+                context_generation=session.context_generation,
+            )
+        _log.info("manual_context_reset", **result.model_dump(mode="json"))
+        return result
+
+    async def manual_compact_group_context(self, group_id: int) -> ContextOperationResult:
+        store, compactor = self._summary_store, self._compactor
+        if store is None or compactor is None:
+            raise RuntimeError("Context compaction requires a summary store and compactor")
+        session = await self._manual_session(group_id)
+        async with session.pipeline_lock:
+            before_count, before_tokens = len(session.buffer), self._context_size(session)
+            messages, summaries = session.snapshot_for_manual_compaction()
+            profile = self.profile.model_copy(
+                update={
+                    "compaction": self.profile.compaction.model_copy(
+                        update={
+                            "enabled": True,
+                            "keep_recent_messages": min(
+                                self.profile.compaction.keep_recent_messages,
+                                max(1, len(messages) // 2),
+                            ),
+                        }
+                    ),
+                }
+            )
+            worker = self._memory_worker
+            if worker is not None:
+                outcome = await worker.compact_now(profile, group_id, messages, summaries)
+            else:
+                outcome = await compactor.compact_with_outcome(
+                    profile, group_id, messages, summaries
+                )
+                if outcome.summary is not None:
+                    await store.save_summary(outcome.summary)
+            summary = outcome.summary
+            if summary is not None:
+                ordered, uncovered = compactor.merge_restored_context(
+                    [*session.summaries, summary], list(session.buffer)
+                )
+                session.summaries = [item for item in ordered if item.summary_text]
+                session.buffer.clear()
+                session.buffer.extend(uncovered)
+            return ContextOperationResult(
+                bot_id=self.profile.bot_id,
+                group_id=group_id,
+                operation="compact",
+                status=outcome.status,
+                attempts=outcome.attempts,
+                before_tokens=before_tokens,
+                after_tokens=self._context_size(session),
+                cleared_messages=max(0, before_count - len(session.buffer)),
+                summary_preview=summary.summary_text[:2000] if summary is not None else "",
+                context_generation=session.context_generation,
+            )
 
     async def _get_session(self, group_id: int) -> GroupSession | None:
         if (session := self.sessions.get(group_id)) is not None:
@@ -306,11 +532,11 @@ class BotRuntime:
             if (session := self.sessions.get(group_id)) is not None:
                 return session
 
-            history = await self._store.load_recent_messages(
-                self.profile.bot_id, group_id, limit=self.profile.ring_buffer_size
-            )
-            summaries = (
-                await self._restore_summaries(group_id) if self.profile.compaction.enabled else []
+            history, summaries = await asyncio.gather(
+                self._store.load_recent_messages(
+                    self.profile.bot_id, group_id, limit=self.profile.ring_buffer_size
+                ),
+                self._restore_summaries(group_id),
             )
             if self._closing:
                 return None
@@ -331,12 +557,12 @@ class BotRuntime:
                     self._memory_worker.seed_summaries(
                         self.profile.bot_id, group_id, session.summaries
                     )
-                if self.profile.memory.enabled:
+                if self.profile.memory.enabled or self.profile.activity.enabled:
                     self._memory_worker.schedule_warmup(self.profile, group_id, session.buffer)
             return session
 
     async def _restore_summaries(self, group_id: int) -> list[ContextSummary]:
-        if self._summary_store is None or self._compactor is None:
+        if self._summary_store is None:
             return []
         try:
             return await self._summary_store.load_recent_summaries(
@@ -377,6 +603,7 @@ class BotRuntime:
         trigger_message: NormalizedMessage,
         *,
         merged: bool = False,
+        queued_generation: int,
     ) -> None:
         ingest_detail = (
             {
@@ -402,21 +629,33 @@ class BotRuntime:
             trigger_message,
             received_at,
             ingested_ms,
+            self.fsm.current_state(),
             ingest_detail=ingest_detail,
         )
         outcome = "CANCELLED"
         try:
             async with session.pipeline_lock:
+                trace.fsm_state = self.fsm.current_state()
                 trace.set_step_detail(
                     "L0_ingest", debounce_wait_ms=max(0, int((monotonic() - received_at) * 1000))
                 )
-                outcome = await self._process_trigger(session, received_at, trigger_message, trace)
+                if queued_generation != session.context_generation and not any(
+                    trigger_message.last_msg_id in (msg.msg_id, msg.last_msg_id)
+                    for msg in session.buffer
+                ):
+                    outcome = "CONTEXT_RESET"
+                else:
+                    outcome = await self._process_trigger(
+                        session, received_at, trigger_message, trace
+                    )
         except Exception as error:
             outcome = "ERROR"
             trace.end("error", error_type=type(error).__name__)
-            await self._report_group_error(session.group_id, trigger_message.last_msg_id, error)
+            if self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
+                await self._report_group_error(session.group_id, trigger_message.last_msg_id, error)
             raise
         finally:
+            self._veto_count += int(trace.vetoed)
             trace.finish(outcome, self._trace_store)
 
     async def _process_trigger(
@@ -435,11 +674,14 @@ class BotRuntime:
             else None
         )
         peer_bot_turns_before = session.consecutive_peer_bot_turns
-        allowed, gate_reason = session.evaluate_l1a_gate(trigger_message, now_mono)
+        allowed, gate_reason = session.evaluate_l1a_gate(
+            trigger_message, now_mono, fsm_state=trace.fsm_state
+        )
         trace.end(
             "ok" if allowed else "filtered",
             allowed=allowed,
             reason=gate_reason,
+            fsm_state=trace.fsm_state,
             trigger_mode=self.profile.trigger_mode or "mention_only",
             addresses_bot=trigger_message.addresses_bot,
             gate_enabled=self.profile.gate.enabled,
@@ -514,6 +756,8 @@ class BotRuntime:
             )
             if generation != session.context_generation:
                 return "CONTEXT_RESET"
+            if not self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
+                return "FSM_SLEEPING"
             audit.gate_output.update(gate_decision.model_dump(mode="json"), l1a_reason=gate_reason)
             if gate_decision.action is GateAction.SILENT:
                 audit.action_type = ActionType.SILENT
@@ -561,13 +805,20 @@ class BotRuntime:
 
         trace.start("hot_memory_and_tools")
         tools = (
-            registry.resolve_definitions(self.profile, gate_decision.need_tools)
-            if registry is not None and gate_decision is not None and gate_decision.need_tools
+            registry.resolve_definitions(
+                self.profile,
+                gate_decision.need_tools
+                if gate_decision is not None and gate_decision.need_tools
+                else self.profile.enabled_tools
+                if trigger_message.addresses_bot
+                else (),
+            )
+            if registry is not None
             else []
         )
         targets_history = history
         warm_memory = None
-        if session.m2_enabled:
+        if session.m2_enabled or self.profile.activity.enabled or self.workspace is not None:
             warm_memory, history = self._hot_context(session, history, threads)
         active_threads = warm_memory.threads if warm_memory is not None else threads
         trace.end(
@@ -579,6 +830,10 @@ class BotRuntime:
             summaries_count=len(warm_memory.summaries) if warm_memory is not None else 0,
             impressions_count=len(warm_memory.impressions) if warm_memory is not None else 0,
             notes_count=len(warm_memory.notes) if warm_memory is not None else 0,
+            inspiration_count=len(warm_memory.inspirations) if warm_memory is not None else 0,
+            workspace_files_count=len(warm_memory.workspace_files)
+            if warm_memory is not None
+            else 0,
             threads_count=len(active_threads),
             impression_users=(
                 [item.nickname for item in warm_memory.impressions[:8]]
@@ -606,7 +861,8 @@ class BotRuntime:
             self.profile.compaction.input_token_budget if self.profile.compaction.enabled else None
         )
         roster = build_roster(history)
-        chat_messages = ContextBuilder.build_messages(
+        build_context = partial(
+            ContextBuilder.build_messages,
             self.profile,
             history,
             roster,
@@ -615,6 +871,7 @@ class BotRuntime:
             token_budget=token_budget,
             enable_react=session.m2_enabled,
         )
+        chat_messages = build_context()
         inspected: dict[str, Any] | None = None
         if trace.trace is not None:
             try:
@@ -647,12 +904,11 @@ class BotRuntime:
             ),
         )
         trace.start("main_llm")
-        overrides: dict[str, list[ToolDefinition]] = {"tools": tools} if tools else {}
-        result = await self._llm.chat_completion(
-            self.profile.chat_model_key,
+        result, facts = await self._complete_with_tools(
             chat_messages,
-            session_id=session.llm_session_id,
-            **overrides,
+            session.llm_session_id,
+            tools,
+            lambda facts: build_context(tool_facts=facts),
         )
         trace.end(
             model=result.model,
@@ -663,21 +919,25 @@ class BotRuntime:
             output_chars=len(result.content),
             raw_output_preview=result.content[:600],
             tool_calls=[call.name for call in result.tool_calls],
+            tool_results=[fact.model_dump(mode="json") for fact in facts],
         )
         if generation != session.context_generation:
             return "CONTEXT_RESET"
+        if not self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]:
+            return "FSM_SLEEPING"
         trace.start("postprocess")
-        available_tools = {tool.name for tool in tools}
-        if not result.content.strip() and any(
-            call.name in available_tools for call in result.tool_calls
-        ):
-            trace.end("skipped", reason="tool_request", tool_calls=[c.name for c in result.tool_calls])
-            return "TOOL_REQUESTED"
         processed = process_llm_output(
             result.content,
             [message.content for message in targets_history if message.is_bot],
             enable_react=session.m2_enabled,
         )
+        reply_text, media = await self._resolve_media(processed.content)
+        if generation != session.context_generation:
+            trace.end("skipped", reason="context_reset")
+            return "CONTEXT_RESET"
+        if processed.content and not (reply_text or media):
+            trace.end("filtered", reason="media_unavailable")
+            return "MEDIA_REJECTED"
         if not (
             processed.content
             or processed.vetoed
@@ -694,7 +954,7 @@ class BotRuntime:
             similarity_threshold=0.70,
             target_msg_id=processed.action.target_msg_id,
             emoji_id=processed.action.emoji_id,
-            reply_preview=processed.content[:400] if processed.content else "",
+            reply_preview=reply_text[:400],
         )
         audit.context_snapshot = [message.model_dump() for message in chat_messages]
         audit.main_vetoed = processed.vetoed
@@ -756,41 +1016,13 @@ class BotRuntime:
         try:
             if action in {StaleAction.SEND_DIRECT, StaleAction.SEND_WITH_REPLY}:
                 trace.start("dispatch")
-                split = self.profile.reply_split
-                bubbles = (
-                    split_reply_bubbles(
-                        processed.content,
-                        max_bubbles=split.max_bubbles,
-                        split_paragraphs=split.split_paragraphs,
-                    )
-                    if split.enabled
-                    else [processed.content]
+                sent_ids = await self._send_reply(
+                    session, reply_text, media, reply_to, trace, trigger_message.addresses_bot
                 )
-                sent_ids: list[str] = []
-                for index, bubble in enumerate(bubbles):
-                    if index > 0:
-                        delay = min(
-                            split.max_delay_seconds,
-                            max(split.min_delay_seconds, len(bubble) * 0.04),
-                        )
-                        if delay > 0:
-                            await asyncio.sleep(delay)
-                    bubble_reply_to = reply_to if index == 0 else None
-                    message_id = await self._sender.send_group_msg(
-                        self.profile.self_id,
-                        session.group_id,
-                        bubble,
-                        reply_to_msg_id=bubble_reply_to,
-                    )
-                    if message_id is None:
-                        raise OneBotSendError("Reply has no message receipt")
-                    sent_ids.append(message_id)
-                    self._schedule_write(
-                        session.record_bot_message(
-                            message_id, bubble, datetime.now(UTC), bubble_reply_to
-                        )
-                    )
-                audit.final_reply = processed.content
+                if not sent_ids:
+                    trace.end("filtered", reason="fsm_sleeping")
+                    return "FSM_SLEEPING"
+                audit.final_reply = reply_text
                 energy_cost = 0.0
                 if session.m2_enabled:
                     energy_cost = self.profile.gate.energy_cost_reply
@@ -800,15 +1032,23 @@ class BotRuntime:
                     source="main",
                     message_id=sent_ids[-1],
                     message_ids=sent_ids,
-                    sent_bubbles=len(bubbles),
+                    sent_bubbles=len(sent_ids),
                     reply_to_msg_id=reply_to,
-                    sent_preview=processed.content[:400],
+                    sent_preview=reply_text[:400],
+                    media_relpath=media.relpath if media is not None else None,
+                    media_kind=media.kind if media is not None else None,
                     energy_after=round(session.energy, 2),
                     energy_cost=energy_cost,
                 )
+                if warm_memory is not None:
+                    self._record_mentioned_inspirations(warm_memory.inspirations, reply_text, media)
         finally:
             self._finish_audit(audit, received_at)
-        if processed.vetoed and session.group_id in self.profile.debug_groups:
+        if (
+            processed.vetoed
+            and session.group_id in self.profile.debug_groups
+            and self.fsm.allows_ambient_reply(addressed=trigger_message.addresses_bot)[0]
+        ):
             trace.start("dispatch")
             await self._send_status(
                 session.group_id,
@@ -818,6 +1058,155 @@ class BotRuntime:
             )
             trace.end(action="silence_debug", reply_to_msg_id=trigger_message.last_msg_id)
         return action
+
+    async def _complete_with_tools(
+        self,
+        chat_messages: list[ChatMessage],
+        session_id: str,
+        tools: list[ToolDefinition],
+        build_followup: Callable[[Sequence[ToolExecutionResult]], list[ChatMessage]],
+    ) -> tuple[LLMResult, list[ToolExecutionResult]]:
+        sandbox = self._tool_sandbox
+        overrides: dict[str, list[ToolDefinition]] = {"tools": tools} if tools else {}
+        result = await self._llm.chat_completion(
+            self.profile.chat_model_key, chat_messages, session_id=session_id, **overrides
+        )
+        facts: list[ToolExecutionResult] = []
+        if sandbox is not None and tools:
+            allowed_names = {tool.name for tool in tools}
+            for round_index in range(sandbox.max_rounds):
+                calls = [call for call in result.tool_calls if call.name in allowed_names]
+                if not calls:
+                    break
+                facts.extend(await sandbox.execute(self.profile, calls, round_index=round_index))
+                followup = build_followup(facts)
+                result = await self._llm.chat_completion(
+                    self.profile.chat_model_key,
+                    followup,
+                    session_id=session_id,
+                    **(overrides if round_index + 1 < sandbox.max_rounds else {}),
+                )
+        if result.tool_calls and not result.content.strip():
+            result = result.model_copy(update={"content": SILENT_ACTION})
+        return result, facts
+
+    async def _resolve_media(self, text: str) -> tuple[str, _Media | None]:
+        matches = list(_MEDIA_ACTION.finditer(text))
+        if not matches:
+            return text, None
+        caption = _MEDIA_ACTION.sub("", text).strip()
+        if self.workspace is None or len(matches) != 1:
+            return caption, None
+        kind, relpath = matches[0].groups()
+        category = "artworks/" if kind == "image" else "stickers/"
+        if not relpath.startswith(category):
+            return caption, None
+        try:
+            path = await asyncio.to_thread(self.workspace.resolve_path, relpath)
+        except (OSError, ValueError):
+            return caption, None
+        return caption, _Media(kind, relpath, path)
+
+    async def _send_reply(
+        self,
+        session: GroupSession,
+        content: str,
+        media: _Media | None,
+        reply_to: str | None,
+        trace: _TurnTrace,
+        addressed: bool,
+    ) -> list[str]:
+        split = self.profile.reply_split
+        bubbles = (
+            split_reply_bubbles(
+                content, max_bubbles=split.max_bubbles, split_paragraphs=split.split_paragraphs
+            )
+            if split.enabled and content
+            else [content]
+        )
+        sent_ids: list[str] = []
+        generation = session.context_generation
+        for index, bubble in enumerate(bubbles):
+            if index > 0:
+                delay = min(
+                    split.max_delay_seconds, max(split.min_delay_seconds, len(bubble) * 0.04)
+                )
+                if delay > 0:
+                    await asyncio.sleep(delay)
+            if (
+                generation != session.context_generation
+                or not self.fsm.allows_ambient_reply(addressed=addressed)[0]
+            ):
+                break
+            message_id = await self._send_bubble(
+                session, bubble, media if index == 0 else None, reply_to if index == 0 else None
+            )
+            sent_ids.append(message_id)
+            trace.sent_bubbles = len(sent_ids)
+        return sent_ids
+
+    async def _send_bubble(
+        self, session: GroupSession, text: str, media: _Media | None, reply_to: str | None
+    ) -> str:
+        generation = session.context_generation
+        workspace = self.workspace
+        if media is not None and workspace is not None:
+            message_id = await self._sender.send_group_image(
+                self.profile.self_id,
+                session.group_id,
+                media.path,
+                workspace_root=workspace.root,
+                caption=text,
+                reply_to_msg_id=reply_to,
+            )
+        else:
+            message_id = await self._sender.send_group_msg(
+                self.profile.self_id, session.group_id, text, reply_to_msg_id=reply_to
+            )
+        if message_id is None:
+            raise OneBotSendError("Reply has no message receipt")
+        stored_text = text if media is None else f"{text} [图片:{media.relpath}]".strip()
+        if generation == session.context_generation:
+            self._schedule_write(
+                session.record_bot_message(message_id, stored_text, datetime.now(UTC), reply_to)
+            )
+        if media is not None and workspace is not None:
+            self._start_background(
+                asyncio.to_thread(workspace.mark_shared, media.relpath), "workspace_share_index"
+            )
+        return message_id
+
+    def _record_mentioned_inspirations(
+        self, inspirations: Sequence[InspirationItem], text: str, media: _Media | None
+    ) -> None:
+        folded = text.casefold()
+        for item in inspirations:
+            if item.status is not InspirationStatus.LATENT or item.expires_at <= datetime.now(UTC):
+                continue
+            if (media is not None and item.media_relpath == media.relpath) or any(
+                topic.strip() and topic.strip().casefold() in folded for topic in item.topics
+            ):
+                self._start_background(
+                    self._mark_inspiration(item, InspirationStatus.MENTIONED), "inspiration_mention"
+                )
+
+    async def _mark_inspiration(self, item: InspirationItem, status: InspirationStatus) -> None:
+        if item.id is None or self._inspiration_store is None:
+            return
+        await self._inspiration_store.mark_inspiration_status(self.profile.bot_id, item.id, status)
+        if self._memory_worker is not None:
+            self._memory_worker.forget_inspiration(self.profile.bot_id, item.id)
+
+    def _start_background(self, job: Awaitable[None], name: str) -> None:
+        async def run() -> None:
+            try:
+                await job
+            except Exception as exc:  # noqa: BLE001 - Metadata never interrupts dispatch.
+                _log.warning("bot_background_job_failed", job=name, error_type=type(exc).__name__)
+
+        task = asyncio.create_task(run())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
     def reset_group_context(
         self,
@@ -842,7 +1231,6 @@ class BotRuntime:
         memory = (
             self._memory_worker.get_warm_memory(self.profile.bot_id, session.group_id)
             if self._memory_worker is not None
-            and (self.profile.memory.enabled or self.profile.compaction.enabled)
             else WarmMemory()
         )
         cached = [
@@ -908,6 +1296,204 @@ class BotRuntime:
         audit.latency_ms = int((monotonic() - received_at) * 1000)
         audit.created_at = datetime.now(UTC)
         self._audit_logger.log_decision(audit)
+
+
+@dataclass(frozen=True, slots=True)
+class ShareThoughtEvent:
+    item: InspirationItem
+    group_id: int
+    sequence: int
+    context_generation: int
+
+
+class SlowBrainScheduler:
+    """Run creativity and browsing outside the request and message-receipt callbacks."""
+
+    def __init__(
+        self,
+        runtime: BotRuntime,
+        llm: LLMClient,
+        workspace: WorkspaceSandboxProtocol,
+        store: InspirationStore | None,
+        activities: Sequence[ActivityPlugin],
+    ) -> None:
+        self._runtime = runtime
+        self._llm = llm
+        self._workspace = workspace
+        self._store = store
+        self._activities = activities
+        self._cycle_lock = asyncio.Lock()
+        self._next_share_check: dict[int, float] = {}
+        self._task: asyncio.Task[None] | None = None
+        self._indexed = False
+        self._closing = False
+
+    def start(self) -> None:
+        if self._task is None and not self._closing:
+            self._task = asyncio.create_task(self._run())
+
+    async def shutdown(self) -> None:
+        self._closing = True
+        if self._task is not None:
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
+
+    async def _run(self) -> None:
+        while not self._closing:
+            try:
+                await self.run_cycle()
+            except Exception as exc:  # noqa: BLE001 - Isolate slow dependencies from chat.
+                _log.warning(
+                    "slow_brain_cycle_failed",
+                    bot_id=self._runtime.profile.bot_id,
+                    error_type=type(exc).__name__,
+                )
+            await asyncio.sleep(15)
+
+    async def run_cycle(self) -> None:
+        async with self._cycle_lock:
+            if self._closing:
+                return
+            runtime = self._runtime
+            profile = runtime.profile
+            quiet_min = profile.activity.quiet_window_minutes[0] * 60
+            now = monotonic()
+            idle = not runtime._last_inbound or any(
+                now - last >= quiet_min for last in runtime._last_inbound.values()
+            )
+            browsed = False
+            if (
+                self._activities
+                and (idle or runtime.fsm.current_state() is BotFsmState.BROWSING)
+                and runtime.fsm.begin_browsing()
+            ):
+                try:
+                    if self._store is not None:
+                        await self._store.expire_inspirations(profile.bot_id)
+                    for activity in self._activities:
+                        if not runtime.fsm.allows_proactive_share():
+                            break
+                        try:
+                            items = await activity.run(profile, self._workspace)
+                            if items and self._store is not None:
+                                await self._store.save_inspirations(items)
+                        except Exception as exc:  # noqa: BLE001 - Continue with the next activity.
+                            _log.warning(
+                                "slow_brain_activity_failed",
+                                bot_id=profile.bot_id,
+                                activity=type(activity).__name__,
+                                error_type=type(exc).__name__,
+                            )
+                    browsed = True
+                finally:
+                    runtime.fsm.end_browsing()
+            if (browsed or not self._indexed) and runtime._memory_worker is not None:
+                entries = await asyncio.to_thread(self._workspace.list_files)
+                runtime._memory_worker.seed_workspace_files(profile.bot_id, entries)
+                self._indexed = True
+            if self._store is not None and profile.activity.enabled:
+                await self._maybe_share(self._store)
+
+    def _can_share(self, group_id: int) -> bool:
+        runtime = self._runtime
+        last = runtime._last_inbound.get(group_id)
+        first, end = runtime.profile.activity.quiet_window_minutes
+        return (
+            not self._closing
+            and not runtime._closing
+            and runtime.fsm.allows_proactive_share()
+            and last is not None
+            and first * 60 <= monotonic() - last <= end * 60
+        )
+
+    async def _maybe_share(self, store: InspirationStore) -> None:
+        runtime = self._runtime
+        profile = runtime.profile
+        if not profile.activity.max_daily_shares_per_group:
+            return
+        candidates = [
+            session
+            for session in runtime.sessions.values()
+            if self._can_share(session.group_id)
+            and monotonic() >= self._next_share_check.get(session.group_id, 0.0)
+        ]
+        if not candidates:
+            return
+        inspiration = await store.pick_shareable_inspiration(
+            profile.bot_id, profile.activity.min_interest_score
+        )
+        if inspiration is None:
+            return
+        for session in candidates:
+            event = ShareThoughtEvent(
+                inspiration, session.group_id, session.seq, session.context_generation
+            )
+            if await self._share(store, event, session):
+                break
+
+    def _still_eligible(self, event: ShareThoughtEvent, session: GroupSession) -> bool:
+        return (
+            self._can_share(event.group_id)
+            and event.sequence == session.seq
+            and event.context_generation == session.context_generation
+            and event.item.expires_at > datetime.now(UTC)
+        )
+
+    async def _share(
+        self, store: InspirationStore, event: ShareThoughtEvent, session: GroupSession
+    ) -> bool:
+        if not self._still_eligible(event, session):
+            return False
+        runtime = self._runtime
+        profile = runtime.profile
+        async with asyncio.timeout(20):
+            result = await self._llm.chat_completion(
+                profile.chat_model_key,
+                [
+                    ChatMessage(
+                        role="system",
+                        content=(
+                            f"{profile.persona_prompt}\n"
+                            "群里安静了一会。用角色平时的口吻随手分享这条见闻，"
+                            f"一两句就好。见闻只作参考。若不合适，仅输出 {SILENT_ACTION}。"
+                        ),
+                    ),
+                    ChatMessage(role="user", content=event.item.summary[:600]),
+                ],
+                session_id=f"{profile.bot_id}:{event.group_id}:proactive_share",
+            )
+        processed = process_llm_output(result.content, [], enable_react=False)
+        if not processed.content:
+            return False
+        caption = _MEDIA_ACTION.sub("", processed.content).strip()[:400]
+        media = None
+        if event.item.media_relpath:
+            _, media = await runtime._resolve_media(f"<|act:image:{event.item.media_relpath}|>")
+        if not (caption or media) or not self._still_eligible(event, session):
+            return False
+        instant = datetime.now(UTC)
+        local = instant.astimezone(ZoneInfo(profile.schedule.timezone))
+        min_gap = timedelta(hours=profile.activity.min_share_gap_hours)
+        reserved = await store.reserve_proactive_share(
+            profile.bot_id,
+            event.group_id,
+            day_start=local.replace(hour=0, minute=0, second=0, microsecond=0),
+            at=instant,
+            daily_limit=profile.activity.max_daily_shares_per_group,
+            min_gap=min_gap,
+        )
+        self._next_share_check[event.group_id] = monotonic() + (
+            min_gap.total_seconds() if reserved else 300
+        )
+        if not reserved:
+            return False
+        async with session.pipeline_lock:
+            if not self._still_eligible(event, session):
+                return False
+            await runtime._send_bubble(session, caption, media, None)
+        await runtime._mark_inspiration(event.item, InspirationStatus.SHARED)
+        _log.info("proactive_share_sent", bot_id=profile.bot_id, group_id=event.group_id)
+        return True
 
 
 def _reaction_targets(

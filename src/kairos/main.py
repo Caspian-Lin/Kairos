@@ -6,13 +6,17 @@ import logging
 import os
 import signal
 import sys
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 import structlog
 
+from kairos.activities.image_gen import AsyncImageGenActivity, OpenAICompatibleImageGen
+from kairos.activities.sticker_curator import StickerCurator
+from kairos.activities.twitter_rss import TwitterRssActivity
 from kairos.admin.config_editor import BotConfigEditor
 from kairos.admin.server import AdminServer
 from kairos.config import (
@@ -26,12 +30,14 @@ from kairos.gateway.onebot_ws import OneBotWSGateway
 from kairos.harness.compactor import DefaultContextCompactor
 from kairos.harness.gate import ModelGate
 from kairos.harness.tool_registry import ToolRegistry
+from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
 from kairos.llm.router import LLMRouter
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import PgMemoryProvider
 from kairos.models import (
     ChatMessage,
+    ContextOperationResult,
     ContextSummary,
     LLMResult,
     NormalizedMessage,
@@ -39,6 +45,8 @@ from kairos.models import (
     WarmMemory,
 )
 from kairos.protocols import (
+    ActivityPlugin,
+    InspirationStore,
     LLMClient,
     MemoryProvider,
     MemoryStore,
@@ -46,8 +54,10 @@ from kairos.protocols import (
     OneBotSender,
     SummaryStore,
     ToolRegistryProtocol,
+    ToolSandboxProtocol,
 )
 from kairos.runtime.bot_instance import BotRuntime
+from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
@@ -85,9 +95,10 @@ class _BotMemoryProviders(MemoryProvider):
         active_user_qqs: Sequence[int],
         recent_messages: Sequence[NormalizedMessage],
     ) -> WarmMemory:
-        return await self._providers[bot_id].recall(
-            bot_id, group_id, active_user_qqs, recent_messages
-        )
+        provider = self._providers.get(bot_id)
+        if provider is None:
+            return WarmMemory()
+        return await provider.recall(bot_id, group_id, active_user_qqs, recent_messages)
 
 
 class MultiBotManager:
@@ -104,6 +115,11 @@ class MultiBotManager:
         memory_store: MemoryStore | None = None,
         tool_registry: ToolRegistryProtocol | None = None,
         trace_store: PipelineTraceStore | None = None,
+        tool_sandbox: ToolSandboxProtocol | None = None,
+        tool_secrets: Callable[[], Iterable[str]] | None = None,
+        inspiration_store: InspirationStore | None = None,
+        activity_http_client: httpx.AsyncClient | None = None,
+        slow_llm_clients: Mapping[str, LLMClient] | None = None,
     ) -> None:
         self._store = store
         self._llm_client = llm_client
@@ -111,16 +127,41 @@ class MultiBotManager:
         self._audit_logger = audit_logger
         self._summary_store = summary_store
         self._memory_store = memory_store
-        self.tool_registry = ToolRegistry() if tool_registry is None else tool_registry
+        self._inspiration_store = inspiration_store
+        self._activity_http_client = activity_http_client
+        self._image_activity = (
+            AsyncImageGenActivity(OpenAICompatibleImageGen(activity_http_client))
+            if activity_http_client is not None
+            else None
+        )
+        if tool_registry is None:
+            registry = ToolRegistry()
+            self.tool_registry: ToolRegistryProtocol = registry
+            self._tool_sandbox = tool_sandbox or make_default_tool_sandbox(
+                registry, secrets=tool_secrets
+            )
+        else:
+            self.tool_registry = tool_registry
+            self._tool_sandbox = tool_sandbox or EphemeralToolSandbox(
+                tool_registry, secrets=tool_secrets
+            )
         self.trace_store = trace_store
         self._reload_lock = asyncio.Lock()
         self._available = asyncio.Event()
         self._available.set()
+        self._context_idle = asyncio.Event()
+        self._context_idle.set()
+        self._context_operations = 0
         self._closing = False
-        self.runtimes, self.memory_worker = self._build_runtimes(profiles, bot_llm_clients or {})
+        self.runtimes, self.memory_worker = self._build_runtimes(
+            profiles, bot_llm_clients or {}, slow_llm_clients or {}
+        )
 
     def _build_runtimes(
-        self, profiles: Sequence[BotProfile], bot_llm_clients: Mapping[str, LLMClient]
+        self,
+        profiles: Sequence[BotProfile],
+        bot_llm_clients: Mapping[str, LLMClient],
+        slow_llm_clients: Mapping[str, LLMClient],
     ) -> tuple[dict[int, BotRuntime], AsyncMemoryWorker | None]:
         if not 1 <= len(profiles) <= 3:
             raise ValueError("Kairos requires between 1 and 3 active bot profiles.")
@@ -132,6 +173,9 @@ class MultiBotManager:
         clients = {
             profile.bot_id: bot_llm_clients.get(profile.bot_id, self._llm_client)
             for profile in profiles
+        }
+        workers = {
+            bot_id: slow_llm_clients.get(bot_id, client) for bot_id, client in clients.items()
         }
         providers = {
             profile.bot_id: PgMemoryProvider(
@@ -156,8 +200,10 @@ class MultiBotManager:
             return runtime.reset_group_context(group_id, batch) if runtime is not None else None
 
         worker = None
-        if providers or any(profile.compaction.enabled for profile in profiles):
-            worker_llm = _WorkerLLM(clients)
+        if providers or any(
+            p.compaction.enabled or p.workspace.enabled or p.activity.enabled for p in profiles
+        ):
+            worker_llm = _WorkerLLM(workers)
             worker = AsyncMemoryWorker(
                 _BotMemoryProviders(providers),
                 self._memory_store,
@@ -165,46 +211,101 @@ class MultiBotManager:
                 DefaultContextCompactor(worker_llm),
                 worker_llm,
                 on_context_reset=reset_context,
+                inspiration_store=self._inspiration_store,
             )
-        runtimes.update(
-            {
-                profile.self_id: BotRuntime(
-                    profile,
-                    hosted_bot_ids,
-                    self._store,
-                    clients[profile.bot_id],
-                    self._sender,
-                    self._audit_logger,
-                    gate_hook=ModelGate(clients[profile.bot_id]) if profile.gate.enabled else None,
-                    memory_worker=worker
-                    if profile.memory.enabled or profile.compaction.enabled
-                    else None,
-                    summary_store=self._summary_store,
-                    compactor=DefaultContextCompactor(
-                        clients[profile.bot_id],
-                        max_persisted_summaries=profile.compaction.max_persisted_summaries,
+        for profile in profiles:
+            workspace = (
+                BotWorkspaceSandbox(profile.bot_id, profile.workspace)
+                if profile.workspace.enabled
+                else None
+            )
+            activities: list[ActivityPlugin] = []
+            if workspace is not None:
+                if profile.activity.enabled and self._activity_http_client is not None:
+                    activities.append(
+                        TwitterRssActivity(self._activity_http_client, workers[profile.bot_id])
                     )
-                    if profile.compaction.enabled
-                    else None,
-                    owns_memory_worker=False,
-                    tool_registry=self.tool_registry,
-                    trace_store=self.trace_store,
+                if profile.image_gen.enabled and self._image_activity is not None:
+                    activities.append(self._image_activity)
+                activities.append(StickerCurator())
+            runtimes[profile.self_id] = BotRuntime(
+                profile,
+                hosted_bot_ids,
+                self._store,
+                clients[profile.bot_id],
+                self._sender,
+                self._audit_logger,
+                gate_hook=ModelGate(clients[profile.bot_id]) if profile.gate.enabled else None,
+                memory_worker=worker,
+                summary_store=self._summary_store,
+                compactor=DefaultContextCompactor(
+                    workers[profile.bot_id],
+                    max_persisted_summaries=profile.compaction.max_persisted_summaries,
                 )
-                for profile in profiles
-            }
-        )
+                if self._summary_store is not None or profile.compaction.enabled
+                else None,
+                owns_memory_worker=False,
+                tool_registry=self.tool_registry,
+                trace_store=self.trace_store,
+                tool_sandbox=self._tool_sandbox,
+                workspace=workspace,
+                inspiration_store=self._inspiration_store,
+                slow_llm=workers[profile.bot_id],
+                activities=activities,
+            )
         return runtimes, worker
 
+    def get_runtime(self, bot_id: str) -> BotRuntime:
+        for runtime in self.runtimes.values():
+            if runtime.profile.bot_id == bot_id:
+                return runtime
+        raise KeyError(bot_id)
+
+    @asynccontextmanager
+    async def _context_runtime(self, bot_id: str) -> AsyncIterator[BotRuntime]:
+        await self._available.wait()
+        if self._closing:
+            raise RuntimeError("Kairos is shutting down")
+        runtime = self.get_runtime(bot_id)
+        self._context_operations += 1
+        self._context_idle.clear()
+        try:
+            yield runtime
+        finally:
+            self._context_operations -= 1
+            if not self._context_operations:
+                self._context_idle.set()
+
+    async def manual_reset_group_context(
+        self, bot_id: str, group_id: int, *, clear_hot_memory: bool = False
+    ) -> ContextOperationResult:
+        async with self._context_runtime(bot_id) as runtime:
+            return await runtime.manual_reset_group_context(
+                group_id, clear_hot_memory=clear_hot_memory
+            )
+
+    async def manual_compact_group_context(
+        self, bot_id: str, group_id: int
+    ) -> ContextOperationResult:
+        async with self._context_runtime(bot_id) as runtime:
+            return await runtime.manual_compact_group_context(group_id)
+
     async def reload_profiles(
-        self, new_profiles: Sequence[BotProfile], bot_llm_clients: Mapping[str, LLMClient]
+        self,
+        new_profiles: Sequence[BotProfile],
+        bot_llm_clients: Mapping[str, LLMClient],
+        *,
+        slow_llm_clients: Mapping[str, LLMClient] | None = None,
     ) -> None:
         async with self._reload_lock:
             if self._closing:
                 raise RuntimeError("Kairos is shutting down")
-            checked = [
-                BotProfile.model_validate(profile.model_dump(exclude_unset=True))
-                for profile in new_profiles
-            ]
+            checked = []
+            for profile in new_profiles:
+                settings = profile.model_dump(exclude_unset=True)
+                if profile.image_gen.api_key:
+                    settings.setdefault("image_gen", {})["api_key"] = profile.image_gen.api_key
+                checked.append(BotProfile.model_validate(settings))
             for profile in checked:
                 if profile.gate.enabled and profile.gate_model_key is None:
                     raise ValueError("gate.enabled requires gate_model_key")
@@ -217,11 +318,16 @@ class MultiBotManager:
                     )
                 ):
                     raise ValueError("Unknown model slot in Bot profile")
-            replacement = self._build_runtimes(checked, bot_llm_clients)
+            replacement = self._build_runtimes(checked, bot_llm_clients, slow_llm_clients or {})
             previous = self.runtimes, self.memory_worker
             self._available.clear()
-            self.runtimes, self.memory_worker = replacement
-            cleanup = asyncio.create_task(self._stop_runtimes(*previous))
+
+            async def replace() -> None:
+                await self._context_idle.wait()
+                self.runtimes, self.memory_worker = replacement
+                await self._stop_runtimes(*previous)
+
+            cleanup = asyncio.create_task(replace())
             try:
                 await asyncio.shield(cleanup)
             except asyncio.CancelledError:
@@ -248,6 +354,7 @@ class MultiBotManager:
     async def shutdown(self) -> None:
         async with self._reload_lock:
             self._closing = True
+            await self._context_idle.wait()
             await self._stop_runtimes(self.runtimes, self.memory_worker)
 
     @staticmethod
@@ -316,6 +423,14 @@ async def run(
             for profile in profiles
             if profile.llm
         }
+        slow_llm_clients = {
+            profile.bot_id: llm_client.for_models(profile.llm or config.llm_models)
+            for profile in profiles
+        }
+        activity_http_client = await resources.enter_async_context(
+            httpx.AsyncClient(limits=httpx.Limits(max_connections=4, max_keepalive_connections=4))
+        )
+        active_profiles = profiles
         audit_logger = AuditLogger(store)
         resources.push_async_callback(audit_logger.drain)
 
@@ -330,6 +445,10 @@ async def run(
             summary_store=store,
             memory_store=store,
             trace_store=trace_store,
+            inspiration_store=store,
+            activity_http_client=activity_http_client,
+            slow_llm_clients=slow_llm_clients,
+            tool_secrets=lambda: _admin_secrets(config, active_profiles),
         )
         resources.push_async_callback(manager.shutdown)
         gateway.on_group_event = manager.handle_group_event
@@ -341,7 +460,6 @@ async def run(
         if config.admin_ui.enabled and log_buffer is not None and trace_store is not None:
             logs, traces = log_buffer, trace_store
             editor = BotConfigEditor(bots_dir, config)
-            active_profiles = profiles
             reload_lock = asyncio.Lock()
 
             def active_secrets() -> set[str]:
@@ -360,7 +478,16 @@ async def run(
                     logs.set_secrets(secrets_in_use)
                     traces.set_secrets(secrets_in_use)
                     try:
-                        await manager.reload_profiles(latest, latest_clients)
+                        await manager.reload_profiles(
+                            latest,
+                            latest_clients,
+                            slow_llm_clients={
+                                profile.bot_id: llm_client.for_models(
+                                    profile.llm or config.llm_models
+                                )
+                                for profile in latest
+                            },
+                        )
                     finally:
                         active_profiles = [runtime.profile for runtime in manager.runtimes.values()]
                         logs.set_secrets(active_secrets())
@@ -395,6 +522,7 @@ def _admin_secrets(config: GlobalConfig, profiles: Sequence[BotProfile]) -> set[
     values = {config.postgres.dsn, config.onebot_ws.access_token, config.admin_ui.access_token}
     values.update(model.api_key for model in config.llm_models.values())
     values.update(model.api_key for profile in profiles for model in profile.llm.values())
+    values.update(profile.image_gen.api_key for profile in profiles)
     values.update(
         value
         for name, value in os.environ.items()
