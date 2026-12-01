@@ -1,0 +1,205 @@
+import { useCallback, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  Eye,
+  GitBranch,
+  ScrollText,
+  Server,
+  SlidersHorizontal,
+} from "lucide-react";
+import { createApiClient } from "./api";
+import type { ViewKey } from "./types";
+import { ConfigView } from "./views/ConfigView";
+import { ContextPreviewView } from "./views/ContextPreviewView";
+import { ControlView } from "./views/ControlView";
+import { LogsView } from "./views/LogsView";
+import { TracesView } from "./views/TracesView";
+
+export function App() {
+  const tokenRef = useRef("");
+  const [tokenInput, setTokenInput] = useState("");
+  const [authNonce, setAuthNonce] = useState(0);
+  const [connState, setConnState] = useState<"connecting" | "online" | "auth">("connecting");
+  const [globalError, setGlobalError] = useState("");
+  const [view, setView] = useState<ViewKey>("traces");
+
+  const [selectedBot, setSelectedBot] = useState("");
+  const [traceBotFilter, setTraceBotFilter] = useState("");
+  const [draftPatches, setDraftPatches] = useState<Record<string, Record<string, unknown>>>({});
+  const [traceCount, setTraceCount] = useState<number>(0);
+
+  const api = useMemo(
+    () =>
+      createApiClient(
+        () => tokenRef.current,
+        (state) => {
+          setConnState(state);
+          if (state === "online") setGlobalError("");
+        }
+      ),
+    []
+  );
+
+  const handleError = useCallback((msg: string) => {
+    setGlobalError(msg);
+  }, []);
+
+  const handleDraftChange = useCallback((botId: string, patch: Record<string, unknown>) => {
+    setDraftPatches((prev) => ({ ...prev, [botId]: patch }));
+  }, []);
+
+  const handleAuthSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    tokenRef.current = tokenInput;
+    setTokenInput("");
+    setGlobalError("");
+    setConnState("connecting");
+    setAuthNonce((n) => n + 1);
+  };
+
+  const navItems: { key: ViewKey; label: string; icon: React.ReactNode; count?: number }[] = [
+    { key: "traces", label: "消息流水线", icon: <GitBranch size={15} />, count: traceCount || undefined },
+    { key: "logs", label: "实时日志", icon: <ScrollText size={15} /> },
+    { key: "config", label: "Bot 配置", icon: <SlidersHorizontal size={15} /> },
+    { key: "context", label: "Context 预览", icon: <Eye size={15} /> },
+    { key: "control", label: "运行控制", icon: <Server size={15} /> },
+  ];
+
+  const connLabel =
+    connState === "online"
+      ? "本地服务在线"
+      : connState === "auth"
+      ? "等待令牌认证"
+      : "连接中";
+
+  return (
+    <>
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark" aria-hidden="true">
+            K
+          </span>
+          <span>Kairos 管理台</span>
+          <span className="brand-sub">快慢双脑决策观测与热调优</span>
+        </div>
+        <div className="topbar-right">
+          <span className="conn-pill" data-state={connState} role="status">
+            <span className="conn-dot" />
+            {connLabel}
+          </span>
+        </div>
+      </header>
+
+      <div className="shell">
+        <nav className="sidebar" aria-label="管理功能">
+          {navItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className="nav-btn"
+              aria-pressed={view === item.key}
+              onClick={() => {
+                setGlobalError("");
+                setView(item.key);
+              }}
+            >
+              {item.icon}
+              <span>{item.label}</span>
+              {item.count !== undefined && <span className="nav-count mono">{item.count}</span>}
+            </button>
+          ))}
+          <div className="sidebar-foot">
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Activity size={13} />
+              <span>仅绑定 127.0.0.1</span>
+            </div>
+            <div>静态构建 · 生产部署可关闭</div>
+          </div>
+        </nav>
+
+        <main className="main-area">
+          {connState === "auth" && (
+            <form className="auth-bar" onSubmit={handleAuthSubmit}>
+              <label className="field">
+                <span>Admin 访问令牌</span>
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  placeholder="输入 config/global.yaml 中配置的 admin_ui.access_token"
+                />
+              </label>
+              <button type="submit" className="primary">
+                认证并连接
+              </button>
+            </form>
+          )}
+
+          {globalError && (
+            <div className="alert-banner" role="alert">
+              <span>{globalError}</span>
+              <button type="button" className="ghost" onClick={() => setGlobalError("")}>
+                关闭
+              </button>
+            </div>
+          )}
+
+          {view === "traces" && (
+            <TracesView
+              api={api}
+              authNonce={authNonce}
+              initialBotFilter={traceBotFilter}
+              onError={handleError}
+              onCountChange={setTraceCount}
+            />
+          )}
+
+          {view === "logs" && (
+            <LogsView api={api} authNonce={authNonce} onError={handleError} />
+          )}
+
+          {view === "config" && (
+            <ConfigView
+              api={api}
+              authNonce={authNonce}
+              selectedBot={selectedBot}
+              onSelectBot={setSelectedBot}
+              onDraftChange={handleDraftChange}
+              onOpenPreview={() => setView("context")}
+              onError={handleError}
+            />
+          )}
+
+          {view === "context" && (
+            <ContextPreviewView
+              api={api}
+              authNonce={authNonce}
+              selectedBot={selectedBot}
+              draftPatch={draftPatches[selectedBot] ?? {}}
+              onSelectBot={setSelectedBot}
+              onError={handleError}
+            />
+          )}
+
+          {view === "control" && (
+            <ControlView
+              api={api}
+              authNonce={authNonce}
+              onJumpConfig={(id) => {
+                setSelectedBot(id);
+                setView("config");
+              }}
+              onJumpTraces={(id) => {
+                setTraceBotFilter(id);
+                setView("traces");
+              }}
+              onError={handleError}
+            />
+          )}
+        </main>
+      </div>
+    </>
+  );
+}

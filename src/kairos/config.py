@@ -170,6 +170,20 @@ class StaleCheckConfig(_ConfigModel):
         return self
 
 
+class ReplySplitConfig(_ConfigModel):
+    enabled: bool = False
+    split_paragraphs: bool = True
+    max_bubbles: int = Field(default=3, ge=1, le=5)
+    min_delay_seconds: float = Field(default=0.5, ge=0)
+    max_delay_seconds: float = Field(default=1.2, ge=0)
+
+    @model_validator(mode="after")
+    def validate_delays(self) -> Self:
+        if self.min_delay_seconds > self.max_delay_seconds:
+            raise ValueError("min_delay_seconds must be less than or equal to max_delay_seconds")
+        return self
+
+
 class GateConfig(_ConfigModel):
     enabled: bool = False
     persona_card: str = Field(default="", max_length=200)
@@ -215,6 +229,7 @@ class BotProfile(_ConfigModel):
     bot_id: str = Field(min_length=1)
     self_id: int
     nickname: str
+    trigger_names: list[str] = Field(default_factory=list)
     profile_type: Literal["social_companion", "utility_assistant"] = "social_companion"
     persona_prompt: str
     prompt_style: Literal["companion", "strict"] = "companion"
@@ -231,13 +246,35 @@ class BotProfile(_ConfigModel):
     debounce: DebounceConfig = Field(default_factory=DebounceConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     stale_check: StaleCheckConfig = Field(default_factory=StaleCheckConfig)
+    reply_split: ReplySplitConfig = Field(default_factory=ReplySplitConfig)
+    poke_reply: str = Field(default="QAQ", max_length=80)
     ring_buffer_size: int = Field(default=40, gt=0)
     gate: GateConfig = Field(default_factory=GateConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
+    @field_validator("trigger_names", mode="after")
+    @classmethod
+    def clean_trigger_names(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in values:
+            item = raw.strip()
+            folded = item.casefold()
+            if item and folded not in seen:
+                seen.add(folded)
+                cleaned.append(item)
+        return cleaned
+
     @field_validator(
-        "debounce", "rate_limit", "stale_check", "gate", "compaction", "memory", mode="before"
+        "debounce",
+        "rate_limit",
+        "stale_check",
+        "reply_split",
+        "gate",
+        "compaction",
+        "memory",
+        mode="before",
     )
     @classmethod
     def default_empty_block(cls, value: Any) -> Any:

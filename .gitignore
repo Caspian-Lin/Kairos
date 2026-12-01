@@ -5,3 +5,4 @@ __pycache__/
 .env
 config/global.yaml
 config/bots/*.yaml
+web/admin/node_modules/

@@ -140,12 +140,37 @@ class MessageNormalizer:
     """Normalize events for one bot in one group."""
 
     def __init__(
-        self, bot_id: str, bot_self_id: int, alias_table: UidAliasTable, *, bot_name: str = ""
+        self,
+        bot_id: str,
+        bot_self_id: int,
+        alias_table: UidAliasTable,
+        *,
+        bot_name: str = "",
+        bot_names: Sequence[str] = (),
     ) -> None:
         self._bot_id = bot_id
         self._bot_self_id = bot_self_id
         self._alias_table = alias_table
-        self._bot_name = bot_name.strip().casefold()
+        self._ascii_patterns: list[re.Pattern[str]] = []
+        self._substrings: list[str] = []
+        seen: set[str] = set()
+        for raw in (bot_name, *bot_names):
+            folded = raw.strip().casefold()
+            if not folded or folded in seen:
+                continue
+            seen.add(folded)
+            if folded.isascii() and folded.isalpha():
+                self._ascii_patterns.append(re.compile(rf"(?<![a-z]){re.escape(folded)}(?![a-z])"))
+            else:
+                self._substrings.append(folded)
+
+    def _mentions_bot(self, text: str) -> bool:
+        if not (self._ascii_patterns or self._substrings):
+            return False
+        folded = text.casefold()
+        if any(name in folded for name in self._substrings):
+            return True
+        return any(pattern.search(folded) is not None for pattern in self._ascii_patterns)
 
     def normalize(
         self,
@@ -205,9 +230,7 @@ class MessageNormalizer:
             is_bot=is_bot,
             is_at_bot=is_at_bot,
             is_reply_to_bot=reply_to_msg_id is not None and reply_to_msg_id in bot_msg_ids,
-            mentions_bot_name=bool(
-                self._bot_name and self._bot_name in "".join(plain_text).casefold()
-            ),
+            mentions_bot_name=self._mentions_bot("".join(plain_text)),
             is_peer_bot=not is_bot and event.sender_qq in hosted_bot_ids,
             created_at=event.timestamp,
             latest_at=event.timestamp,

@@ -61,6 +61,7 @@ def test_update_preserves_comments_empty_heads_and_file_permissions(editor) -> N
         "1",
         {
             "nickname": "林小满",
+            "trigger_names": ["anya", "安雅", "Anya"],
             "persona_prompt": "new persona\nwith two lines",
             "gate": {"timeout_seconds": 2.0},
             "compaction": {"trigger_tokens": 4096, "target_summary_tokens": 1024},
@@ -97,6 +98,7 @@ def test_update_preserves_comments_empty_heads_and_file_permissions(editor) -> N
     assert view["compaction"]["target_summary_tokens"] == 1024
     assert view["llm"]["worker"]["max_tokens"] == 300
     assert view["allowed_groups"] == [10003]
+    assert tool.build_preview_profile("1", {}).trigger_names == ["anya", "安雅"]
     assert path.stat().st_mode & 0o777 == 0o640
 
 

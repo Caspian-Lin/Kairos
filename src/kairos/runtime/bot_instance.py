@@ -16,7 +16,7 @@ from kairos.gateway.onebot_ws import OneBotSendError
 from kairos.harness.context_builder import ContextBuilder
 from kairos.harness.gate import ModelGate
 from kairos.harness.normalizer import build_roster
-from kairos.harness.postprocess import process_llm_output
+from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.models import (
@@ -97,6 +97,7 @@ class _TurnTrace:
         message: NormalizedMessage,
         received_at: float,
         ingested_ms: int,
+        ingest_detail: dict[str, Any] | None = None,
     ) -> None:
         self.trace = None
         self.active: str | None = None
@@ -111,7 +112,14 @@ class _TurnTrace:
                 sender_alias=message.sender_alias,
                 input_preview=message.content[:320],
                 started_at=datetime.now(UTC) - timedelta(seconds=max(0, monotonic() - received_at)),
-                steps=[PipelineStep(stage="L0_ingest", status="ok", latency_ms=ingested_ms)],
+                steps=[
+                    PipelineStep(
+                        stage="L0_ingest",
+                        status="ok",
+                        latency_ms=ingested_ms,
+                        detail=ingest_detail or {},
+                    )
+                ],
             )
 
     def start(self, stage: str) -> None:
@@ -132,6 +140,14 @@ class _TurnTrace:
                 )
             )
             self.active = None
+
+    def set_step_detail(self, stage: str, **detail: Any) -> None:
+        if self.trace is None:
+            return
+        for step in self.trace.steps:
+            if step.stage == stage:
+                step.detail.update(detail)
+                return
 
     def finish(self, outcome: str, store: PipelineTraceStore | None) -> None:
         if self.trace is None or store is None:
@@ -194,8 +210,9 @@ class BotRuntime:
             )
 
     async def handle_group_poke(self, group_id: int) -> None:
-        if not self._closing and self._allows_group(group_id):
-            await self._send_status(group_id, "QAQ", "poke")
+        reply = self.profile.poke_reply.strip()
+        if not self._closing and self._allows_group(group_id) and reply:
+            await self._send_status(group_id, reply, "poke")
 
     async def _send_status(
         self, group_id: int, text: str, reason: str, *, reply_to_msg_id: str | None = None
@@ -249,7 +266,7 @@ class BotRuntime:
             raise
         if session is None:
             return
-        message, _ = session.ingest_event(event, self._hosted_bot_ids)
+        message, merged = session.ingest_event(event, self._hosted_bot_ids)
         if message is not None:
             self._schedule_write(message)
             if self._memory_worker is not None and (
@@ -265,6 +282,7 @@ class BotRuntime:
                     session,
                     received_at,
                     int((monotonic() - received_at) * 1000) if self._trace_store is not None else 0,
+                    merged=merged,
                 ),
                 buffered=session.buffer[-1],
             )
@@ -357,11 +375,41 @@ class BotRuntime:
         received_at: float,
         ingested_ms: int,
         trigger_message: NormalizedMessage,
+        *,
+        merged: bool = False,
     ) -> None:
-        trace = _TurnTrace(self._trace_store is not None, trigger_message, received_at, ingested_ms)
+        ingest_detail = (
+            {
+                "msg_id": trigger_message.msg_id,
+                "last_msg_id": trigger_message.last_msg_id,
+                "sender_alias": trigger_message.sender_alias,
+                "is_at_bot": trigger_message.is_at_bot,
+                "is_reply_to_bot": trigger_message.is_reply_to_bot,
+                "mentions_bot_name": trigger_message.mentions_bot_name,
+                "addresses_bot": trigger_message.addresses_bot,
+                "is_peer_bot": trigger_message.is_peer_bot,
+                "reply_to_msg_id": trigger_message.reply_to_msg_id,
+                "merged": merged,
+                "buffer_size": len(session.buffer),
+                "ring_buffer_limit": self.profile.ring_buffer_size,
+                "seq": session.seq,
+            }
+            if self._trace_store is not None
+            else None
+        )
+        trace = _TurnTrace(
+            self._trace_store is not None,
+            trigger_message,
+            received_at,
+            ingested_ms,
+            ingest_detail=ingest_detail,
+        )
         outcome = "CANCELLED"
         try:
             async with session.pipeline_lock:
+                trace.set_step_detail(
+                    "L0_ingest", debounce_wait_ms=max(0, int((monotonic() - received_at) * 1000))
+                )
                 outcome = await self._process_trigger(session, received_at, trigger_message, trace)
         except Exception as error:
             outcome = "ERROR"
@@ -380,8 +428,31 @@ class BotRuntime:
     ) -> str:
         trace.start("L1a_rule_gate")
         generation = session.context_generation
-        allowed, gate_reason = session.evaluate_l1a_gate(trigger_message, monotonic())
-        trace.end("ok" if allowed else "filtered", reason=gate_reason)
+        now_mono = monotonic()
+        since_last_reply_s = (
+            round(now_mono - session.last_bot_reply_at, 2)
+            if session.last_bot_reply_at is not None
+            else None
+        )
+        peer_bot_turns_before = session.consecutive_peer_bot_turns
+        allowed, gate_reason = session.evaluate_l1a_gate(trigger_message, now_mono)
+        trace.end(
+            "ok" if allowed else "filtered",
+            allowed=allowed,
+            reason=gate_reason,
+            trigger_mode=self.profile.trigger_mode or "mention_only",
+            addresses_bot=trigger_message.addresses_bot,
+            gate_enabled=self.profile.gate.enabled,
+            energy=round(session.energy, 2),
+            energy_max=self.profile.gate.energy_max,
+            min_energy_cost=min(
+                self.profile.gate.energy_cost_reply, self.profile.gate.energy_cost_react
+            ),
+            cooldown_seconds=self.profile.rate_limit.cooldown_seconds,
+            since_last_reply_s=since_last_reply_s,
+            peer_bot_turns=peer_bot_turns_before,
+            peer_bot_max_turns=self.profile.rate_limit.peer_bot_max_turns,
+        )
         if not allowed:
             _log.debug(
                 "group_trigger_filtered",
@@ -431,7 +502,15 @@ class BotRuntime:
                 "filtered" if gate_decision.action is GateAction.SILENT else "ok",
                 action=gate_decision.action,
                 reason=gate_decision.reason,
+                candidate_target=gate_decision.candidate_target,
+                emoji_id=gate_decision.emoji_id,
                 need_tools=gate_decision.need_tools,
+                model_slot=self.profile.gate_model_key,
+                direct_bypass=gate_decision.reason == "direct_address",
+                tool_catalog_present=bool(catalog),
+                threads_count=len(threads),
+                recent_messages_limit=self.profile.gate.recent_messages_limit,
+                gate_latency_ms=gate_decision.latency_ms,
             )
             if generation != session.context_generation:
                 return "CONTEXT_RESET"
@@ -456,18 +535,29 @@ class BotRuntime:
                 trace.end(
                     "ok" if audit.stale_action == "GATE_REACT" else "error",
                     action=audit.stale_action,
+                    source="gate",
                     target_msg_id=audit.target_msg_id,
                     emoji_id=audit.emoji_id,
+                    energy_after=round(session.energy, 2),
+                    energy_cost=(
+                        self.profile.gate.energy_cost_react
+                        if audit.stale_action == "GATE_REACT"
+                        else 0.0
+                    ),
                 )
                 return audit.stale_action
         elif callable(hook) and not isinstance(hook, GateHook):
             hook_allowed = bool(await hook(self.profile, history))
             audit.gate_output["hook_allowed"] = hook_allowed
-            trace.end("ok" if hook_allowed else "filtered", allowed=hook_allowed)
+            trace.end(
+                "ok" if hook_allowed else "filtered",
+                allowed=hook_allowed,
+                mode="custom_hook",
+            )
             if not hook_allowed:
                 return "FILTERED"
         else:
-            trace.end("skipped")
+            trace.end("skipped", skip_reason="gate_disabled")
 
         trace.start("hot_memory_and_tools")
         tools = (
@@ -479,7 +569,38 @@ class BotRuntime:
         warm_memory = None
         if session.m2_enabled:
             warm_memory, history = self._hot_context(session, history, threads)
-        trace.end(attached_tools=[tool.name for tool in tools], warm=warm_memory is not None)
+        active_threads = warm_memory.threads if warm_memory is not None else threads
+        trace.end(
+            attached_tools=[tool.name for tool in tools],
+            enabled_tools=list(self.profile.enabled_tools),
+            warm=warm_memory is not None,
+            memory_enabled=self.profile.memory.enabled,
+            compaction_enabled=self.profile.compaction.enabled,
+            summaries_count=len(warm_memory.summaries) if warm_memory is not None else 0,
+            impressions_count=len(warm_memory.impressions) if warm_memory is not None else 0,
+            notes_count=len(warm_memory.notes) if warm_memory is not None else 0,
+            threads_count=len(active_threads),
+            impression_users=(
+                [item.nickname for item in warm_memory.impressions[:8]]
+                if warm_memory is not None
+                else []
+            ),
+            note_previews=(
+                [note.summary_text[:80] for note in warm_memory.notes[:5]]
+                if warm_memory is not None
+                else []
+            ),
+            active_threads=[
+                {
+                    "thread_id": thread.thread_id,
+                    "root_msg_id": thread.root_msg_id,
+                    "latest_msg_id": thread.latest_msg_id,
+                    "message_count": thread.message_count,
+                    "heat": round(thread.heat, 2),
+                }
+                for thread in active_threads[:5]
+            ],
+        )
         trace.start("L2_context_build")
         token_budget = (
             self.profile.compaction.input_token_budget if self.profile.compaction.enabled else None
@@ -494,9 +615,10 @@ class BotRuntime:
             token_budget=token_budget,
             enable_react=session.m2_enabled,
         )
+        inspected: dict[str, Any] | None = None
         if trace.trace is not None:
             try:
-                trace.trace.request_context = ContextBuilder.inspect_context(
+                inspected = ContextBuilder.inspect_context(
                     self.profile,
                     history,
                     roster,
@@ -504,9 +626,26 @@ class BotRuntime:
                     attached_tools=tools,
                     request_messages=chat_messages,
                 )
+                trace.trace.request_context = inspected
             except Exception as exc:  # noqa: BLE001 - Request inspection is optional telemetry.
                 _log.warning("pipeline_context_inspection_failed", error_type=type(exc).__name__)
-        trace.end(turns=len(chat_messages))
+        trace.end(
+            turns=len(chat_messages),
+            history_messages=len(history),
+            roster_count=len(roster),
+            roster=list(roster[:12]),
+            estimated_usage=inspected["total_tokens"] if inspected is not None else None,
+            budget_limit=token_budget,
+            tool_usage=inspected["tool_tokens"] if inspected is not None else 0,
+            prompt_style=self.profile.prompt_style,
+            has_reminder=bool(self.profile.instruction_reminder.strip()),
+            enable_react=session.m2_enabled,
+            section_usage=(
+                {section["name"]: section["tokens"] for section in inspected["system_sections"]}
+                if inspected is not None
+                else {}
+            ),
+        )
         trace.start("main_llm")
         overrides: dict[str, list[ToolDefinition]] = {"tools": tools} if tools else {}
         result = await self._llm.chat_completion(
@@ -515,7 +654,16 @@ class BotRuntime:
             session_id=session.llm_session_id,
             **overrides,
         )
-        trace.end(model=result.model, tool_calls=[call.name for call in result.tool_calls])
+        trace.end(
+            model=result.model,
+            model_slot=self.profile.chat_model_key,
+            prompt_usage=result.prompt_tokens,
+            completion_usage=result.completion_tokens,
+            llm_latency_ms=result.latency_ms,
+            output_chars=len(result.content),
+            raw_output_preview=result.content[:600],
+            tool_calls=[call.name for call in result.tool_calls],
+        )
         if generation != session.context_generation:
             return "CONTEXT_RESET"
         trace.start("postprocess")
@@ -523,7 +671,7 @@ class BotRuntime:
         if not result.content.strip() and any(
             call.name in available_tools for call in result.tool_calls
         ):
-            trace.end("skipped", reason="tool_request")
+            trace.end("skipped", reason="tool_request", tool_calls=[c.name for c in result.tool_calls])
             return "TOOL_REQUESTED"
         processed = process_llm_output(
             result.content,
@@ -537,7 +685,17 @@ class BotRuntime:
             or processed.action.action is ActionType.REACT
         ):
             raise LLMResponseError("Model returned empty chat output")
-        trace.end(action=processed.action.action, repeated=processed.repeated_dropped)
+        trace.end(
+            "filtered" if (processed.vetoed or processed.repeated_dropped) else "ok",
+            action=processed.action.action,
+            vetoed=processed.vetoed,
+            repeated=processed.repeated_dropped,
+            max_similarity=processed.max_similarity,
+            similarity_threshold=0.70,
+            target_msg_id=processed.action.target_msg_id,
+            emoji_id=processed.action.emoji_id,
+            reply_preview=processed.content[:400] if processed.content else "",
+        )
         audit.context_snapshot = [message.model_dump() for message in chat_messages]
         audit.main_vetoed = processed.vetoed
         if session.m2_enabled:
@@ -549,16 +707,27 @@ class BotRuntime:
             trace.end(
                 "ok" if audit.stale_action == "MAIN_REACT" else "error",
                 action=audit.stale_action,
+                source="main",
                 target_msg_id=audit.target_msg_id,
                 emoji_id=audit.emoji_id,
+                energy_after=round(session.energy, 2),
+                energy_cost=(
+                    self.profile.gate.energy_cost_react
+                    if audit.stale_action == "MAIN_REACT"
+                    else 0.0
+                ),
             )
             return audit.stale_action
 
         reply_to = None
         if processed.vetoed:
             action = "VETOED"
+            trace.start("L3_stale_check")
+            trace.end("skipped", skip_reason="vetoed")
         elif processed.repeated_dropped:
             action = "DROPPED_REPEAT"
+            trace.start("L3_stale_check")
+            trace.end("skipped", skip_reason="repeated_dropped")
         else:
             trace.start("L3_stale_check")
             stale = self.profile.stale_check
@@ -573,8 +742,13 @@ class BotRuntime:
             reply_to = decision.reply_to_msg_id
             trace.end(
                 "filtered" if action is StaleAction.DROP_STALE else "ok",
+                trigger_seq=trigger_seq,
+                current_seq=session.seq,
                 delta=decision.delta,
+                direct_max_delta=stale.direct_max_delta,
+                reply_max_delta=stale.reply_max_delta,
                 action=action,
+                reply_to_msg_id=reply_to,
             )
 
         audit.stale_action = action
@@ -582,23 +756,56 @@ class BotRuntime:
         try:
             if action in {StaleAction.SEND_DIRECT, StaleAction.SEND_WITH_REPLY}:
                 trace.start("dispatch")
-                message_id = await self._sender.send_group_msg(
-                    self.profile.self_id,
-                    session.group_id,
-                    processed.content,
-                    reply_to_msg_id=reply_to,
-                )
-                if message_id is None:
-                    raise OneBotSendError("Reply has no message receipt")
-                audit.final_reply = processed.content
-                if session.m2_enabled:
-                    session.consume_energy(self.profile.gate.energy_cost_reply)
-                self._schedule_write(
-                    session.record_bot_message(
-                        message_id, processed.content, datetime.now(UTC), reply_to
+                split = self.profile.reply_split
+                bubbles = (
+                    split_reply_bubbles(
+                        processed.content,
+                        max_bubbles=split.max_bubbles,
+                        split_paragraphs=split.split_paragraphs,
                     )
+                    if split.enabled
+                    else [processed.content]
                 )
-                trace.end(action=action, message_id=message_id)
+                sent_ids: list[str] = []
+                for index, bubble in enumerate(bubbles):
+                    if index > 0:
+                        delay = min(
+                            split.max_delay_seconds,
+                            max(split.min_delay_seconds, len(bubble) * 0.04),
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                    bubble_reply_to = reply_to if index == 0 else None
+                    message_id = await self._sender.send_group_msg(
+                        self.profile.self_id,
+                        session.group_id,
+                        bubble,
+                        reply_to_msg_id=bubble_reply_to,
+                    )
+                    if message_id is None:
+                        raise OneBotSendError("Reply has no message receipt")
+                    sent_ids.append(message_id)
+                    self._schedule_write(
+                        session.record_bot_message(
+                            message_id, bubble, datetime.now(UTC), bubble_reply_to
+                        )
+                    )
+                audit.final_reply = processed.content
+                energy_cost = 0.0
+                if session.m2_enabled:
+                    energy_cost = self.profile.gate.energy_cost_reply
+                    session.consume_energy(energy_cost)
+                trace.end(
+                    action=action,
+                    source="main",
+                    message_id=sent_ids[-1],
+                    message_ids=sent_ids,
+                    sent_bubbles=len(bubbles),
+                    reply_to_msg_id=reply_to,
+                    sent_preview=processed.content[:400],
+                    energy_after=round(session.energy, 2),
+                    energy_cost=energy_cost,
+                )
         finally:
             self._finish_audit(audit, received_at)
         if processed.vetoed and session.group_id in self.profile.debug_groups:
@@ -609,7 +816,7 @@ class BotRuntime:
                 "silence_debug",
                 reply_to_msg_id=trigger_message.last_msg_id,
             )
-            trace.end(action="silence_debug")
+            trace.end(action="silence_debug", reply_to_msg_id=trigger_message.last_msg_id)
         return action
 
     def reset_group_context(

@@ -224,6 +224,30 @@ def test_normalize_distinguishes_own_messages_from_hosted_peers(
     assert not result.is_reply_to_bot
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("anya在吗", True),
+        ("ANYA?", True),
+        ("hey Anya!", True),
+        ("安雅来看看", True),
+        ("tanya刚说啥", False),
+        ("banyan树", False),
+        ("普通聊天", False),
+    ],
+)
+def test_normalize_matches_trigger_names_case_insensitively_with_word_boundaries(
+    text: str, expected: bool
+) -> None:
+    normalizer = MessageNormalizer(
+        "1", BOT_QQ, UidAliasTable(), bot_name="Anya", bot_names=["anya", "安雅"]
+    )
+    event = make_event(segments=[MessageSegment(type="text", data={"text": text})])
+    result = normalizer.normalize(event, set(), {BOT_QQ})
+    assert result is not None
+    assert result.mentions_bot_name is expected
+
+
 def test_coalescing_keeps_first_and_last_ids_flags_and_times() -> None:
     last = message(
         last_msg_id="2",

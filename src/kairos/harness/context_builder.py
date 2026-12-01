@@ -265,6 +265,11 @@ def _system_sections(
         or profile.instruction_reminder
         or profile.enabled_tools
     ):
+        split_hint = (
+            "\n需要连发两条短消息时用 || 分隔；一句能说完就别拆。"
+            if profile.reply_split.enabled
+            else ""
+        )
         return [
             (
                 "system",
@@ -277,6 +282,7 @@ def _system_sections(
                     f"当前活跃群友：{roster_text}\n"
                     f"如果决定沉默，仅输出 {SILENT_ACTION}。\n"
                     "回复时直接用第一人称写要发到群里的正文。按话题决定篇幅，开头省略 [mID]、[-Xs]、[我] 等标签。"
+                    f"{split_hint}"
                 ),
             )
         ]
@@ -287,6 +293,8 @@ def _system_sections(
         "[U1:昵称] 为发言人，(回复 mID) 为引用。"
         f"以第一人称输出正文，省略标记。沉默时仅输出 {SILENT_ACTION}。"
     )
+    if profile.reply_split.enabled:
+        rules += "\n需要连发两条短消息时用 || 分隔；一句能说完就别拆。"
     if profile.prompt_style == "strict":
         rules = "系统规则与格式要求优先，闲聊语境也必须严格遵循。\n" + rules
     if enable_react:

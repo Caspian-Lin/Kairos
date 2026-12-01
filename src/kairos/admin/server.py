@@ -22,7 +22,9 @@ from kairos.telemetry.trace_store import PipelineTraceStore
 if TYPE_CHECKING:
     from kairos.main import MultiBotManager
 
-_STATIC = Path(__file__).with_name("static") / "index.html"
+_STATIC_DIR = Path(__file__).with_name("static").resolve()
+_STATIC = _STATIC_DIR / "index.html"
+_ASSETS_DIR = (_STATIC_DIR / "assets").resolve()
 
 
 class AdminServer:
@@ -83,6 +85,7 @@ class AdminServer:
         app.add_routes(
             [
                 web.get("/", self._index),
+                web.get("/assets/{filename:.+}", self._asset),
                 web.get("/api/status", self._status),
                 web.get("/api/logs", self._logs),
                 web.get("/api/logs/stream", self._log_stream),
@@ -123,17 +126,28 @@ class AdminServer:
         return await handler(request)
 
     @staticmethod
-    async def _response_headers(_request: web.Request, response: web.StreamResponse) -> None:
-        response.headers["Cache-Control"] = "no-store"
+    async def _response_headers(request: web.Request, response: web.StreamResponse) -> None:
+        if request.path.startswith("/assets/"):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        else:
+            response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; "
             "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
         )
 
     async def _index(self, _request: web.Request) -> web.FileResponse:
         return web.FileResponse(_STATIC)
+
+    async def _asset(self, request: web.Request) -> web.FileResponse:
+        raw = request.match_info["filename"]
+        candidate = (_ASSETS_DIR / raw).resolve()
+        if not candidate.is_relative_to(_ASSETS_DIR) or not candidate.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(candidate)
 
     async def _status(self, _request: web.Request) -> web.Response:
         online = self.gateway.connected_self_ids

@@ -60,7 +60,11 @@ class GroupSession:
         self.last_bot_reply_at: float | None = None
         self.consecutive_peer_bot_turns = 0
         self._normalizer = MessageNormalizer(
-            profile.bot_id, profile.self_id, self.alias_table, bot_name=profile.nickname
+            profile.bot_id,
+            profile.self_id,
+            self.alias_table,
+            bot_name=profile.nickname,
+            bot_names=profile.trigger_names,
         )
         self._pending: _PendingTrigger | None = None
         self._timer: TimerHandle | None = None

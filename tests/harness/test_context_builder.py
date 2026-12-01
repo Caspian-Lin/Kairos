@@ -2,10 +2,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from kairos.config import BotProfile
+from kairos.config import BotProfile, ReplySplitConfig
 from kairos.harness.compactor import estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, format_relative_time
-from kairos.harness.postprocess import process_llm_output
+from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
 from kairos.models import (
     ActionType,
     ContextSummary,
@@ -436,3 +436,22 @@ def test_reminder_and_structure_remain_bounded_by_token_budget(profile: BotProfi
     assert request[-1].content.endswith("</system-reminder>")
     assert profile.instruction_reminder not in request[-1].content
     assert "<system-reminder>" not in messages[0].content
+
+
+def test_split_reply_bubbles_handles_delimiters_paragraphs_code_and_caps() -> None:
+    assert split_reply_bubbles("  ") == []
+    assert split_reply_bubbles("第一句 || 第二句 || ") == ["第一句", "第二句"]
+    assert split_reply_bubbles("第一段\n\n第二段") == ["第一段", "第二段"]
+    assert split_reply_bubbles("第一段\n\n第二段", split_paragraphs=False) == ["第一段\n\n第二段"]
+    code = "看看这个：\n\n```python\na = 1\n\nb = 2\n```"
+    assert split_reply_bubbles(code) == [code]
+    assert split_reply_bubbles("1 || 2 || 3 || 4", max_bubbles=3) == ["1", "2", "3\n4"]
+
+
+def test_context_includes_split_hint_only_when_reply_split_enabled(profile: BotProfile) -> None:
+    disabled = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
+    assert "||" not in disabled[0].content
+
+    profile.reply_split = ReplySplitConfig(enabled=True)
+    enabled = ContextBuilder.build_messages(profile, [_message(1, "你好", 1)], [], now=NOW)
+    assert "用 || 分隔" in enabled[0].content

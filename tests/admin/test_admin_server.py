@@ -64,8 +64,17 @@ async def test_loopback_auth_and_cross_origin_controls(admin) -> None:
     server, url, _ = admin
     async with ClientSession() as client:
         async with client.get(url) as response:
-            assert response.status == 200 and "Kairos 管理台" in await response.text()
+            html = await response.text()
+            assert response.status == 200 and "Kairos 管理台" in html
             assert response.headers["X-Content-Type-Options"] == "nosniff"
+            assert "/assets/" in html
+        assets_dir = Path("src/kairos/admin/static/assets")
+        js_asset = next(assets_dir.glob("*.js"))
+        async with client.get(f"{url}/assets/{js_asset.name}") as response:
+            assert response.status == 200
+            assert "immutable" in response.headers["Cache-Control"]
+        async with client.get(f"{url}/assets/..%2Findex.html") as response:
+            assert response.status == 404
         async with client.get(f"{url}/api/status?access_token={_TOKEN}") as response:
             assert response.status == 401
         async with client.get(f"{url}/api/status", headers=_AUTH) as response:

@@ -23,6 +23,7 @@ from kairos.config import (
     LLMModelConfig,
     MemoryConfig,
     RateLimitConfig,
+    ReplySplitConfig,
     StaleCheckConfig,
     _expand_env,
 )
@@ -32,6 +33,8 @@ _BOT_ID = re.compile(r"[0-9]+")
 _MAX_BYTES = 1024 * 1024
 _PUBLIC_FIELDS = (
     "nickname",
+    "trigger_names",
+    "poke_reply",
     "profile_type",
     "prompt_style",
     "persona_prompt",
@@ -47,6 +50,7 @@ _SECTIONS: dict[str, type[BaseModel]] = {
     "debounce": DebounceConfig,
     "rate_limit": RateLimitConfig,
     "stale_check": StaleCheckConfig,
+    "reply_split": ReplySplitConfig,
 }
 _MODEL_FIELDS = set(LLMModelConfig.model_fields) - {"api_key"}
 _COMMENT = re.compile(r"(?<!\S)#[^\r\n]*")

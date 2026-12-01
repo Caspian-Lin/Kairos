@@ -20,6 +20,7 @@ from kairos.config import (
     OneBotWSConfig,
     PostgresConfig,
     RateLimitConfig,
+    ReplySplitConfig,
 )
 from kairos.gateway.onebot_ws import OneBotSendError, OneBotWSGateway
 from kairos.harness.tool_registry import ToolRegistry
@@ -806,6 +807,16 @@ async def test_dynamic_tool_gating_and_trace_request_context(make_case, requeste
     assert trace.request_context is not None
     assert trace.request_context["attached_tools"] == ([tool.model_dump()] if requested else [])
     assert trace.request_context["turns"][0]["role"] == "user"
+    by_stage = {step.stage: step.detail for step in trace.steps}
+    assert by_stage["L0_ingest"]["msg_id"] == "10"
+    assert by_stage["L1a_rule_gate"]["allowed"] is True
+    assert by_stage["L1a_rule_gate"]["energy"] == 100.0
+    assert by_stage["L1b_model_gate"]["model_slot"] == "gate"
+    assert isinstance(by_stage["L2_context_build"]["estimated_usage"], int)
+    assert by_stage["main_llm"]["raw_output_preview"] == _REPLY
+    assert by_stage["postprocess"]["max_similarity"] == 0.0
+    assert by_stage["L3_stale_check"]["delta"] == 0
+    assert by_stage["dispatch"]["sent_preview"] == _REPLY
 
 
 @pytest.mark.parametrize("mode", ["filtered", "silent", "react", "error"])
@@ -905,3 +916,59 @@ async def test_three_compaction_failures_reset_the_runtime_context(make_case) ->
     assert audit.final_reply == _REPLY
     assert "新对话" in audit.context_snapshot[-1]["content"]
     assert all("旧对话" not in turn["content"] for turn in audit.context_snapshot)
+
+
+async def test_reply_split_sends_multiple_bubbles_and_quotes_only_first(make_case) -> None:
+    profile = _gated_profile()
+    profile.reply_split = ReplySplitConfig(
+        enabled=True, min_delay_seconds=0.0, max_delay_seconds=0.0
+    )
+    case = make_case([profile])
+    inference_started = asyncio.Event()
+    release_inference = asyncio.Event()
+
+    async def reply(model_key: str, *_args: object, **_kwargs: object) -> LLMResult:
+        if model_key == "gate":
+            return _result('{"action":"pass","candidate_target":"10"}')
+        inference_started.set()
+        await release_inference.wait()
+        return _result("第一句 || 第二句")
+
+    case.llm.chat_completion.side_effect = reply
+    await case.manager.handle_group_event(_event("10"))
+    await asyncio.wait_for(inference_started.wait(), timeout=2)
+    for idx in range(2):
+        await case.manager.handle_group_event(_event(f"extra-{idx}", sender=100 + idx))
+    release_inference.set()
+    audit = await case.next_audit()
+    await case.manager.shutdown()
+
+    assert audit.stale_action == "SEND_WITH_REPLY"
+    assert audit.final_reply == "第一句 || 第二句"
+    assert case.sender.send_group_msg.await_args_list == [
+        ((1, _GROUP, "第一句"), {"reply_to_msg_id": "10"}),
+        ((1, _GROUP, "第二句"), {"reply_to_msg_id": None}),
+    ]
+    session = case.manager.runtimes[1].sessions[_GROUP]
+    assert session.energy == 75
+    assert [m.content for m in session.buffer if m.is_bot] == ["第一句", "第二句"]
+    saved_bot_msgs = [call.args[0].content for call in case.store.save_message.await_args_list if call.args[0].is_bot]
+    assert saved_bot_msgs == ["第一句", "第二句"]
+    (trace,) = case.traces.list_recent(limit=1)
+    dispatch = next(step for step in trace.steps if step.stage == "dispatch")
+    assert dispatch.detail["sent_bubbles"] == 2
+    assert dispatch.detail["message_ids"] == ["1001", "1002"]
+
+
+@pytest.mark.parametrize(("poke_reply", "expected"), [("", None), ("？", "？")])
+async def test_configurable_poke_reply(make_case, poke_reply: str, expected: str | None) -> None:
+    profile = _profile()
+    profile.poke_reply = poke_reply
+    case = make_case([profile])
+    await case.manager.handle_group_poke(1, _GROUP)
+    if expected is None:
+        case.sender.send_group_msg.assert_not_awaited()
+    else:
+        case.sender.send_group_msg.assert_awaited_once_with(
+            1, _GROUP, expected, reply_to_msg_id=None
+        )
