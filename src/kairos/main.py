@@ -27,6 +27,7 @@ from kairos.config import (
 )
 from kairos.gateway.onebot_ws import OneBotWSGateway
 from kairos.harness.compactor import DefaultContextCompactor
+from kairos.harness.emoji_catalog import EmojiCatalogManager
 from kairos.harness.gate import ModelGate
 from kairos.harness.tool_registry import ToolRegistry
 from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
@@ -37,7 +38,7 @@ from kairos.memory.provider import PgMemoryProvider
 from kairos.models import (
     ChatMessage,
     ContextOperationResult,
-    ContextSummary,
+    EmojiLikeNoticeEvent,
     LLMResult,
     NormalizedMessage,
     RawGroupEvent,
@@ -124,6 +125,7 @@ class MultiBotManager:
         bot_llm_clients: Mapping[str, LLMClient] | None = None,
         summary_store: SummaryStore | None = None,
         memory_store: MemoryStore | None = None,
+        adaptive_store: PgStore | None = None,
         tool_registry: ToolRegistryProtocol | None = None,
         trace_store: PipelineTraceStore | None = None,
         tool_sandbox: ToolSandboxProtocol | None = None,
@@ -138,6 +140,11 @@ class MultiBotManager:
         self._audit_logger = audit_logger
         self._summary_store = summary_store
         self._memory_store = memory_store
+        self._adaptive_store = (
+            adaptive_store
+            if adaptive_store is not None
+            else (memory_store if isinstance(memory_store, PgStore) else None)
+        )
         self._inspiration_store = inspiration_store
         self._activity_http_client = activity_http_client
         self._image_activity = (
@@ -188,7 +195,6 @@ class MultiBotManager:
         workers = {
             bot_id: slow_llm_clients.get(bot_id, client) for bot_id, client in clients.items()
         }
-        background_profiles = [profile for profile in profiles if profile.preset is None]
         providers = {
             profile.bot_id: PgMemoryProvider(
                 self._memory_store,
@@ -196,35 +202,27 @@ class MultiBotManager:
                 max_impressions_recalled=profile.memory.max_impressions_recalled,
                 max_notes_recalled=profile.memory.max_notes_recalled,
                 max_persisted_summaries=profile.compaction.max_persisted_summaries,
+                adaptive_store=self._adaptive_store,
+                memory_config=profile.memory,
             )
-            for profile in background_profiles
+            for profile in profiles
             if profile.memory.enabled
         }
         runtimes: dict[int, BotRuntime] = {}
-        self_ids = {profile.bot_id: profile.self_id for profile in profiles}
-
-        def reset_context(
-            bot_id: str,
-            group_id: int,
-            batch: Sequence[NormalizedMessage],
-        ) -> ContextSummary | None:
-            runtime = runtimes.get(self_ids[bot_id])
-            return runtime.reset_group_context(group_id, batch) if runtime is not None else None
-
         worker = None
-        if providers or any(
-            p.compaction.enabled or p.workspace.enabled or p.activity.enabled
-            for p in background_profiles
+        if (
+            providers
+            or self._summary_store is not None
+            or any(p.workspace.enabled or p.activity.enabled for p in profiles)
         ):
-            worker_llm = _WorkerLLM(workers)
             worker = AsyncMemoryWorker(
-                _BotMemoryProviders(providers),
-                self._memory_store,
-                self._summary_store,
-                DefaultContextCompactor(worker_llm),
-                worker_llm,
-                on_context_reset=reset_context,
+                provider=_BotMemoryProviders(providers),
+                memory_store=self._memory_store,
+                summary_store=self._summary_store,
+                llm=_WorkerLLM(workers) if self._adaptive_store is not None else None,
                 inspiration_store=self._inspiration_store,
+                adaptive_store=self._adaptive_store,
+                adaptive_providers=providers,
             )
         for profile in profiles:
             workspace = (
@@ -233,7 +231,7 @@ class MultiBotManager:
                 else None
             )
             activities: list[ActivityPlugin] = []
-            if workspace is not None and profile.preset is None:
+            if workspace is not None:
                 if profile.activity.enabled and self._activity_http_client is not None:
                     activities.append(
                         TwitterRssActivity(self._activity_http_client, workers[profile.bot_id])
@@ -249,7 +247,12 @@ class MultiBotManager:
                 self._sender,
                 self._audit_logger,
                 gate_hook=ModelGate(clients[profile.bot_id]) if profile.gate.enabled else None,
-                memory_worker=worker if profile.preset is None else None,
+                memory_worker=worker,
+                emoji_catalog=EmojiCatalogManager(
+                    profile.bot_id,
+                    profile.emoji_catalog,
+                    self._adaptive_store,
+                ),
                 summary_store=self._summary_store,
                 compactor=DefaultContextCompactor(
                     workers[profile.bot_id],
@@ -320,8 +323,6 @@ class MultiBotManager:
                     settings.setdefault("image_gen", {})["api_key"] = profile.image_gen.api_key
                 checked.append(BotProfile.model_validate(settings))
             for profile in checked:
-                if profile.gate.enabled and profile.gate_model_key is None:
-                    raise ValueError("gate.enabled requires gate_model_key")
                 if profile.llm and any(
                     key is not None and key not in profile.llm
                     for key in (
@@ -363,6 +364,11 @@ class MultiBotManager:
         await self._available.wait()
         if (runtime := self.runtimes.get(event.self_id)) is not None:
             await runtime.handle_group_event(event)
+
+    async def handle_emoji_like_notice(self, event: EmojiLikeNoticeEvent) -> None:
+        await self._available.wait()
+        if event.self_id is not None and (runtime := self.runtimes.get(event.self_id)) is not None:
+            await runtime.handle_emoji_like_notice(event)
 
     async def handle_bot_online(self, self_id: int) -> None:
         await self._available.wait()
@@ -487,8 +493,11 @@ async def run(
         gateway.on_group_event = manager.handle_group_event
         gateway.on_bot_online = manager.handle_bot_online
         gateway.on_group_poke = manager.handle_group_poke
+        gateway.on_emoji_like_notice = manager.handle_emoji_like_notice
         resources.push_async_callback(gateway.stop)
         await gateway.start()
+        for runtime in manager.runtimes.values():
+            runtime.start_background()
 
         if config.admin_ui.enabled and log_buffer is not None and trace_store is not None:
             logs, traces = log_buffer, trace_store
