@@ -222,6 +222,7 @@ class MultiBotManager:
                 inspiration_store=self._inspiration_store,
                 adaptive_store=self._adaptive_store,
                 adaptive_providers=providers,
+                trace_store=self.trace_store,
             )
         for profile in profiles:
             workspace = (

@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 import structlog
@@ -293,9 +294,9 @@ class GroupSession:
             replay_ids = {message.msg_id for message in replay}
             for message in scoped:
                 if message.msg_id not in replay_ids:
-                    if message.is_bot:
+                    if message.is_bot and message.event_kind == "message":
                         self.bot_msg_ids.append(message.msg_id)
-                    else:
+                    elif not message.is_bot:
                         self.alias_table.restore_alias(message.sender_qq, message.sender_alias)
         for message in replay:
             if not message.is_bot:
@@ -423,6 +424,8 @@ class GroupSession:
         content: str,
         created_at: datetime,
         reply_to_msg_id: str | None = None,
+        *,
+        event_kind: Literal["message", "reaction"] = "message",
     ) -> NormalizedMessage:
         message = NormalizedMessage(
             bot_id=self.profile.bot_id,
@@ -439,9 +442,11 @@ class GroupSession:
             is_peer_bot=False,
             created_at=created_at,
             latest_at=created_at,
+            event_kind=event_kind,
         )
         self._append_message(message)
-        self.last_bot_reply_at = monotonic()
+        if event_kind == "message":
+            self.last_bot_reply_at = monotonic()
         return message
 
     def evaluate_l1a_gate(
@@ -515,11 +520,13 @@ class GroupSession:
 
     def _append_message(self, incoming: NormalizedMessage) -> None:
         self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
-        if self.thread_tracker is not None:
-            self.thread_tracker.observe(incoming)
         self.buffer.append(incoming)
         if self._arrivals_during_reset is not None:
             self._arrivals_during_reset += 1
+        if incoming.event_kind == "reaction":
+            return
+        if self.thread_tracker is not None:
+            self.thread_tracker.observe(incoming)
         if incoming.is_bot:
             self.bot_msg_ids.append(incoming.msg_id)
         self.seq += 1

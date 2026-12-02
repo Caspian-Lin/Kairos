@@ -9,13 +9,8 @@ interface PipelineFlowchartProps {
   onSelectStage: (stage: string) => void;
 }
 
-const REPLY_STAGES: StageKey[] = [
-  "L2_context_build",
-  "main_llm",
-  "postprocess",
-  "L3_stale_check",
-  "dispatch",
-];
+const REPLY_STAGES: StageKey[] = ["L2_context_build", "main_llm", "postprocess"];
+const SEND_STAGES: StageKey[] = ["L3_stale_check", "dispatch", "archive"];
 
 function StatusIcon({ status }: { status: PipelineStep["status"] }) {
   if (status === "ok") return <CheckCircle2 size={14} color="var(--ok-ink)" />;
@@ -37,11 +32,18 @@ export function PipelineFlowchart({
   const forced = trigger?.forced_reply === true;
   const consideredByGate = trigger?.next_step === "L1b_model_gate";
   const tookReaction = reaction !== undefined && reaction.status !== "skipped";
+  const special = trace?.event_type !== undefined && trace.event_type !== "message";
   const totalMs = Math.max(1, trace?.total_latency_ms ?? 0);
+  let legacyOffset = 0;
+  const intervals = (trace?.steps ?? []).filter((step) => step.status !== "skipped").map((step) => {
+    const offset = step.offset_ms ?? legacyOffset;
+    legacyOffset = offset + step.latency_ms;
+    return { step, offset };
+  }).filter(({ step }) => step.latency_ms > 0);
 
-  const renderNode = (stageKey: StageKey) => {
+  const renderNode = (stageKey: string) => {
     const step = stepMap.get(stageKey);
-    const meta = STAGE_META[stageKey];
+    const meta = STAGE_META[stageKey] ?? { code: stageKey, title: stageKey, subtitle: "" };
     const verdict = step ? summarizeStep(step) : meta.subtitle;
     const content = (
       <>
@@ -72,7 +74,7 @@ export function PipelineFlowchart({
     ) : <div className="flow-node">{content}</div>;
   };
 
-  const renderChain = (stages: StageKey[]) => (
+  const renderChain = (stages: string[]) => (
     <div className="flow-chain">
       {stages.map((stageKey, index) => {
         const step = stepMap.get(stageKey);
@@ -97,7 +99,7 @@ export function PipelineFlowchart({
 
   return (
     <section className="flowchart-wrap" aria-label="消息处理流程">
-      <h2>消息处理流程</h2>
+      <h2>{special ? "后台事件流程" : "消息处理流程"}</h2>
       {trace && (
         <div className="flowchart-legend" aria-label="执行状态图例">
           <span className="legend-item"><span className="legend-swatch ok" />已执行</span>
@@ -107,15 +109,20 @@ export function PipelineFlowchart({
         </div>
       )}
 
-      <div className="flow-rows">
-        {renderChain(["L0_ingest", "L1a_rule_gate"])}
+      {special && trace ? (
+        <div className="flow-band">{renderChain(trace.steps.map((step) => step.stage))}</div>
+      ) : <div className="flow-rows">
+        {renderChain(["onebot_event", "L0_ingest", "L0_coalesce", "L1a_rule_gate"])}
+
+        <div className="flow-band">
+          <div className="flow-band-label"><h3>统一 M1 工作台与共享上下文</h3></div>
+          {renderChain(["hot_memory_and_tools", "shared_context"])}
+        </div>
 
         {historical ? (
           <div className="flow-band">
             <div className="flow-band-label"><h3>历史记录中的判断阶段</h3></div>
-            {renderChain(stepMap.has("hot_memory_and_tools")
-              ? ["L1b_model_gate", "hot_memory_and_tools"]
-              : ["L1b_model_gate"])}
+            {renderChain(["L1b_model_gate"])}
           </div>
         ) : (
           <div className="flow-routes">
@@ -153,10 +160,14 @@ export function PipelineFlowchart({
         )}
 
         <div className="flow-band">
-          <div className="flow-band-label"><h3>生成与发送</h3></div>
+          <div className="flow-band-label"><h3>生成与后处理</h3></div>
           {renderChain(REPLY_STAGES)}
         </div>
-      </div>
+        <div className="flow-band">
+          <div className="flow-band-label"><h3>发送与归档</h3></div>
+          {renderChain(SEND_STAGES)}
+        </div>
+      </div>}
 
       {trace && (
         <div>
@@ -164,10 +175,11 @@ export function PipelineFlowchart({
             <span>各阶段耗时</span>
             <span className="mono">总计 {formatMs(trace.total_latency_ms)}</span>
           </div>
-          <div className="waterfall-bar" role="group" aria-label="阶段耗时分布">
-            {trace.steps.map((step) => {
-              if (step.status === "skipped" || step.latency_ms <= 0) return null;
-              const widthPct = Math.max(1.5, (step.latency_ms / totalMs) * 100);
+          <div className="waterfall-bar" role="group" aria-label="阶段耗时分布"
+            data-archive={intervals.some(({ step }) => step.stage === "archive")}>
+            {intervals.map(({ step, offset }) => {
+              const startPct = Math.min(99.5, (offset / totalMs) * 100);
+              const widthPct = Math.min(100 - startPct, (step.latency_ms / totalMs) * 100);
               const meta = STAGE_META[step.stage];
               const label = meta ? `${meta.code} ${meta.title}` : step.stage;
               return (
@@ -176,9 +188,10 @@ export function PipelineFlowchart({
                   type="button"
                   className="waterfall-seg"
                   data-status={step.status}
+                  data-archive={step.stage === "archive"}
                   data-selected={selectedStage === step.stage}
-                  style={{ width: `${widthPct}%` }}
-                  title={`${label} · ${formatMs(step.latency_ms)}`}
+                  style={{ left: `${startPct}%`, width: `${widthPct}%` }}
+                  title={`${label} · +${formatMs(offset)} · 耗时 ${formatMs(step.latency_ms)}`}
                   aria-label={`${label}耗时 ${formatMs(step.latency_ms)}`}
                   onClick={() => onSelectStage(step.stage)}
                 />

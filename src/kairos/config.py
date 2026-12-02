@@ -79,6 +79,7 @@ class LLMModelConfig(_ConfigModel):
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
     thinking_level: LLMThinkingLevel | None = None
+    stream: bool | None = None
 
     @property
     def request_format(self) -> LLMAPIFormat:

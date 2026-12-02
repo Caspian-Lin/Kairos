@@ -452,12 +452,12 @@ async def test_e2e_gate_and_fsm_branches(
         case.providers.plan(
             "gate",
             '{"speak":false,"react_intents":[],"reason":"闲聊"}',
-            '{"speak":false,"react_intents":[{"target_msg_id":"m103","mood":"赞"}],"reason":"画完了"}',
+            '{"speak":false,"react_intents":[{"target_msg_id":"#3","mood":"赞"}],"reason":"画完了"}',
             '{"speak":true,"react_intents":[],"reason":"可以回应"}',
             '{"speak":true,"react_intents":[],"reason":"接得上"}',
         )
         case.providers.plan(
-            "reaction", '{"reactions":[{"target_msg_id":"m103","emoji_id":"76","emoji_type":"1"}]}'
+            "reaction", '{"reactions":[{"target_msg_id":"#3","emoji_id":"76","emoji_type":"1"}]}'
         )
         case.providers.plan("chat", "<|act:silent|>", "那条小巷挺好看", "我有空就去")
         await case.message(102, "纯水群")
@@ -675,12 +675,18 @@ async def test_e2e_admin_manual_compact_reset_and_decision_logs(
         assert compact["summary_preview"] == "群友把青柠记在了笔记里"
         [saved] = await store.load_recent_summaries(bot_id, _GROUP, limit=1)
         assert saved.summary_text == compact["summary_preview"]
+        [epoch_trace] = await case.json("/api/traces?event_type=epoch")
+        assert epoch_trace["outcome"] == "COMPACTED"
+        epoch_detail = await case.json(f"/api/traces/{epoch_trace['trace_id']}")
+        assert any(call["stage"] == "epoch_compact" for call in epoch_detail["operations"])
 
         reset = await case.json(f"{ctx}/reset", method="POST", json={"clear_hot_memory": True})
         assert reset["status"] == "succeeded" and reset["cleared_messages"] >= 1
         assert reset["context_generation"] > compact["context_generation"]
         [marker] = await store.load_recent_summaries(bot_id, _GROUP, limit=1)
         assert marker.summary_text == "" and marker.token_estimate == 0
+        [reset_trace] = await case.json("/api/traces?event_type=reset")
+        assert reset_trace["outcome"] == "CONTEXT_RESET"
         assert any(
             "重置前的青柠笔记" in msg.content
             for msg in await store.load_recent_messages(bot_id, _GROUP)
@@ -706,17 +712,26 @@ async def test_e2e_admin_manual_compact_reset_and_decision_logs(
         assert trace["trace_id"] == decision["trace_id"]
         assert trace["outcome"] == decision["outcome"] == "SEND_DIRECT"
         assert [step["stage"] for step in trace["steps"]] == [
+            "onebot_event",
             "L0_ingest",
+            "L0_coalesce",
             "L1a_rule_gate",
+            "hot_memory_and_tools",
+            "shared_context",
             "L1b_model_gate",
             "L1c_reaction",
-            "hot_memory_and_tools",
             "L2_context_build",
             "main_llm",
             "postprocess",
             "L3_stale_check",
             "dispatch",
+            "archive",
         ]
+        by_kind = {op["kind"]: op for op in trace["operations"]}
+        assert "ack" in by_kind["onebot"]["marks"]
+        assert {"write_started", "finished"} <= by_kind["postgres"]["marks"].keys()
+        assert "response_headers" in by_kind["llm"]["attempts"][0]["marks"]
+        assert "operations" not in (await cold.json("/api/traces"))[0]
 
 
 async def test_e2e_reply_split_trigger_names_and_poke(
@@ -796,8 +811,8 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
                 {
                     "speak": True,
                     "react_intents": [
-                        {"target_msg_id": "m701", "mood": "点赞"},
-                        {"target_msg_id": "m701", "mood": "喜欢"},
+                        {"target_msg_id": "#1", "mood": "点赞"},
+                        {"target_msg_id": "#1", "mood": "喜欢"},
                     ],
                     "reason": "门控模型的自由文本理由",
                 },
@@ -806,8 +821,8 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
         )
         case.providers.plan(
             "reaction",
-            '{"reactions":[{"target_msg_id":"m701","emoji_id":"76","emoji_type":"1"},'
-            '{"target_msg_id":"m701","emoji_id":"66","emoji_type":"1"}]}',
+            '{"reactions":[{"target_msg_id":"#1","emoji_id":"76","emoji_type":"1"},'
+            '{"target_msg_id":"#1","emoji_id":"66","emoji_type":"1"}]}',
         )
         case.providers.plan("chat", "刚看到这张图\n颜色处理得真好")
         await case.message(701, "今天画了雨里的街道")
@@ -836,26 +851,40 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
             "reaction",
             "chat",
         ]
-        assert gate["messages"][:-1] == main["messages"][:-1]
+        assert gate["messages"][:-1] == main["messages"][:-3]
         gate_prefix = gate["messages"][-1]["content"].split("<system-reminder>", 1)[0]
         main_prefix = main["messages"][-1]["content"].split("<system-reminder>", 1)[0]
         assert gate_prefix.encode() == main_prefix.encode()
         assert "门控模型的自由文本理由" not in repr(main["messages"])
-        assert "L1-c 表情回执" in main["messages"][-1]["content"]
+        assert "表情回执" not in main["messages"][-1]["content"]
+        assert [turn["role"] for turn in main["messages"][-3:-1]] == ["assistant", "assistant"]
         for receipt in receipts:
             assert any(receipt["preview"] in message["content"] for message in main["messages"])
         case.providers.plan(
             "gate",
-            '{"speak":false,"react_intents":[{"target_msg_id":"702","mood":"赞"}],"reason":"贴表情回应"}',
+            '{"speak":false,"react_intents":[{"target_msg_id":"#4","mood":"赞"}],"reason":"贴表情回应"}',
         )
         case.providers.plan(
-            "reaction", '{"reactions":[{"target_msg_id":"702","emoji_id":"76","emoji_type":"1"}]}'
+            "reaction", '{"reactions":[{"target_msg_id":"#4","emoji_id":"76","emoji_type":"1"}]}'
         )
         await case.wait_saved(second.msg_id)
         await case.message(702, f"[CQ:reply,id={second.msg_id}]改好了")
         assert (await case.peer.next_reaction())["params"]["message_id"] == "702"
         assert (await case.decision(702))["outcome"] == "GATE_REACT"
         assert "is_reply_to_bot=true" in case.providers.requests[-2]["messages"][-1]["content"]
+        model_calls = {op["stage"]: op for op in trace["operations"] if op["kind"] == "llm"}
+        gate_call, mapper_call, main_call = (
+            model_calls[key] for key in ("L1b_model_gate", "L1c_reaction", "main_llm")
+        )
+        assert gate_call["request_context"]["zones"]
+        assert "门控模型的自由文本理由" in gate_call["output"]
+        mapper_input = json.loads(mapper_call["request_context"]["turns"][-1]["content"])
+        assert {entry["target_msg_id"] for entry in mapper_input["react_intents"]} == {"#1"}
+        assert len(json.loads(mapper_call["output"])["reactions"]) == 2
+        assert {"emoji_id", "source"} <= steps["L1c_reaction"]["detail"]["candidate_emojis"][
+            0
+        ].keys()
+        assert "刚看到这张图" in main_call["output"]
         assert [request["model"] for request in case.providers.requests[-2:]] == [
             "gate",
             "reaction",

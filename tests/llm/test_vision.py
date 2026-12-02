@@ -65,7 +65,7 @@ async def test_qq_image_reaches_vision_model_as_resized_first_frame(
     assert followup is not None
     combined, merged = coalesce_message([message], followup)
     assert merged and combined.images == message.images
-    turns = ContextBuilder.build_messages(profile, [combined], [], now)
+    turns = ContextBuilder.prepare(profile, [combined], now).build_messages(profile, now=now)
     requested = []
 
     def complete(request: httpx.Request) -> httpx.Response:
@@ -102,7 +102,12 @@ async def test_qq_image_reaches_vision_model_as_resized_first_frame(
             image_data = parts[-1]["image_url"]["url"].removeprefix("data:image/jpeg;base64,")
             response = {"choices": [{"message": {"content": "红色"}}]}
 
-        assert "这是什么颜色" in parts[0]["text"] and "m30" in parts[-2]["text"]
+        assert (
+            "这是什么颜色" in body["contents"][-2]["parts"][0]["text"]
+            if api_format == "gemini_generate_content"
+            else "这是什么颜色" in repr(body)
+        )
+        assert parts[-2]["text"] == "群消息 #1 的图片"
         with Image.open(BytesIO(base64.b64decode(image_data))) as image:
             assert image.format == "JPEG" and image.size == (768, 384)
             assert image.getpixel((0, 0)) == (254, 0, 0)

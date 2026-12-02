@@ -508,9 +508,10 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     case = make_case([_gated_profile()])
     case.store.load_recent_messages.return_value = [_history("9", 43, "U1", "另一条")]
     valid = target in {"9", "10"}
+    reference = {"9": "#1", "10": "#2", "999": "#99"}.get(target)
     case.llm.chat_completion.side_effect = [
-        _gate_plan(False, target),
-        *([_gate_mapping(target)] if valid else []),
+        _gate_plan(False, reference),
+        *([_gate_mapping(reference)] if valid else []),
     ]
     await case.manager.handle_group_event(_event("10"))
     audit = await case.next_audit()
@@ -528,8 +529,14 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     else:
         case.sender.set_msg_emoji_like.assert_not_awaited()
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert [message.msg_id for message in session.buffer] == ["9", "10"]
-    assert [call.args[0].msg_id for call in case.store.save_message.await_args_list] == ["10"]
+    assert [message.msg_id for message in session.buffer if message.event_kind == "message"] == [
+        "9",
+        "10",
+    ]
+    written = [call.args[0] for call in case.store.save_message.await_args_list]
+    assert [message.event_kind for message in written] == (
+        ["message", "reaction"] if valid else ["message"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -537,8 +544,8 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     [
         (_REPLY, "reply", "SEND_DIRECT", None),
         ("<|act:silent|>", "silent", "VETOED", None),
-        ("<|act:react:m10:76|>", "react", "MAIN_REACT", "10"),
-        ("<|act:react:m999:76|>", "react", "MAIN_REACT_INVALID", "999"),
+        ("<|act:react:#1:76|>", "react", "MAIN_REACT", "10"),
+        ("<|act:react:#999:76|>", "react", "MAIN_REACT_INVALID", None),
     ],
 )
 async def test_gate_pass_keeps_the_main_models_action_choice(
@@ -560,10 +567,12 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")
-    ids = [call.args[0].msg_id for call in case.store.save_message.await_args_list]
+    messages = [call.args[0] for call in case.store.save_message.await_args_list]
+    ids = [message.msg_id for message in messages if message.event_kind == "message"]
     assert ids == (["10", "1001"] if action == "reply" else ["10"])
     if outcome == "MAIN_REACT":
         case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76")
+        assert messages[-1].event_kind == "reaction" and messages[-1].reply_to_msg_id == "10"
     else:
         case.sender.set_msg_emoji_like.assert_not_awaited()
 
@@ -572,13 +581,13 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     ("responses", "expected_outcome"),
     [
         (
-            [_gate_plan(False, "10"), _gate_mapping("10")],
+            [_gate_plan(False, "#1"), _gate_mapping("#1")],
             "GATE_REACT_FAILED",
         ),
         (
             [
                 _gate_plan(),
-                _result("<|act:react:m10:76|>"),
+                _result("<|act:react:#1:76|>"),
             ],
             "MAIN_REACT_FAILED",
         ),
@@ -1121,7 +1130,7 @@ async def test_tracing_keeps_short_circuits_and_errors(make_case, mode: str) -> 
     if mode == "silent":
         case.llm.chat_completion.return_value = _gate_plan(False)
     if mode == "react":
-        case.llm.chat_completion.side_effect = [_gate_plan(False, "10"), _gate_mapping("10")]
+        case.llm.chat_completion.side_effect = [_gate_plan(False, "#1"), _gate_mapping("#1")]
     if mode == "error":
         case.llm.chat_completion.side_effect = [_gate_plan(), OSError("offline")]
     await case.manager.handle_group_event(_event("10"))

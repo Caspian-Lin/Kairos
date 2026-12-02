@@ -45,6 +45,7 @@ _TEXT_OR_OTHER_MODELS = (
 class PreparedImage:
     msg_id: str
     data: str = field(repr=False)
+    reference: str | None = None
 
 
 def supports_vision(config: LLMModelConfig) -> bool:
@@ -93,7 +94,7 @@ async def prepare_images(
     turns: dict[int, list[PreparedImage]] = {}
     for index, image in selected:
         if data := by_url[image.url]:
-            turns.setdefault(index, []).append(PreparedImage(image.msg_id, data))
+            turns.setdefault(index, []).append(PreparedImage(image.msg_id, data, image.reference))
     return turns
 
 

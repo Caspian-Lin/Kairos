@@ -24,19 +24,37 @@ export const OUTCOME_LABELS: Record<string, string> = {
   FSM_SLEEPING: "作息休眠拦截",
   TOOL_REQUESTED: "工具请求中断",
   CONTEXT_RESET: "上下文已重置",
+  COMPACTED: "压缩完成",
+  COMPACTION_SKIPPED: "未更新上下文",
+  BACKGROUND_COMPLETED: "后台任务完成",
+  BACKGROUND_SKIPPED: "后台任务无更新",
+  THINK: "后台联想",
+  NOTE: "M1 便签",
   ERROR: "执行异常",
   CANCELLED: "已取消",
+};
+
+export const EVENT_LABELS: Record<string, string> = {
+  message: "群消息", epoch: "Epoch 压缩", reset: "M0 重置",
+  l4a: "L4-a 事实提取", l4b: "L4-b 效用归因", l4c: "L4-c 联想",
+  l4d: "L4-d 做梦整理", note: "M1 便签",
 };
 
 export const STAGE_META: Record<
   string,
   { code: string; title: string; subtitle: string; band: 1 | 2 }
 > = {
+  onebot_event: {
+    code: "OneBot", title: "群事件到达", subtitle: "反向 WebSocket 接收群消息", band: 1,
+  },
   L0_ingest: {
     code: "L0",
-    title: "规范化与聚合",
-    subtitle: "映射发言人短 ID，写入 M0，按动态窗口合并",
+    title: "规范化与入库",
+    subtitle: "映射发言人短 ID，写入 M0，提交 PostgreSQL",
     band: 1,
+  },
+  L0_coalesce: {
+    code: "L0", title: "动态合并窗口", subtitle: "按优先级、静默间隔和消息速率合批", band: 1,
   },
   L1a_rule_gate: {
     code: "L1-a",
@@ -61,6 +79,9 @@ export const STAGE_META: Record<
     title: "读取热记忆",
     subtitle: "读取统一 M1 工作台和工具",
     band: 1,
+  },
+  shared_context: {
+    code: "KV", title: "共享上下文", subtitle: "准备 L1-b 与 L2 的对话前缀", band: 1,
   },
   L2_context_build: {
     code: "L2",
@@ -88,10 +109,25 @@ export const STAGE_META: Record<
   },
   dispatch: {
     code: "Send",
-    title: "动作派发与留档",
+    title: "OneBot 动作派发",
     subtitle: "短句分段发送，逐条记录 OneBot 回执",
     band: 2,
   },
+  archive: {
+    code: "PG", title: "归档与审计", subtitle: "保存已发送消息和决策记录", band: 2,
+  },
+  epoch_compact: { code: "Epoch", title: "生成上下文摘要", subtitle: "整理将离开当前纪元的消息", band: 2 },
+  epoch_commit: { code: "M0", title: "写入新纪元", subtitle: "保存摘要并保留尾部消息", band: 2 },
+  epoch_watermark: { code: "M0", title: "保存重置边界", subtitle: "提交水位与热缓存变更", band: 2 },
+  note_commit: { code: "M1", title: "写入短期便签", subtitle: "更新统一 M1 工作台", band: 2 },
+  memory_register: { code: "L4-b", title: "登记待评估回复", subtitle: "关联回复和使用的记忆节点", band: 2 },
+  memory_load: { code: "PG", title: "读取记忆与证据", subtitle: "读取作用域内的必要材料", band: 2 },
+  memory_model: { code: "LLM", title: "慢脑模型", subtitle: "执行提取、归因或联想请求", band: 2 },
+  memory_search: { code: "M2", title: "查找相关记忆", subtitle: "按联想词检索记忆图谱", band: 2 },
+  memory_commit: { code: "PG", title: "提交记忆变更", subtitle: "写入数据库并更新热缓存", band: 2 },
+  dreaming_scan: { code: "定时", title: "扫描待处理群", subtitle: "读取近期记忆和提取进度", band: 2 },
+  dreaming_plan: { code: "L4-d", title: "扫尾与合并计划", subtitle: "扫尾提取，规划长期记忆更新", band: 2 },
+  dreaming_commit: { code: "PG", title: "应用与归档", subtitle: "写入做梦审计和长期记忆", band: 2 },
 };
 
 export function formatMs(ms: number | undefined | null): string {
@@ -192,6 +228,10 @@ export function summarizeStep(step: PipelineStep): string {
     return stepErrorSummary(step);
   }
   switch (step.stage) {
+    case "onebot_event":
+      return "已接收群消息";
+    case "L0_coalesce":
+      return `${d.tier ?? "默认"} · 锁等待 ${formatMs(Number(d.lock_wait_ms ?? 0))}`;
     case "L0_ingest": {
       const tags: string[] = [];
       if (d.is_at_bot) tags.push("@Bot");
@@ -246,6 +286,10 @@ export function summarizeStep(step: PipelineStep): string {
           : "";
       return [d.forced_reply ? "要求回复" : "", turns, tok].filter(Boolean).join(" · ") || "已组装";
     }
+    case "shared_context":
+      return `${d.history_messages ?? 0} 条历史`;
+    case "archive":
+      return typeof d.completed_writes === "number" ? `完成 ${d.completed_writes} 次写入` : "等待归档";
     case "main_llm": {
       if (step.status === "skipped") return "未调用";
       const model = typeof d.model === "string" ? d.model : "主模型";
@@ -282,7 +326,7 @@ export function summarizeStep(step: PipelineStep): string {
       return act;
     }
     default:
-      return step.status;
+      return step.status === "ok" ? "已执行" : step.status === "filtered" ? "无更新" : "未到达";
   }
 }
 

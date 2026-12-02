@@ -21,6 +21,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from kairos.config import OneBotWSConfig
 from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
 from kairos.telemetry.log_buffer import redact_payload
+from kairos.telemetry.operations import start_operation
 
 _log = structlog.get_logger()
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -423,9 +424,29 @@ class OneBotWSGateway:
         echo = uuid4().hex
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
         self.pending_echoes[echo] = _PendingEcho(socket, future)
+        timing = start_operation("onebot", action)
         try:
+            if timing:
+                timing.mark("request_dispatched")
             await socket.send_json({"action": action, "params": params, "echo": echo})
-            return await future
+            if timing:
+                timing.mark("request_sent")
+            response = await future
+            if timing:
+                timing.mark("ack")
+                data = response.get("data")
+                result_ok = not isinstance(data, dict) or data.get("result") is not False
+                timing.finish(
+                    "ok" if response.get("status") == "ok" and result_ok else "error",
+                    msg_id=str(data["message_id"])
+                    if isinstance(data, dict) and "message_id" in data
+                    else None,
+                )
+            return response
+        except BaseException as exc:
+            if timing:
+                timing.finish("error", error_type=type(exc).__name__)
+            raise
         finally:
             self.pending_echoes.pop(echo, None)
             if not future.done():

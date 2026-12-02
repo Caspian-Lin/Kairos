@@ -593,8 +593,8 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
         "user",
     ]
     first_turn, second_turn = [message["content"] for message in request["messages"][1:3]]
-    assert first_turn.startswith("[m21]") and "要下雨了[图片]" in first_turn
-    assert second_turn.startswith("[m22]") and "@我去散步吗？" in second_turn
+    assert first_turn.startswith("#1 ") and "要下雨了[图片]" in first_turn
+    assert second_turn.startswith("#2 ") and "@我去散步吗？" in second_turn
     assert all(
         "private-fixture.png" not in turn and "[CQ:" not in turn
         for turn in (first_turn, second_turn)
@@ -620,7 +620,7 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
         "user",
     ]
     assert messages[3]["content"].split("] ", 1)[1] == first_reply
-    assert "[m23]" in messages[4]["content"]
+    assert messages[4]["content"].startswith("#4 ")
     assert (await case.lin.next_send()).segments == _text("门口见。")
     assert (await case.store.next_audit()).bot_id == _LIN_BOT_ID
 
@@ -629,8 +629,8 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
     assert request["model"] == "chen_adai"
     assert [message["role"] for message in request["messages"]] == ["system", "user", "user"]
     assert "我是陈阿呆。" in request["messages"][0]["content"]
-    assert "[m24]" in request["messages"][1]["content"]
-    assert "[m21]" not in request["messages"][1]["content"]
+    assert request["messages"][1]["content"].startswith("#1 ")
+    assert "要下雨了" not in request["messages"][1]["content"]
     other = await case.chen.next_send()
     assert other.segments == _text("屋里很凉快。")
     assert (await case.store.next_audit()).bot_id == _CHEN_BOT_ID
@@ -658,7 +658,7 @@ async def test_stale_uses_last_burst_id_or_drops(make_replay, arrivals: int) -> 
     await case.lin.group_message(41, _text("先问一句"), timestamp=start)
     await case.lin.group_message(42, f"[CQ:at,qq={_LIN_ID}]能看见吗？", timestamp=start + 1)
     request = await case.model.next_request()
-    assert "[m41]" in request["messages"][1]["content"]
+    assert request["messages"][1]["content"].startswith("#1 ")
     ids = range(43, 43 + arrivals)
     for msg_id in ids:
         await case.lin.group_message(msg_id, _text(f"后来发言{msg_id}"), sender=_HUMAN + msg_id)
@@ -747,16 +747,16 @@ async def test_model_gate_silence_bypasses_chat_and_onebot_actions(make_replay) 
     assert case.lin._reactions.empty()
 
 
-async def test_gate_reacts_over_websocket_and_persists_only_the_action_audit(
+async def test_gate_reacts_over_websocket_and_persists_receipt_and_audit(
     make_replay,
 ) -> None:
     case = await make_replay(lin_options=_gate_options())
     case.model.plan(
         _GATE_MODEL,
-        '{"speak":false,"react_intents":[{"target_msg_id":"m101","mood":"祝贺"}],"reason":"表示祝贺"}',
+        '{"speak":false,"react_intents":[{"target_msg_id":"#1","mood":"祝贺"}],"reason":"表示祝贺"}',
     )
     case.model.plan(
-        _REACTION_MODEL, '{"reactions":[{"target_msg_id":"m101","emoji_id":"76","emoji_type":"1"}]}'
+        _REACTION_MODEL, '{"reactions":[{"target_msg_id":"#1","emoji_id":"76","emoji_type":"1"}]}'
     )
 
     await case.lin.group_message(101, _text("今晚终于吃到云吞了！"))
@@ -778,14 +778,16 @@ async def test_gate_reacts_over_websocket_and_persists_only_the_action_audit(
         "76",
     )
     assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _REACTION_MODEL]
-    assert [key[2] for key in case.store.messages] == ["101"]
-    assert [
-        message.msg_id for message in case.manager.runtimes[_LIN_ID].sessions[_GROUP].buffer
-    ] == ["101"]
+    history = list(case.manager.runtimes[_LIN_ID].sessions[_GROUP].buffer)
+    incoming, receipt = history
+    assert incoming.msg_id == "101"
+    assert receipt.event_kind == "reaction" and receipt.is_bot
+    assert receipt.reply_to_msg_id == "101"
+    assert (await case.store.written(_LIN_BOT_ID, receipt.msg_id))[0] == receipt
     await case.lin.expect_no_send()
 
 
-@pytest.mark.parametrize("answer", ["<|act:silent|>", "<|act:react:m102:66|>"])
+@pytest.mark.parametrize("answer", ["<|act:silent|>", "<|act:react:#1:66|>"])
 async def test_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer: str) -> None:
     case = await make_replay(lin_options=_gate_options(), debug=True)
     case.model.plan(_GATE_MODEL, '{"speak":true,"react_intents":[],"reason":"可以接话"}')
@@ -817,7 +819,11 @@ async def test_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer:
     assert gate[:-1] == main[:-1]
     assert "L1-b gate_reason：可以接话" in main[-1]["content"]
     await case.store.written(_LIN_BOT_ID, 102)
-    assert [key[2] for key in case.store.messages] == ["102"]
+    messages = list(case.store.messages.values())
+    assert messages[0].msg_id == "102"
+    assert [message.event_kind for message in messages] == (
+        ["message"] if answer == "<|act:silent|>" else ["message", "reaction"]
+    )
 
 
 async def test_epoch_context_is_summarized_and_restored_across_restart(

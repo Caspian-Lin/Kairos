@@ -57,6 +57,7 @@ _UNICODE_SEED = (
     ("❔", "问号", "疑问"),
     ("☕", "咖啡", "日常"),
 )
+_BUILT_IN_QQ_IDS = {code for code, _, _ in _SYSTEM_SEED}
 
 type EmojiKey = tuple[str, str]
 type IndexSource = Literal["qface", "napcat"]
@@ -251,6 +252,15 @@ class EmojiCatalogManager:
         self._candidate_keys = tuple(_key(entry) for entry in result)
         self._refresh_at = refresh_at
         return tuple(result)
+
+    def candidate_source(self, entry: EmojiCatalogEntry) -> str:
+        if (
+            entry.source == "qface"
+            and entry.emoji_type == "1"
+            and entry.emoji_id in _BUILT_IN_QQ_IDS
+        ):
+            return "built_in_qq"
+        return entry.source
 
     async def observe(self, notice: EmojiLikeNoticeEvent, *, now: datetime | None = None) -> None:
         emoji_id = _code(notice.emoji_id)
