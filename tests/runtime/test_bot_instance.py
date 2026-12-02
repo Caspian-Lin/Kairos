@@ -19,7 +19,7 @@ from kairos import main as entry_point
 from kairos.activities.twitter_rss import TwitterRssActivity
 from kairos.config import (
     BotProfile,
-    DebounceConfig,
+    CoalesceConfig,
     GlobalConfig,
     OneBotWSConfig,
     PostgresConfig,
@@ -80,7 +80,12 @@ def _profile(bot_id: str = "first", self_id: int = 1) -> BotProfile:
         persona_prompt=f"独立人设 {bot_id}",
         chat_model_key=f"{bot_id}-model",
         trigger_mode="all_with_veto",
-        debounce=DebounceConfig(normal_seconds=0, mention_seconds=0, max_wait_seconds=0),
+        coalesce=CoalesceConfig(
+            calm_quiet_seconds=0,
+            active_quiet_seconds=0,
+            burst_quiet_seconds=0,
+            fast_quiet_seconds=0,
+        ),
         rate_limit=RateLimitConfig(cooldown_seconds=0),
     )
 
@@ -212,7 +217,7 @@ async def test_reply_echo_updates_history_store_and_audit(make_case) -> None:
     assert case.llm.chat_completion.await_args.kwargs["session_id"] == (
         case.manager.runtimes[1].sessions[_GROUP].llm_session_id
     )
-    assert [message.role for message in messages] == ["system", "user"]
+    assert [message.role for message in messages] == ["system", "user", "user"]
     assert record.context_snapshot == [message.model_dump() for message in messages]
     assert (record.stale_action, record.final_reply, record.main_vetoed) == (
         "SEND_DIRECT",
@@ -222,10 +227,8 @@ async def test_reply_echo_updates_history_store_and_audit(make_case) -> None:
     assert record.latency_ms >= 0
 
 
-@pytest.mark.parametrize("mention", [False, True])
-async def test_veto_leaves_no_group_notice_outside_debug_groups(make_case, mention: bool) -> None:
+async def test_veto_leaves_no_group_notice_outside_debug_groups(make_case) -> None:
     profile = _profile()
-    profile.trigger_mode = None
     profile.nickname = "asuka"
     profile.allowed_groups = [_GROUP, _GROUP + 1]
     profile.debug_groups = [_GROUP]
@@ -233,18 +236,19 @@ async def test_veto_leaves_no_group_notice_outside_debug_groups(make_case, menti
     case.llm.chat_completion.return_value = _result("<|act:silent|>")
 
     await case.manager.handle_group_event(
-        _event("10", text="AsUkA，你觉得呢？", mention=mention, group_id=_GROUP + 1)
+        _event("10", text="AsUkA，你觉得呢？", group_id=_GROUP + 1)
     )
     assert (await case.next_audit()).main_vetoed
     case.sender.send_group_msg.assert_not_called()
     _, messages = case.llm.chat_completion.await_args.args
-    assert "仅输出 <|act:silent|>" in messages[0].content
+    assert "只输出 <|act:silent|>" in messages[-1].content
 
 
 async def test_model_error_is_reported_even_when_group_debug_is_off(make_case) -> None:
     profile = _profile()
     profile.trigger_mode = None
     profile.nickname = "asuka"
+    profile.trigger_names = ["asuka"]
     case = make_case([profile])
     case.llm.chat_completion.side_effect = LLMRequestError("private upstream diagnostic", 429)
 
@@ -289,16 +293,17 @@ async def test_concurrent_first_events_warm_up_once_and_resume_aliases(make_case
     session = case.manager.runtimes[1].sessions[_GROUP]
     assert [message.msg_id for message in session.buffer] == [
         "old-1",
+        "old-2",
         "old-own",
         "old-peer",
         "new-1",
         "new-2",
     ]
-    assert session.buffer[0].last_msg_id == "old-2"
-    assert session.buffer[2].is_peer_bot
+    assert session.buffer[0].last_msg_id == "old-1"
+    assert session.buffer[3].is_peer_bot
     assert list(session.bot_msg_ids) == ["old-own"]
-    assert session.buffer[3].sender_alias.startswith("U7:")
-    assert session.buffer[4].sender_alias.startswith("U9:")
+    assert session.buffer[4].sender_alias.startswith("U7:")
+    assert session.buffer[5].sender_alias.startswith("U9:")
     assert [call.args[0].msg_id for call in case.store.save_message.await_args_list] == [
         "new-1",
         "new-2",
@@ -325,8 +330,8 @@ async def test_bots_share_infrastructure_with_isolated_same_group_state(make_cas
         assert [message.bot_id for message in history] == [bot_id, bot_id]
         assert history[0].msg_id == event_id
         assert history[0].sender_alias.startswith("U1:")
-        system_turn, user_turn = records[bot_id].context_snapshot
-        assert system_turn["content"].startswith(f"独立人设 {bot_id}\n")
+        system_turn, user_turn, _stage = records[bot_id].context_snapshot
+        assert f"独立人设 {bot_id}" in system_turn["content"]
         assert user_turn["content"].endswith(prompt_text)
     assert {call.args[0] for call in case.sender.send_group_msg.await_args_list} == {1, 2}
 
@@ -400,11 +405,11 @@ async def test_ingress_during_inference_drives_stale_decision(
     assert record.stale_action == action
     if delta == 3:
         assert case.sender.send_group_msg.await_args_list == [
-            ((1, _GROUP, _REPLY), {"reply_to_msg_id": "last-part"}),
+            ((1, _GROUP, _REPLY), {"reply_to_msg_id": "first-part"}),
             ((1, _GROUP, "我还有个想法。"), {"reply_to_msg_id": None}),
         ]
-        assert record.final_reply == generated
-        assert session.buffer[-2].reply_to_msg_id == "last-part"
+        assert record.final_reply == f"{_REPLY}\n我还有个想法。"
+        assert session.buffer[-2].reply_to_msg_id == "first-part"
         assert session.buffer[-1].reply_to_msg_id is None
     else:
         case.sender.send_group_msg.assert_not_called()
@@ -470,67 +475,78 @@ async def test_slow_failing_audit_does_not_block_other_group_sends(make_case) ->
 def _gated_profile() -> BotProfile:
     profile = _profile()
     profile.gate.enabled = True
-    profile.gate.energy_recover_per_min = 0
     profile.gate_model_key = "gate"
+    profile.reaction_model_key = "reaction"
     return profile
 
 
-@pytest.mark.parametrize(
-    ("action", "candidate", "expected_target"),
-    [("silent", None, None), ("react", "m9", "9"), ("react", None, "10"), ("react", "m999", "10")],
-)
-async def test_model_gate_short_circuits_the_main_model_with_audit(
-    make_case, action: str, candidate: str | None, expected_target: str | None
-) -> None:
-    case = make_case([_gated_profile()])
-    case.store.load_recent_messages.return_value = [_history("9", 43, "U1", "另一条")]
-    emoji_id = "76" if action == "react" else None
-    case.llm.chat_completion.return_value = _result(
+def _gate_plan(speak: bool = True, target: str | None = None) -> LLMResult:
+    return _result(
         json.dumps(
             {
-                "action": action,
-                "candidate_target": candidate,
-                "emoji_id": emoji_id,
+                "speak": speak,
+                "react_intents": [{"target_msg_id": target, "mood": "赞"}] if target else [],
                 "reason": "初筛理由",
+            },
+            ensure_ascii=False,
+        )
+    )
+
+
+def _gate_mapping(target: str) -> LLMResult:
+    return _result(
+        json.dumps(
+            {
+                "reactions": [{"target_msg_id": target, "emoji_id": "76", "emoji_type": "1"}],
             }
         )
     )
+
+
+@pytest.mark.parametrize("target", [None, "9", "10", "999"])
+async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, target) -> None:
+    case = make_case([_gated_profile()])
+    case.store.load_recent_messages.return_value = [_history("9", 43, "U1", "另一条")]
+    valid = target in {"9", "10"}
+    case.llm.chat_completion.side_effect = [
+        _gate_plan(False, target),
+        *([_gate_mapping(target)] if valid else []),
+    ]
     await case.manager.handle_group_event(_event("10"))
     audit = await case.next_audit()
     await case.manager.shutdown()
 
-    assert [call.args[0] for call in case.llm.chat_completion.await_args_list] == ["gate"]
-    assert audit.stale_action == f"GATE_{action.upper()}"
-    assert audit.gate_output["action"] == audit.action_type == action
+    assert [call.args[0] for call in case.llm.chat_completion.await_args_list] == (
+        ["gate", "reaction"] if valid else ["gate"]
+    )
+    assert audit.stale_action == ("GATE_REACT" if valid else "GATE_SILENT")
     assert audit.gate_output["reason"] == "初筛理由"
-    assert audit.gate_output["latency_ms"] >= 0
-    assert (audit.target_msg_id, audit.emoji_id) == (expected_target, emoji_id)
+    assert audit.target_msg_id == (target if valid else None)
     case.sender.send_group_msg.assert_not_awaited()
-    if expected_target is None:
-        case.sender.set_msg_emoji_like.assert_not_awaited()
+    if valid:
+        case.sender.set_msg_emoji_like.assert_awaited_once_with(1, target, "76", emoji_type="1")
     else:
-        case.sender.set_msg_emoji_like.assert_awaited_once_with(1, expected_target, emoji_id)
+        case.sender.set_msg_emoji_like.assert_not_awaited()
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert session.energy == (100 if action == "silent" else 95)
     assert [message.msg_id for message in session.buffer] == ["9", "10"]
     assert [call.args[0].msg_id for call in case.store.save_message.await_args_list] == ["10"]
 
 
 @pytest.mark.parametrize(
-    ("answer", "action", "outcome", "remaining", "target"),
+    ("answer", "action", "outcome", "target"),
     [
-        (_REPLY, "reply", "SEND_DIRECT", 75, None),
-        ("<|act:silent|>", "silent", "VETOED", 100, None),
-        ("<|act:react:m10:76|>", "react", "MAIN_REACT", 95, "10"),
-        ("<|act:react:m999:76|>", "react", "MAIN_REACT_INVALID", 100, "999"),
+        (_REPLY, "reply", "SEND_DIRECT", None),
+        ("<|act:silent|>", "silent", "VETOED", None),
+        ("<|act:react:m10:76|>", "react", "MAIN_REACT", "10"),
+        ("<|act:react:m999:76|>", "react", "MAIN_REACT_INVALID", "999"),
     ],
 )
 async def test_gate_pass_keeps_the_main_models_action_choice(
-    make_case, answer: str, action: str, outcome: str, remaining: float, target: str | None
+    make_case, answer: str, action: str, outcome: str, target: str | None
 ) -> None:
     case = make_case([_gated_profile()])
     case.llm.chat_completion.side_effect = [
-        _result('{"action":"pass","candidate_target":"m10","reason":"可参与"}'),
+        _gate_plan(),
         _result(answer),
     ]
     await case.manager.handle_group_event(_event("10"))
@@ -539,13 +555,11 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
 
     calls = case.llm.chat_completion.await_args_list
     assert [call.args[0] for call in calls] == ["gate", "first-model"]
-    prompt = calls[1].args[1][0].content
-    assert "初筛建议目标 m10" in prompt and "仅供参考" in prompt
-    assert "<|act:react:mID:emoji_id|>" in prompt and "活跃线程板" in prompt
+    prompt = calls[1].args[1][-1].content
+    assert "初筛理由" in prompt and "<|act:think:线索|>" in prompt
+    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")
-    session = case.manager.runtimes[1].sessions[_GROUP]
-    assert session.energy == remaining
     ids = [call.args[0].msg_id for call in case.store.save_message.await_args_list]
     assert ids == (["10", "1001"] if action == "reply" else ["10"])
     if outcome == "MAIN_REACT":
@@ -558,12 +572,12 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     ("responses", "expected_outcome"),
     [
         (
-            [_result('{"action":"react","candidate_target":"m10","emoji_id":"76"}')],
+            [_gate_plan(False, "10"), _gate_mapping("10")],
             "GATE_REACT_FAILED",
         ),
         (
             [
-                _result('{"action":"pass","candidate_target":"m10","reason":"可参与"}'),
+                _gate_plan(),
                 _result("<|act:react:m10:76|>"),
             ],
             "MAIN_REACT_FAILED",
@@ -588,7 +602,6 @@ async def test_failed_reaction_records_audit_without_group_error_notice(
         "76",
     )
     case.sender.send_group_msg.assert_not_awaited()
-    assert case.manager.runtimes[1].sessions[_GROUP].energy == 100
     assert any(log["event"] == "group_reaction_failed" for log in logs)
 
 
@@ -615,7 +628,8 @@ async def test_compacted_session_preserves_newer_same_timestamp_rows_after_warmu
     audit = await case.next_audit()
     await case.manager.shutdown()
 
-    system, user = [turn["content"] for turn in audit.context_snapshot]
+    system, *history = [turn["content"] for turn in audit.context_snapshot]
+    user = "\n".join(history)
     assert "恢复的持久化摘要" in system
     assert "同一秒续接的原文" in user and "已被覆盖的原文" not in user
     assert case.manager.runtimes[1].sessions[_GROUP].summaries == [summary]
@@ -659,7 +673,7 @@ async def test_main_uses_hot_memory_while_recall_is_blocked(make_case) -> None:
     await asyncio.wait_for(entered.wait(), timeout=1)
     audit = await case.next_audit()
     assert audit.final_reply == _REPLY
-    assert "上周约好周五见" in audit.context_snapshot[0]["content"]
+    assert "上周约好周五见" in audit.context_snapshot[-1]["content"]
     assert not cancelled.is_set()
     await case.manager.shutdown()
     assert cancelled.is_set()
@@ -670,31 +684,29 @@ async def test_shared_memory_worker_uses_each_bots_own_llm_client(make_case) -> 
     for profile in (first, second):
         profile.trigger_mode = "mention_only"
         profile.memory.enabled = True
-        profile.memory.note_extract_interval_messages = 1
+        profile.compaction.enabled = True
+        profile.compaction.epoch_soft_messages = 1
+        profile.compaction.epoch_trigger_messages = 2
         profile.worker_model_key = "worker"
     clients = {profile.bot_id: Mock(spec=LLMClient) for profile in (first, second)}
     for bot_id, client in clients.items():
-        client.chat_completion.return_value = _result(
-            json.dumps(
-                {"notes": [{"summary_text": bot_id, "entity_qqs": [42], "keywords": ["test"]}]}
-            )
-        )
+        client.chat_completion.return_value = _result(f"{bot_id} 的纪元摘要")
     case = make_case([first, second], clients)
-    await case.manager.handle_group_event(_event("10"))
-    await case.manager.handle_group_event(_event("11", self_id=2))
-    async with asyncio.timeout(1):
-        while case.store.save_memory_note.await_count < 2:
+    for self_id in (1, 2):
+        await case.manager.handle_group_event(_event("10", self_id=self_id, text="要压缩的旧消息"))
+        await case.manager.handle_group_event(_event("11", self_id=self_id, text="继续当前话题"))
+    async with asyncio.timeout(2):
+        while case.store.save_summary.await_count < 2:
             await asyncio.sleep(0)
     for bot_id, client in clients.items():
         client.chat_completion.assert_awaited_once()
-        assert client.chat_completion.await_args.kwargs["session_id"] == f"{bot_id}:{_GROUP}:memory"
+        assert (
+            client.chat_completion.await_args.kwargs["session_id"] == f"{bot_id}:{_GROUP}:summary"
+        )
     assert {
         call.args[0].bot_id: call.args[0].summary_text
-        for call in case.store.save_memory_note.await_args_list
-    } == {
-        first.bot_id: first.bot_id,
-        second.bot_id: second.bot_id,
-    }
+        for call in case.store.save_summary.await_args_list
+    } == {bot_id: f"{bot_id} 的纪元摘要" for bot_id in clients}
 
 
 async def test_m1_restores_reset_boundary_and_preserves_literal_action_text(make_case) -> None:
@@ -704,7 +716,7 @@ async def test_m1_restores_reset_boundary_and_preserves_literal_action_text(make
     await case.manager.handle_group_event(_event("10"))
     audit = await case.next_audit()
     assert case.manager.memory_worker is None
-    assert audit.final_reply == marker and audit.action_type is None
+    assert audit.final_reply == marker and audit.action_type == "reply"
     case.llm.chat_completion.assert_awaited_once()
     case.store.load_recent_messages.assert_awaited_once()
     case.store.load_recent_summaries.assert_awaited_once_with("first", _GROUP, limit=3)
@@ -1065,8 +1077,7 @@ async def test_main_keeps_private_rss_urls_out_of_httpx_request_logs(
     assert subscription not in repr(events)
 
 
-@pytest.mark.parametrize("requested", [False, True])
-async def test_dynamic_tool_gating_and_trace_request_context(make_case, requested: bool) -> None:
+async def test_enabled_tools_share_the_gate_and_main_snapshot(make_case) -> None:
     profile = _gated_profile()
     profile.enabled_tools = ["lookup"]
     tool = ToolDefinition(
@@ -1074,30 +1085,24 @@ async def test_dynamic_tool_gating_and_trace_request_context(make_case, requeste
     )
     registry = ToolRegistry([ToolSpec(definition=tool, catalog_hint="Find a stored note")])
     case = make_case([profile], registry=registry)
-    need_tools = ["lookup", "unexpected"] if requested else []
-    case.llm.chat_completion.side_effect = [
-        _result(json.dumps({"action": "pass", "need_tools": need_tools})),
-        _result(),
-    ]
+    case.llm.chat_completion.side_effect = [_gate_plan(), _result()]
     await case.manager.handle_group_event(_event("10"))
     await case.next_audit()
     calls = case.llm.chat_completion.await_args_list
-    assert "lookup: Find a stored note" in calls[0].args[1][0].content
-    if requested:
-        assert calls[1].kwargs["tools"] == [tool]
-    else:
-        assert "tools" not in calls[1].kwargs
+    assert calls[0].kwargs["tools"] == calls[1].kwargs["tools"] == [tool]
+    assert calls[0].kwargs["tool_choice"] == "none"
+    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
     (trace,) = case.traces.list_recent()
     assert trace.outcome == "SEND_DIRECT"
     assert [step.stage for step in trace.steps] == list(bot_instance._TRACE_STAGES)
-    assert all(step.status == "ok" and step.latency_ms >= 0 for step in trace.steps)
+    assert all(step.status in {"ok", "skipped"} and step.latency_ms >= 0 for step in trace.steps)
     assert trace.request_context is not None
-    assert trace.request_context["attached_tools"] == ([tool.model_dump()] if requested else [])
+    assert trace.request_context["attached_tools"] == [tool.model_dump()]
     assert trace.request_context["turns"][0]["role"] == "user"
     by_stage = {step.stage: step.detail for step in trace.steps}
     assert by_stage["L0_ingest"]["msg_id"] == "10"
     assert by_stage["L1a_rule_gate"]["allowed"] is True
-    assert by_stage["L1a_rule_gate"]["energy"] == 100.0
+    assert by_stage["L1a_rule_gate"]["rpm_utilization"] == 0.0
     assert by_stage["L1b_model_gate"]["model_slot"] == "gate"
     assert isinstance(by_stage["L2_context_build"]["estimated_usage"], int)
     assert by_stage["main_llm"]["raw_output_preview"] == _REPLY
@@ -1111,13 +1116,14 @@ async def test_tracing_keeps_short_circuits_and_errors(make_case, mode: str) -> 
     profile = _gated_profile()
     if mode == "filtered":
         profile.trigger_mode = "mention_only"
+        profile.gate.enabled = False
     case = make_case([profile])
-    if mode in {"silent", "react"}:
-        case.llm.chat_completion.return_value = _result(
-            json.dumps({"action": mode, "candidate_target": "10", "emoji_id": "76"})
-        )
+    if mode == "silent":
+        case.llm.chat_completion.return_value = _gate_plan(False)
+    if mode == "react":
+        case.llm.chat_completion.side_effect = [_gate_plan(False, "10"), _gate_mapping("10")]
     if mode == "error":
-        case.llm.chat_completion.side_effect = [_result('{"action":"pass"}'), OSError("offline")]
+        case.llm.chat_completion.side_effect = [_gate_plan(), OSError("offline")]
     await case.manager.handle_group_event(_event("10"))
     async with asyncio.timeout(2):
         while not case.traces.list_recent():
@@ -1196,7 +1202,8 @@ async def test_three_compaction_failures_reset_the_runtime_context(make_case) ->
     profile.ring_buffer_size = 2
     profile.worker_model_key = "worker"
     profile.compaction.enabled = True
-    profile.compaction.keep_recent_messages = 1
+    profile.compaction.epoch_soft_messages = 1
+    profile.compaction.epoch_trigger_messages = 2
     case = make_case([profile])
 
     async def reply(model: str, *_args: object, **_kwargs: object) -> LLMResult:
@@ -1217,7 +1224,7 @@ async def test_three_compaction_failures_reset_the_runtime_context(make_case) ->
     await case.manager.handle_group_event(_event("13", mention=True, text="新对话"))
     audit = await case.next_audit()
     assert audit.final_reply == _REPLY
-    assert "新对话" in audit.context_snapshot[-1]["content"]
+    assert any("新对话" in turn["content"] for turn in audit.context_snapshot)
     assert all("旧对话" not in turn["content"] for turn in audit.context_snapshot)
 
 
@@ -1229,7 +1236,7 @@ async def test_reply_split_sends_multiple_bubbles_and_quotes_only_first(make_cas
 
     async def reply(model_key: str, *_args: object, **_kwargs: object) -> LLMResult:
         if model_key == "gate":
-            return _result('{"action":"pass","candidate_target":"10"}')
+            return _gate_plan()
         inference_started.set()
         await release_inference.wait()
         return _result("第一句 || 第二句")
@@ -1244,13 +1251,12 @@ async def test_reply_split_sends_multiple_bubbles_and_quotes_only_first(make_cas
     await case.manager.shutdown()
 
     assert audit.stale_action == "SEND_WITH_REPLY"
-    assert audit.final_reply == "第一句 || 第二句"
+    assert audit.final_reply == "第一句\n第二句"
     assert case.sender.send_group_msg.await_args_list == [
         ((1, _GROUP, "第一句"), {"reply_to_msg_id": "10"}),
         ((1, _GROUP, "第二句"), {"reply_to_msg_id": None}),
     ]
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert session.energy == 75
     assert [m.content for m in session.buffer if m.is_bot] == ["第一句", "第二句"]
     saved_bot_msgs = [
         call.args[0].content

@@ -879,6 +879,8 @@ async def test_epoch_context_is_summarized_and_restored_across_restart(
     sent = await rebuilt.lin.next_send()
     assert sent.segments == _text("好呀，周五见。")
     audit = await rebuilt.store.next_audit()
+    while audit.final_reply != "好呀，周五见。":
+        audit = await rebuilt.store.next_audit()
     prompt = audit.context_snapshot
     assert prompt[0]["role"] == "system" and summary_text in prompt[0]["content"]
     transcript = "\n".join(message["content"] for message in prompt[1:])
@@ -943,7 +945,9 @@ async def test_rpm_limits_ambient_gate_and_direct_mentions_still_pass(make_repla
         await case.store.written(_LIN_BOT_ID, 122)
         await case.lin.expect_no_send()
     assert any(
-        log["event"] == "group_trigger_filtered" and log["reason"] == "provider_rpm_limit"
+        log["event"] == "pipeline_decision"
+        and log["msg_id"] == "122"
+        and "L1a:provider_rpm_limit" in log["decision_branch"]
         for log in logs
     )
     deferred = await case.store.next_audit()
