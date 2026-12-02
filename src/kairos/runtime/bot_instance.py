@@ -1396,14 +1396,11 @@ class BotRuntime:
                     break
                 started = monotonic()
                 try:
-                    kwargs = (
-                        {"emoji_type": choice.emoji_type} if choice.emoji_type is not None else {}
-                    )
                     await self._sender.set_msg_emoji_like(
                         self.profile.self_id,
                         choice.target_msg_id,
                         choice.emoji_id,
-                        **kwargs,
+                        emoji_type=choice.emoji_type,
                     )
                 except OneBotSendError as exc:
                     success = False
