@@ -17,6 +17,7 @@ from typing import Any
 
 import structlog
 import uvloop
+from structlog.processors import TimeStamper
 
 from kairos.config import BotProfile, PostgresConfig
 from kairos.main import MultiBotManager
@@ -110,7 +111,13 @@ class Model:
         else:
             self.calls["summary"] += 1
             content = "聊天摘要：群友讨论摄影和构图，准备补发作品。"
-        return LLMResult(content=content, model=model_key)
+        return LLMResult(
+            content=content,
+            model=model_key,
+            latency_ms=0,
+            prompt_tokens=None,
+            completion_tokens=None,
+        )
 
 
 class Sender:
@@ -123,6 +130,10 @@ class Sender:
         if "<|act:" in text:
             raise RuntimeError("A private action appeared in a benchmark reply")
         return str(next(self.ids))
+
+
+def _discard_event(*_args: object) -> None:
+    raise structlog.DropEvent
 
 
 def rss_bytes() -> int:
@@ -184,6 +195,10 @@ async def exercise(dsn: str) -> tuple[int, dict[str, Any]]:
     profiles = [_profile(index) for index in range(_BOTS)]
     model = Model()
     logs, traces = LogRingBuffer(), PipelineTraceStore()
+    structlog.configure(
+        processors=[TimeStamper(fmt="iso"), logs.processor, _discard_event],
+        wrapper_class=structlog.make_filtering_bound_logger(20),
+    )
     audit = AuditLogger(store)
     manager = MultiBotManager(
         profiles,
@@ -286,7 +301,8 @@ def main() -> int:
     print(
         f"{counts['epochs']} Epoch summaries, {counts['l4a']} L4-a calls, "
         f"{counts['recalled']} M2 slices, {counts['notes']} L2 notes, "
-        f"max buffer {counts['max_buffer']}"
+        f"max buffer {counts['max_buffer']}, {counts['bounded_traces']} traces, "
+        f"{counts['bounded_logs']} log entries"
     )
     return int(steady >= _RSS_LIMIT)
 
