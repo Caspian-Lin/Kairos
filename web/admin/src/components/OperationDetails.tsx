@@ -1,5 +1,5 @@
 import type { OperationTiming, PipelineOperation, RequestContext } from "../types";
-import { STAGE_META, prettyJson } from "../utils";
+import { prettyJson } from "../utils";
 import { ContextInspector } from "./ContextInspector";
 
 const operationNames: Record<string, string> = {
@@ -25,6 +25,13 @@ const markLabels: Record<string, string> = {
 
 const kindLabels = { llm: "LLM", onebot: "OneBot", postgres: "PostgreSQL", tool: "工具" };
 const statusLabels: Record<string, string> = { ok: "完成", error: "失败", cancelled: "已取消", pending: "等待" };
+const segmentLabels: Record<string, string> = { text: "文本", reply: "引用", image: "图片" };
+const sendErrors: Record<string, string> = {
+  invalid_receipt: "OneBot 回执缺少有效的消息 ID",
+  TimeoutError: "等待 OneBot 回执超时",
+  BotOfflineError: "OneBot 离线或连接已断开",
+  OneBotSendError: "OneBot 发送失败",
+};
 const clock = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", fractionalSecondDigits: 3, hour12: false,
 });
@@ -66,6 +73,65 @@ function TimingMarks({ timing }: { timing: OperationTiming }) {
   );
 }
 
+function GroupSend({ operation, index }: { operation: PipelineOperation; index: number }) {
+  const message = operation.group_message;
+  const marks = operation.marks ?? {};
+  const start = Date.parse(operation.started_at);
+  const phases: [string, string, string][] = [
+    ["request_dispatched", "提交 WebSocket", "未提交"],
+    ["request_sent", "写入 WebSocket", "未确认写入"],
+    ["ack", "OneBot 回执", "未收到"],
+    ["finished", "发送结束", "处理中"],
+  ];
+  const write = marks.request_sent - marks.request_dispatched;
+  const wait = marks.ack - marks.request_sent;
+  const hasReceipt = Number.isFinite(marks.ack);
+
+  return (
+    <article className="panel group-send" aria-label={`OneBot 发送群消息第 ${index} 条`}>
+      <div className="panel-header">
+        <h3 className="panel-title">OneBot 发送群消息 <span className="group-send-index">第 {index} 条</span></h3>
+        <span className={`badge ${operation.status}`}>{operation.status === "ok" ? "已确认" : statusLabels[operation.status] ?? operation.status}</span>
+      </div>
+      <div className="group-send-body">
+        <div className="group-send-receipt tabular">
+          {message?.group_id && <span>群 {message.group_id}</span>}
+          {message?.reply_to_msg_id && <span>引用 {message.reply_to_msg_id}</span>}
+          {operation.msg_id && <span>消息 ID {operation.msg_id}</span>}
+          {typeof operation.retcode === "number" && <span>返回码 {operation.retcode}</span>}
+        </div>
+        {Array.isArray(message?.segments) && message.segments.length > 0 && (
+          <div className="chips-row">
+            {message.segments.map((segment, position) => <span key={position} className="badge">{segmentLabels[segment] ?? segment}</span>)}
+          </div>
+        )}
+        {message?.preview && <p className="group-send-text">{message.preview}</p>}
+        <ol className="send-phases tabular" aria-label="群消息发送时间线">
+          {phases.map(([mark, label, empty]) => {
+            const offset = marks[mark];
+            const recorded = Number.isFinite(offset);
+            return (
+              <li key={mark} data-recorded={recorded}>
+                <strong>{label}</strong>
+                <span>{recorded && Number.isFinite(start) ? clock.format(start + offset) : empty}</span>
+                {recorded && <small>+{ms(offset)}</small>}
+              </li>
+            );
+          })}
+        </ol>
+        {(Number.isFinite(write) || Number.isFinite(wait)) && <div className="group-send-receipt tabular">
+          {Number.isFinite(write) && <span>写入耗时 <strong>{ms(write)}</strong></span>}
+          {Number.isFinite(wait) && wait >= 0 && <span>回执等待 <strong>{ms(wait)}</strong></span>}
+        </div>}
+        {operation.error_type && <p className="group-send-error">
+          {sendErrors[operation.error_type] ?? operation.error_type}
+          {hasReceipt && operation.error_type === "OneBotSendError" && "（已收到失败回执）"}
+        </p>}
+      </div>
+    </article>
+  );
+}
+
 interface OperationDetailsProps {
   operations: PipelineOperation[];
   mainContext?: RequestContext | null;
@@ -73,9 +139,14 @@ interface OperationDetailsProps {
 
 export function OperationDetails({ operations, mainContext }: OperationDetailsProps) {
   const mainCalls = operations.filter((operation) => operation.stage === "main_llm" && operation.kind === "llm");
+  let groupSendNumber = 0;
   return (
     <div className="operation-list">
       {operations.map((operation, index) => {
+        if (operation.kind === "onebot" && operation.name === "send_group_msg") {
+          groupSendNumber += 1;
+          return <GroupSend key={index} operation={operation} index={groupSendNumber} />;
+        }
         const isInitialMain = operation === mainCalls[0] && mainCalls.length === 1;
         const context = isInitialMain && mainContext ? mainContext : operation.request_context;
         return (
@@ -119,8 +190,4 @@ export function OperationDetails({ operations, mainContext }: OperationDetailsPr
       })}
     </div>
   );
-}
-
-export function operationStageName(stage: string): string {
-  return STAGE_META[stage]?.title ?? stage;
 }

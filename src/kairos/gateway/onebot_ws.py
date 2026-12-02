@@ -21,7 +21,7 @@ from aiohttp import WSCloseCode, WSMsgType, web
 from kairos.config import OneBotWSConfig
 from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
 from kairos.telemetry.log_buffer import redact_payload
-from kairos.telemetry.operations import start_operation
+from kairos.telemetry.operations import Operation, start_operation
 
 _log = structlog.get_logger()
 _MAX_IMAGE_BYTES = 5 * 1024 * 1024
@@ -44,6 +44,7 @@ class BotOfflineError(OneBotSendError):
 class _PendingEcho:
     socket: web.WebSocketResponse
     future: asyncio.Future[dict[str, Any]]
+    timing: Operation | None = None
 
 
 class OneBotWSGateway:
@@ -221,6 +222,8 @@ class OneBotWSGateway:
         echo = payload.get("echo")
         if isinstance(echo, str) and (pending := self.pending_echoes.get(echo)) is not None:
             if pending.socket is socket and not pending.future.done():
+                if pending.timing:
+                    pending.timing.mark("ack")
                 pending.future.set_result(payload)
             return
         if (
@@ -330,20 +333,45 @@ class OneBotWSGateway:
     async def _send_group_segments(
         self, self_id: int, group_id: int, segments: list[dict[str, Any]]
     ) -> str:
-        response = await self._call_action(
-            self_id,
-            "send_group_msg",
-            {"group_id": group_id, "message": segments},
-            "send a message",
-            group_id=group_id,
-        )
+        timing = start_operation("onebot", "send_group_msg")
+        if timing:
+            timing.data["group_message"] = {
+                "group_id": str(group_id),
+                "segments": [segment["type"] for segment in segments],
+                "preview": "".join(
+                    segment["data"]["text"] for segment in segments if segment["type"] == "text"
+                )[:600],
+                "reply_to_msg_id": next(
+                    (segment["data"]["id"] for segment in segments if segment["type"] == "reply"),
+                    None,
+                ),
+            }
         try:
-            return _message_id(response["data"]["message_id"])
-        except (KeyError, TypeError, ValueError):
-            _log.warning("onebot_send_invalid_receipt", self_id=self_id, group_id=group_id)
-            raise OneBotSendError(
-                f"Bot {self_id} returned a receipt without a message ID"
-            ) from None
+            response = await self._call_action(
+                self_id,
+                "send_group_msg",
+                {"group_id": group_id, "message": segments},
+                "send a message",
+                timing=timing,
+                group_id=group_id,
+            )
+            try:
+                message_id = _message_id(response["data"]["message_id"])
+            except (KeyError, TypeError, ValueError):
+                _log.warning("onebot_send_invalid_receipt", self_id=self_id, group_id=group_id)
+                if timing:
+                    timing.data["error_type"] = "invalid_receipt"
+                raise OneBotSendError(
+                    f"Bot {self_id} returned a receipt without a message ID"
+                ) from None
+        except BaseException as exc:
+            if timing:
+                status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
+                timing.finish(status, error_type=timing.data.get("error_type", type(exc).__name__))
+            raise
+        if timing:
+            timing.finish(msg_id=message_id)
+        return message_id
 
     async def _qq_online(self, socket: web.WebSocketResponse) -> bool | None:
         try:
@@ -394,6 +422,8 @@ class OneBotWSGateway:
         action: str,
         params: dict[str, Any],
         operation: str,
+        *,
+        timing: Operation | None = None,
         **log_fields: Any,
     ) -> dict[str, Any]:
         socket = self._connections.get(self_id)
@@ -403,28 +433,38 @@ class OneBotWSGateway:
 
         try:
             async with asyncio.timeout(self.config.send_timeout_seconds):
-                response = await self._exchange_action(socket, action, params)
+                response = await self._exchange_action(socket, action, params, timing=timing)
         except BotOfflineError:
             _log.warning("onebot_send_disconnected", self_id=self_id, **log_fields)
             raise
         except TimeoutError:
+            if timing:
+                timing.data["error_type"] = "TimeoutError"
             _log.warning("onebot_send_timeout", self_id=self_id, **log_fields)
             raise OneBotSendError(f"Timed out waiting for bot {self_id} to {operation}") from None
         except (OSError, RuntimeError):
             _log.warning("onebot_send_transport_failed", self_id=self_id, **log_fields)
             raise OneBotSendError(f"Could not {operation} through bot {self_id}") from None
 
+        if timing and type(retcode := response.get("retcode")) is int:
+            timing.data["retcode"] = retcode
         if response.get("status") != "ok":
             await self._reject_action(self_id, socket, action, response, **log_fields)
         return response
 
     async def _exchange_action(
-        self, socket: web.WebSocketResponse, action: str, params: dict[str, Any]
+        self,
+        socket: web.WebSocketResponse,
+        action: str,
+        params: dict[str, Any],
+        *,
+        timing: Operation | None = None,
     ) -> dict[str, Any]:
         echo = uuid4().hex
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
-        self.pending_echoes[echo] = _PendingEcho(socket, future)
-        timing = start_operation("onebot", action)
+        owns_timing = timing is None
+        timing = timing or start_operation("onebot", action)
+        self.pending_echoes[echo] = _PendingEcho(socket, future, timing)
         try:
             if timing:
                 timing.mark("request_dispatched")
@@ -432,8 +472,7 @@ class OneBotWSGateway:
             if timing:
                 timing.mark("request_sent")
             response = await future
-            if timing:
-                timing.mark("ack")
+            if timing and owns_timing:
                 data = response.get("data")
                 result_ok = not isinstance(data, dict) or data.get("result") is not False
                 timing.finish(
@@ -444,7 +483,7 @@ class OneBotWSGateway:
                 )
             return response
         except BaseException as exc:
-            if timing:
+            if timing and owns_timing:
                 timing.finish("error", error_type=type(exc).__name__)
             raise
         finally:
