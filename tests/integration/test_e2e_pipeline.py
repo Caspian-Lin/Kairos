@@ -825,7 +825,7 @@ async def test_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer:
         await case.lin.expect_no_send()
     assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _CHAT_MODEL]
     gate, main = (request["messages"] for request in case.model.received)
-    assert gate[:-1] == main[:-1]
+    assert gate[1:-1] == main[1:-1]
     assert "L1-b gate_reason：可以接话" in main[-1]["content"]
     await case.store.written(_LIN_BOT_ID, 102)
     messages = list(case.store.messages.values())

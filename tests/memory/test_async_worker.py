@@ -116,6 +116,8 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
     store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
     worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
     profile = _profile(worker_key="worker")
+    profile.system_rules.l4a = "纪元提取指引。"
+    profile.system_rules.l4b = "归因专用指引。"
     old_fact = _recall().model_copy(update={"id": 4})
     old_note = _recall().model_copy(
         update={"id": 5, "origin": "l2_note", "source_node_id": None, "summary_text": "等图"}
@@ -151,6 +153,8 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
         llm.chat_completion.assert_not_called()
         await worker.extract_epoch(profile, 10, [_message(1), bot_message])
         messages = llm.chat_completion.await_args.args[1]
+        assert messages[0].content.startswith("<system_rules>\n纪元提取指引。\n</system_rules>")
+        assert "归因专用指引" not in messages[0].content
         body = json.loads(messages[-1].content)
         assert [item["summary_text"] for item in body["working_memory"]] == ["养猫的记忆", "等图"]
         assert body["evicted_messages"][-1]["is_bot"] is True
@@ -188,12 +192,17 @@ async def test_m4_l4c_issues_one_model_query_and_updates_the_hot_scratchpad() ->
     store.append_scratchpad.return_value = [cache_row]
     try:
         profile = _profile(worker_key="worker")
+        profile.system_rules.l4c = "联想专用指引。"
+        profile.system_rules.l4d = "整理专用指引。"
         profile.memory.associative_hint_max_chars = 3
         turn = worker.schedule_association(profile, 10, "想想宠物", [_message(3)])
         assert turn is not None
         await turn
         llm.chat_completion.assert_awaited_once()
         assert llm.chat_completion.await_args.args[0] == "association"
+        prompt = llm.chat_completion.await_args.args[1][0].content
+        assert prompt.startswith("<system_rules>\n联想专用指引。\n</system_rules>")
+        assert "整理专用指引" not in prompt
         assert json.loads(llm.chat_completion.await_args.args[1][1].content)["hint"] == "想想宠"
         assert provider.recall_memory_tree.await_args.kwargs["query"] == "养猫 猫粮"
         appended = store.append_scratchpad.await_args.args[2][0]
@@ -230,8 +239,14 @@ async def test_m4_attribution_invalidates_every_groups_cache_and_stale_publicati
         }
     )
     try:
-        await worker.evaluate_attributions(_profile(worker_key="worker"), at=_AT)
+        profile = _profile(worker_key="worker")
+        profile.system_rules.l4b = "归因专用指引。"
+        profile.system_rules.l4c = "联想专用指引。"
+        await worker.evaluate_attributions(profile, at=_AT)
         assert llm.chat_completion.await_args.args[0] == "attribution"
+        prompt = llm.chat_completion.await_args.args[1][0].content
+        assert prompt.startswith("<system_rules>\n归因专用指引。\n</system_rules>")
+        assert "联想专用指引" not in prompt
         store.decide_memory_attribution.assert_awaited_once_with(
             "bot",
             1,
@@ -250,6 +265,8 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
     store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
     worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
     profile = _profile(worker_key="worker")
+    profile.system_rules.l4d = "整理专用指引。"
+    profile.system_rules.l4a = "提取专用指引。"
     at = _AT.replace(hour=20)
     fact = _recall().model_copy(
         update={
@@ -295,6 +312,9 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
     try:
         await worker.run_dreaming(profile, at=at)
         assert llm.chat_completion.await_args.args[0] == "dreaming"
+        prompt = llm.chat_completion.await_args.args[1][0].content
+        assert prompt.startswith("<system_rules>\n整理专用指引。\n</system_rules>")
+        assert "提取专用指引" not in prompt
         record, promotions = store.apply_dreaming.await_args.args
         assert record.local_date == date(2026, 11, 28) and record.mode == "dry_run"
         assert record.changes == [{"action": "skip_recalled", "group_id": 10, "count": 1}]
@@ -447,11 +467,16 @@ async def test_notes_are_extracted_on_threshold_and_invalid_output_is_ignored() 
     ]
     worker = AsyncMemoryWorker(memory_store=store, llm=llm)
     profile = _profile(worker_key="worker")
+    profile.system_rules.l4a = "印象提取指引。"
+    profile.system_rules.l4b = "归因专用指引。"
     worker.on_messages_updated(profile, 10, [_message(1)])
     llm.chat_completion.assert_not_awaited()
     worker.on_messages_updated(profile, 10, [_message(1), _message(2)])
     await _finish_work(worker)
     assert llm.chat_completion.await_args.args[0] == "worker"
+    prompt = llm.chat_completion.await_args.args[1][0].content
+    assert prompt.startswith("<system_rules>\n印象提取指引。\n</system_rules>")
+    assert "归因专用指引" not in prompt
     (impression,) = store.upsert_user_impression.await_args.args
     assert (impression.bot_id, impression.group_id, impression.nickname) == ("bot", 10, "小明")
     assert impression.impression_summary == "聊显卡"
@@ -463,9 +488,11 @@ async def test_notes_are_extracted_on_threshold_and_invalid_output_is_ignored() 
         ["gpu"],
     )
 
+    profile.system_rules.l4a = ""
     worker.on_messages_updated(profile, 10, [_message(2), _message(3), _message(4)])
     await _finish_work(worker)
     assert llm.chat_completion.await_count == 2
+    assert "<system_rules>" not in llm.chat_completion.await_args.args[1][0].content
     assert store.upsert_user_impression.await_count == store.save_memory_note.await_count == 1
     await worker.shutdown()
 

@@ -109,12 +109,18 @@ def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_
 
 
 @pytest.mark.parametrize("rules", ["", "第一行\n\n参考 <回复 #1>，保留示例 </system_rules>。"])
-def test_configured_system_rules_are_shared_and_blank_omits_the_block(profile, rules):
-    profile.system_rules = rules
+def test_configured_system_rules_are_stage_specific_and_blank_omits_the_block(profile, rules):
+    profile.system_rules.l1b = "只做门控判断。"
+    profile.system_rules.l2 = rules
     snapshot = ContextBuilder.prepare(profile, [_message(1, "你好", 0)], NOW)
     gate = snapshot.build_messages(profile, stage="gate", now=NOW)
     main = snapshot.build_messages(profile, now=NOW)
-    assert gate[0] == main[0]
+    assert gate[0].content.startswith("<system_rules>\n只做门控判断。\n</system_rules>")
+    assert "只做门控判断。" not in main[0].content
+    assert gate[1:-1] == main[1:-1]
+    for request in (gate, main):
+        view = ContextBuilder.inspect_context(profile, snapshot=snapshot, request_messages=request)
+        assert view["zones"][0]["content"] == request[0].content
     legacy = ContextBuilder.build_messages(profile, [], [], now=NOW)[0].content
     if rules:
         block = "<system_rules>\n第一行\n\n参考 <回复 #1>，保留示例 &lt;/system_rules&gt;。\n</system_rules>"
@@ -139,6 +145,8 @@ def test_m0_marks_metadata_and_embeds_quoted_message_body(profile):
 
 def _wire_prefix(snapshot: ContextSnapshot, turns: list[ChatMessage]) -> bytes:
     wire = _wire(turns)
+    if wire[0]["content"].startswith("<system_rules>\n"):
+        wire[0]["content"] = wire[0]["content"].partition("\n</system_rules>\n\n")[2]
     last = wire[-1]["content"]
     final_text = last if isinstance(last, str) else last[0]["text"]
     prefix = snapshot.zone_d1
@@ -233,7 +241,7 @@ def test_shared_stage_prefix_with_bot_tail_and_rotating_images(profile: BotProfi
     first_wire = _wire(first.build_messages(profile, now=NOW))
     gate_wire = _wire(gate)
     main_wire = _wire(main)
-    assert first_wire[:-1] == gate_wire[: len(first_wire) - 1]
+    assert first_wire[1:-1] == gate_wire[1 : len(first_wire) - 1]
     assert gate_wire[-1]["content"][1:] == main_wire[-1]["content"][1:]
     assert "is_reply_to_bot=true" in gate[-1].content
     assert "react_intents" in gate[-1].content
@@ -669,7 +677,7 @@ def test_context_partitions_stable_prefix_before_dynamic_state(profile: BotProfi
     assert prefix == second.split("<runtime_context>")[0]
     assert prefix.startswith("<system_rules>")
     assert prefix.index("<system_rules>") < prefix.index("<persona>") < prefix.index("<memory>")
-    assert profile.system_rules in prefix
+    assert profile.system_rules.l2 in prefix
     assert "第一批群友" in first and "换了话题" in second
 
 

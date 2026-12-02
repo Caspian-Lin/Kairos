@@ -16,6 +16,7 @@ import structlog
 
 from kairos.config import BotProfile, MemoryConfig
 from kairos.harness.compactor import clip_to_tokens
+from kairos.harness.prompt_sections import format_system_rules
 from kairos.memory.pg_store import MemoryPromotion, PgStore
 from kairos.memory.provider import (
     current_speaker_names,
@@ -651,14 +652,17 @@ class AsyncMemoryWorker:
             f"{message.sender_qq} {message.sender_alias}: {message.content[:240]}"
             for message in recent
         )
+        instruction = (
+            "从群聊提取短期印象与最多两条事件。只输出 JSON。"
+            '格式为 {"impressions":[{"user_qq":123,"impression_summary":"简短印象"}],'
+            '"notes":[{"summary_text":"简短事件","entity_qqs":[123],"keywords":["关键词"]}]}。'
+            "无内容时输出空数组。"
+        )
         prompt = [
             ChatMessage(
                 role="system",
-                content=(
-                    "从群聊提取有根据的短期印象与最多两条事件，忽略随口闲聊。只输出 JSON。"
-                    '格式为 {"impressions":[{"user_qq":123,"impression_summary":"简短印象"}],'
-                    '"notes":[{"summary_text":"简短事件","entity_qqs":[123],"keywords":["关键词"]}]}。'
-                    "无内容时输出空数组。"
+                content="\n\n".join(
+                    filter(None, (format_system_rules(profile.system_rules.l4a), instruction))
                 ),
             ),
             ChatMessage(role="user", content=dialogue),
@@ -868,8 +872,8 @@ class AsyncMemoryWorker:
                     payload = await self._worker_json(
                         profile,
                         f"{group_id}:l4a",
-                        "根据离开当前纪元的消息与完整 M1 工作台更新事实。保留有用的约定、数字、纠正和 Bot 承诺。"
-                        "忽略闲聊，不把本纪元活跃消息混进来。仅输出 JSON，"
+                        "根据离开当前纪元的消息与完整 M1 工作台更新事实。"
+                        "不要把本纪元活跃消息混进来。仅输出 JSON，"
                         '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
                         '"source_msg_ids":["消息 ID"],"entity_qqs":[QQ],"cue_terms":["关键词"],'
                         '"corrected_source_node_id":null}]}。只有明确纠正时填写旧节点 ID。',
@@ -877,6 +881,7 @@ class AsyncMemoryWorker:
                             "working_memory": [item.model_dump(mode="json") for item in working],
                             "evicted_messages": _dialogue(batch),
                         },
+                        system_rules=profile.system_rules.l4a,
                         model_key=profile.worker_model_key,
                         max_tokens=1200,
                     )
@@ -943,12 +948,13 @@ class AsyncMemoryWorker:
                         result = await self._worker_json(
                             profile,
                             f"{group_id}:l4c",
-                            '根据联想线索、对话和记忆目录生成最多三个相关检索词。仅输出 {"queries":["检索词"]}。',
+                            '生成最多三个检索词。仅输出 {"queries":["检索词"]}。',
                             {
                                 "hint": hint,
                                 "recent": _dialogue(messages),
                                 "topics": directory,
                             },
+                            system_rules=profile.system_rules.l4c,
                             model_key=model_key,
                             max_tokens=240,
                         )
@@ -1154,10 +1160,10 @@ class AsyncMemoryWorker:
                     decision = await self._worker_json(
                         profile,
                         f"{group_id}:l4b",
-                        "按真实回复和后续对话判断每条记忆是否确实有帮助、未被用到或被事实纠正。只输出 "
-                        '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。'
-                        "没有后续消息时根据回复评估。没有明确反证时不要判 contradicted。",
+                        "评估每条记忆在这次回复中的作用。只输出 "
+                        '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。',
                         cases,
+                        system_rules=profile.system_rules.l4b,
                         model_key=model_key,
                         max_tokens=900,
                     )
@@ -1201,6 +1207,7 @@ class AsyncMemoryWorker:
         instruction: str,
         data: object,
         *,
+        system_rules: str,
         model_key: str | None,
         max_tokens: int,
     ) -> dict[str, Any] | None:
@@ -1209,7 +1216,12 @@ class AsyncMemoryWorker:
         response = await self._llm.chat_completion(
             model_key,
             [
-                ChatMessage(role="system", content=instruction),
+                ChatMessage(
+                    role="system",
+                    content="\n\n".join(
+                        filter(None, (format_system_rules(system_rules), instruction))
+                    ),
+                ),
                 ChatMessage(
                     role="user", content=json.dumps(data, ensure_ascii=False, allow_nan=False)
                 ),
@@ -1336,13 +1348,14 @@ class AsyncMemoryWorker:
         result = await self._worker_json(
             profile,
             f"{group_id}:l4d",
-            "把有证据的短期事实按主题合并到长期记忆，忽略已过期约定和重复回忆。"
+            "将选出的短期事实写入长期记忆。"
             "群内事件、群名、群名片、其他人的资料、联系方式和敏感信息必须留在群树。"
             "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
             '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
             '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
-            '"cue_terms":["关键词"],"related_node_id":null}]}。同一事实才可选择已有节点 ID。',
+            '"cue_terms":["关键词"],"related_node_id":null}]}。',
             {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            system_rules=profile.system_rules.l4d,
             model_key=profile.dreaming_model_key,
             max_tokens=1600,
         )

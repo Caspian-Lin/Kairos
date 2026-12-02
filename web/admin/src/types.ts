@@ -248,6 +248,8 @@ export interface ConfigYaml {
   diagnostic: YamlDiagnostic | null;
 }
 
+export type ModelPromptStage = "l1b" | "l1c" | "l2" | "l4a" | "l4b" | "l4c" | "l4d";
+
 export interface ActiveBotConfig {
   source: string;
   bot_id: string;
@@ -257,7 +259,7 @@ export interface ActiveBotConfig {
   trigger_names: string[];
   prompt_style: "companion" | "strict";
   persona_prompt: string;
-  system_rules?: string;
+  system_rules?: Partial<Record<ModelPromptStage, string>> | string;
   system_reminders?: { l1c: string; l2: string };
   allowed_group_ids: string[];
   gate: {

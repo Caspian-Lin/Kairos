@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ChevronsDownUp, ChevronsUpDown, Eye, ListOrdered, Maximize, Minimize, RefreshCw, Save, Search } from "lucide-react";
 import { YamlEditError, type ApiClient } from "../api";
 import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
 import { YamlFieldReference } from "../components/YamlFieldReference";
-import type { ActiveBotConfig, ConfigYaml } from "../types";
+import type { ActiveBotConfig, ConfigYaml, ModelPromptStage } from "../types";
 
 interface ConfigViewProps {
   api: ApiClient;
@@ -24,6 +24,16 @@ const MODEL_ROLES = [
   ["activity", "活动"],
 ] as const;
 
+const PROMPT_LABELS: Record<ModelPromptStage, string> = {
+  l1b: "L1-b 门控",
+  l1c: "L1-c 表情反馈",
+  l2: "L2 主模型",
+  l4a: "L4-a 压缩与提取",
+  l4b: "L4-b 反馈归因",
+  l4c: "L4-c 联想",
+  l4d: "L4-d 记忆整理",
+};
+
 interface EditorState extends ConfigYaml {
   savedSource: string;
   conflict: boolean;
@@ -41,6 +51,11 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
   const dirty = editor !== null && editor.source !== editor.savedSource;
   const diagnostic = editor?.diagnostic;
   const busy = reading || saving;
+  const systemRules = config?.system_rules;
+  const previousRules = typeof systemRules === "string" ? systemRules : "";
+  const stageRules = typeof systemRules === "object"
+    ? (Object.keys(PROMPT_LABELS) as ModelPromptStage[]).filter((stage) => systemRules[stage]?.trim())
+    : [];
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const status = await api.getStatus(signal);
@@ -260,12 +275,22 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
             <p className="config-hint">
               修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
             </p>
-            {(config.system_rules || config.persona_prompt || config.system_reminders?.l2) && (
+            {(stageRules.length > 0 || previousRules || config.persona_prompt || config.system_reminders?.l2) && (
               <details className="section-box">
                 <summary>预设提示词</summary>
                 <div className="section-box-body">
-                  {config.system_rules && <p className="config-prompt">{config.system_rules}</p>}
+                  {previousRules && <p className="config-prompt">{previousRules}</p>}
                   {config.persona_prompt && <p className="config-prompt">{config.persona_prompt}</p>}
+                  {typeof systemRules === "object" && stageRules.length > 0 && (
+                    <dl className="config-facts">
+                      {stageRules.map((stage) => (
+                        <Fragment key={stage}>
+                          <dt>{PROMPT_LABELS[stage]}</dt>
+                          <dd className="config-prompt">{systemRules[stage]}</dd>
+                        </Fragment>
+                      ))}
+                    </dl>
+                  )}
                   {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
                 </div>
               </details>

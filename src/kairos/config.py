@@ -383,6 +383,18 @@ class SystemRemindersConfig(_ConfigModel):
     l2: str = ""
 
 
+class StageSystemRules(_ConfigModel):
+    """Independent system rules for each stage that calls a model."""
+
+    l1b: str = ""
+    l1c: str = ""
+    l2: str = ""
+    l4a: str = ""
+    l4b: str = ""
+    l4c: str = ""
+    l4d: str = ""
+
+
 class BotProfile(_ConfigModel):
     """Validated runtime settings. The file-facing schema is BotPresetConfig."""
 
@@ -392,7 +404,7 @@ class BotProfile(_ConfigModel):
     profile_type: Literal["social_companion", "utility_assistant"]
     prompt_style: Literal["companion", "strict"]
     nickname: str = ""
-    system_rules: str = ""
+    system_rules: StageSystemRules = Field(default_factory=StageSystemRules)
     persona_prompt: str = ""
     system_reminders: SystemRemindersConfig = Field(default_factory=SystemRemindersConfig)
     enabled_tools: list[str] = Field(default_factory=list)
@@ -464,6 +476,7 @@ class L1bConfig(_ConfigModel):
 
     enabled: bool = False
     model: str = ""
+    system_rules: str = ""
     reminder: str = ""
     timeout_seconds: float = Field(gt=0)
     first_text_timeout_seconds: float = Field(gt=0)
@@ -482,6 +495,7 @@ class L1cConfig(_ConfigModel):
     """Reaction mapping. An empty model assignment skips the model call."""
 
     model: str = ""
+    system_rules: str = ""
     reminder: str = ""
     timeout_seconds: float = Field(gt=0)
     recent_messages_limit: int = Field(gt=0)
@@ -492,6 +506,7 @@ class L2Config(_ConfigModel):
     """Main model, tools and output handling. Similarity is between zero and one."""
 
     model: str = Field(min_length=1)
+    system_rules: str = ""
     reminder: str = ""
     enabled_tools: list[str] = Field(default_factory=list)
     debug_groups: list[int] = Field(default_factory=list)
@@ -504,6 +519,7 @@ class L4aConfig(CompactionConfig):
     """Epoch compaction and extraction. An empty model disables model extraction."""
 
     model: str = ""
+    system_rules: str = ""
     note_extract_interval_messages: int = Field(gt=0)
 
 
@@ -511,6 +527,7 @@ class L4bConfig(_ConfigModel):
     """Post-reply attribution. Poll interval in seconds."""
 
     model: str = ""
+    system_rules: str = ""
     poll_seconds: float = Field(gt=0)
 
 
@@ -518,6 +535,7 @@ class L4cConfig(_ConfigModel):
     """Background association. Intervals are seconds and hint length is in characters."""
 
     model: str = ""
+    system_rules: str = ""
     auto_enabled: bool = False
     cooldown_seconds: float = Field(gt=0)
     timeout_seconds: float = Field(gt=0)
@@ -528,6 +546,7 @@ class L4dConfig(_ConfigModel):
     """Dreaming applies writes in active mode and previews them in dry_run."""
 
     model: str = ""
+    system_rules: str = ""
     mode: Literal["off", "dry_run", "active"] = "off"
     hour_local: ClockHour
 
@@ -568,8 +587,6 @@ class BotPresetConfig(_ConfigModel):
     """Every effective preset uses the same stage layout."""
 
     nickname: str = ""
-    # Shared Zone A rules. Empty text omits the block for both L1-b and L2.
-    system_rules: str = ""
     persona_prompt: str = ""
     l0: CoalesceConfig
     l1a: L1aConfig
@@ -818,7 +835,15 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         profile_type="utility_assistant" if strict else "social_companion",
         prompt_style="strict" if strict else "companion",
         nickname=behavior.nickname,
-        system_rules=behavior.system_rules,
+        system_rules=StageSystemRules(
+            l1b=behavior.l1b.system_rules,
+            l1c=behavior.l1c.system_rules,
+            l2=behavior.l2.system_rules,
+            l4a=l4a.system_rules,
+            l4b=l4b.system_rules,
+            l4c=l4c.system_rules,
+            l4d=l4d.system_rules,
+        ),
         persona_prompt=behavior.persona_prompt,
         llm=config.llm_models,
         allowed_groups=bot.allowed_groups,
@@ -828,7 +853,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         poke_reply=behavior.l1a.poke_reply,
         coalesce=behavior.l0,
         gate=GateConfig(
-            **behavior.l1b.model_dump(exclude={"model", "reminder"}),
+            **behavior.l1b.model_dump(exclude={"model", "reminder", "system_rules"}),
             decision_prompt=behavior.l1b.reminder,
             recent_messages_limit=behavior.l1c.recent_messages_limit,
         ),
@@ -849,7 +874,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         association_model_key=l4c.model or None,
         dreaming_model_key=l4d.model or None,
         compaction=CompactionConfig(
-            **l4a.model_dump(exclude={"model", "note_extract_interval_messages"})
+            **l4a.model_dump(exclude={"model", "note_extract_interval_messages", "system_rules"})
         ),
         ring_buffer_size=behavior.m0.ring_buffer_size,
         memory=MemoryConfig(

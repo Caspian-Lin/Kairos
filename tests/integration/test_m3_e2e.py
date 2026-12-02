@@ -859,7 +859,7 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
             "reaction",
             "chat",
         ]
-        assert gate["messages"][:-1] == main["messages"][:-3]
+        assert gate["messages"][1:-1] == main["messages"][1:-3]
         assert all(
             "<working_memory>" not in request["messages"][-1]["content"] for request in (gate, main)
         )
