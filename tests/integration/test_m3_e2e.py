@@ -149,9 +149,10 @@ async def store(bot_id: str) -> AsyncIterator[_MemoryStore | PgStore]:
     async with AsyncExitStack() as resources:
         observer = await asyncpg.connect(dsn)
         resources.push_async_callback(observer.close)
-        assert await observer.fetchval("SELECT to_regclass('inspiration_queue') IS NOT NULL"), (
-            "Run Alembic upgrade head on the disposable test database first."
-        )
+        assert await observer.fetchval(
+            "SELECT to_regclass('inspiration_queue') IS NOT NULL "
+            "AND to_regclass('memory_scratchpad') IS NOT NULL"
+        ), "Run Alembic upgrade head on the disposable test database first."
         pg = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=2))
         await pg.connect()
         resources.push_async_callback(pg.close)
@@ -704,7 +705,18 @@ async def test_e2e_admin_manual_compact_reset_and_decision_logs(
         trace = await cold.json(f"/api/traces/{decision['trace_id']}")
         assert trace["trace_id"] == decision["trace_id"]
         assert trace["outcome"] == decision["outcome"] == "SEND_DIRECT"
-        assert len(trace["steps"]) == 9
+        assert [step["stage"] for step in trace["steps"]] == [
+            "L0_ingest",
+            "L1a_rule_gate",
+            "L1b_model_gate",
+            "L1c_reaction",
+            "hot_memory_and_tools",
+            "L2_context_build",
+            "main_llm",
+            "postprocess",
+            "L3_stale_check",
+            "dispatch",
+        ]
 
 
 async def test_e2e_reply_split_trigger_names_and_poke(
@@ -905,7 +917,7 @@ async def test_preset_explicit_trigger_has_required_reply_but_model_route_can_ve
         assert rejected["outcome"] == "GATE_SILENT"
         trace = await case.json(f"/api/traces/{rejected['trace_id']}")
         gate = next(item for item in trace["steps"] if item["stage"] == "L1b_model_gate")
-        assert gate["detail"]["rounds"][0]["error_type"] == "invalid_json"
+        assert gate["detail"]["error_type"] == "invalid_json"
         await case.peer.expect_no_send()
 
         case.providers.plan("chat", "先回答点名的问题")

@@ -829,9 +829,8 @@ async def test_epoch_context_is_summarized_and_restored_across_restart(
             "enabled": True,
             "input_token_budget": 768,
             "trigger_tokens": 512,
-            "target_summary_tokens": 64,
+            "target_summary_tokens": 128,
             "epoch_soft_messages": 2,
-            "epoch_trigger_messages": 4,
             "max_persisted_summaries": 2,
         },
     }
@@ -856,11 +855,12 @@ async def test_epoch_context_is_summarized_and_restored_across_restart(
 
     summary = await first_run.store.first_summary(_LIN_BOT_ID, _GROUP)
     assert summary.summary_text == summary_text and summary.covered_until_msg_id == "92"
+    assert summary.uses_receipt_order
     assert summary.covered_until_at == datetime.fromtimestamp(timestamp + 1, UTC)
     (worker_request,) = [
         request for request in first_run.model.received if request["model"] == _WORKER_MODEL
     ]
-    assert worker_request["model"] == _WORKER_MODEL and worker_request["max_tokens"] == 64
+    assert worker_request["model"] == _WORKER_MODEL and worker_request["max_tokens"] == 128
     assert "旧记录甲" in worker_request["messages"][1]["content"]
     assert "旧记录乙" in worker_request["messages"][1]["content"]
     assert "续接第一条" not in worker_request["messages"][1]["content"]
@@ -946,6 +946,9 @@ async def test_rpm_limits_ambient_gate_and_direct_mentions_still_pass(make_repla
         log["event"] == "group_trigger_filtered" and log["reason"] == "provider_rpm_limit"
         for log in logs
     )
+    deferred = await case.store.next_audit()
+    assert (deferred.stale_action, deferred.action_type) == ("FILTERED", "silent")
+    assert deferred.gate_output["l1a_reason"] == "provider_rpm_limit"
     assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _CHAT_MODEL] * 2
 
     await case.lin.group_message(123, f"[CQ:at,qq={_LIN_ID}]在吗？")
