@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from kairos.config import BotProfile, CoalesceConfig, DebounceConfig
+from kairos.config import BotProfile, CoalesceConfig
 from kairos.harness.compactor import DefaultContextCompactor
 from kairos.models import (
     BotFsmState,
@@ -116,7 +116,7 @@ def test_rpm_guard_promotes_ambient_batches_and_defers_model_gated_quotes(
 ) -> None:
     profile = session.profile
     profile.gate.enabled = True
-    adaptive = GroupSession(profile, _GROUP, adaptive=True)
+    adaptive = GroupSession(profile, _GROUP)
     ordinary = _ingest(adaptive, 1, "群友分享了一条消息")
     assert adaptive.coalescer.add_message(ordinary, now=0, slot_utilization=0.7) == (4, True)
     assert adaptive.coalescer.status(now=0, slot_utilization=0.7).tier is CoalesceTier.ACTIVE
@@ -142,7 +142,7 @@ async def test_adaptive_fast_lane_preserves_direct_trigger_and_raw_epoch(
     profile = session.profile
     profile.compaction.enabled = True
     profile.coalesce = CoalesceConfig(fast_quiet_seconds=0)
-    adaptive = GroupSession(profile, _GROUP, adaptive=True)
+    adaptive = GroupSession(profile, _GROUP)
     try:
         normal = _ingest(adaptive, 1, "这里有个问题")
         direct = _ingest(adaptive, 2, f"[CQ:at,qq={_SELF}]")
@@ -163,16 +163,16 @@ async def test_adaptive_fast_lane_preserves_direct_trigger_and_raw_epoch(
         await adaptive.wait_closed()
 
 
-def test_ingest_coalesces_buffer_but_returns_individual_row(session: GroupSession) -> None:
+def test_ingest_appends_rows_and_refreshes_only_the_current_alias(session: GroupSession) -> None:
     first = _ingest(session, 1, "继续")
-    second, merged = session.ingest_event(_event(2, "下一句"), _HOSTED)
+    event = _event(2, "下一句").model_copy(update={"sender_card": "新名字"})
+    second, merged = session.ingest_event(event, _HOSTED)
 
-    assert merged and second is not None
-    assert second.content == "下一句"
-    assert second.msg_id == "2"
-    assert session.buffer[-1].content == "继续 / 下一句"
-    assert session.buffer[-1].sender_alias == first.sender_alias
-    assert (session.buffer[-1].msg_id, session.buffer[-1].last_msg_id) == ("1", "2")
+    assert not merged and second is not None
+    assert list(session.buffer) == [first, second]
+    assert second.content == "下一句" and second.msg_id == "2"
+    assert first.sender_alias == "U1:群友"
+    assert second.sender_alias == "U1:新名字"
     assert session.seq == 2
 
 
@@ -182,7 +182,7 @@ async def test_ingest_advances_while_pipeline_lock_is_held(session: GroupSession
         assert session.seq == 1
 
 
-def test_warmup_restores_aliases_and_rebuilds_bursts(session: GroupSession) -> None:
+def test_warmup_restores_aliases_and_individual_rows(session: GroupSession) -> None:
     other = GroupSession(session.profile, _GROUP)
     first = _ingest(other, 1, "第一条").model_copy(update={"sender_alias": "U12:历史"})
     second = _ingest(other, 2, "第二条").model_copy(update={"sender_alias": "U12:历史"})
@@ -190,12 +190,12 @@ def test_warmup_restores_aliases_and_rebuilds_bursts(session: GroupSession) -> N
     different_group = first.model_copy(update={"group_id": _GROUP + 1})
     session.warmup([different_group, first, second, sent])
 
-    assert [message.content for message in session.buffer] == ["第一条 / 第二条", "回复"]
+    assert [message.content for message in session.buffer] == ["第一条", "第二条", "回复"]
     assert list(session.bot_msg_ids) == ["sent-1"]
     assert session.seq == 3
     reply = _ingest(session, 4, "[CQ:reply,id=sent-1]继续")
     assert reply.is_reply_to_bot
-    assert reply.sender_alias == "U12:历史"
+    assert reply.sender_alias == "U12:群友"
     assert _ingest(session, 5, "我是另一位", _USER + 1).sender_alias.startswith("U13:")
 
 
@@ -212,17 +212,11 @@ def test_record_bot_messages_bounds_history_and_echo_ids(session: GroupSession) 
     assert session.bot_msg_ids[-1] == "101"
 
 
-def test_l1a_cooldown_and_trigger_mode(session: GroupSession) -> None:
+def test_disabled_gate_respects_addressing_mode(session: GroupSession) -> None:
     plain = _ingest(session, 1, "群聊")
     at_bot = _ingest(session, 2, f"[CQ:at,qq={_SELF}]你好")
-    sent = session.record_bot_message("mine", "你好", _NOW)
-    reply = _ingest(session, 3, f"[CQ:reply,id={sent.msg_id}]继续")
-    session.last_bot_reply_at = 100.0
 
-    assert session.evaluate_l1a_gate(plain, 102) == (False, "cooldown")
-    assert session.evaluate_l1a_gate(plain, 103) == (True, "pass")
-    assert session.evaluate_l1a_gate(at_bot, 102) == (True, "pass")
-    assert session.evaluate_l1a_gate(reply, 102) == (True, "pass")
+    assert session.evaluate_l1a_gate(plain, 102) == (True, "pass")
     session.profile.trigger_mode = "mention_only"
     assert session.evaluate_l1a_gate(plain, 104) == (False, "mention_only")
     assert session.evaluate_l1a_gate(at_bot, 104) == (True, "pass")
@@ -233,7 +227,6 @@ def test_l1a_checks_sleep_before_ambient_gates_and_obeys_wake_setting(
 ) -> None:
     plain = _ingest(session, 1, "群聊")
     addressed = _ingest(session, 2, f"[CQ:at,qq={_SELF}]在吗")
-    session.last_bot_reply_at = 100.0
 
     assert session.evaluate_l1a_gate(plain, 101, fsm_state=BotFsmState.SLEEPING) == (
         False,
@@ -249,8 +242,8 @@ def test_l1a_checks_sleep_before_ambient_gates_and_obeys_wake_setting(
         "fsm_sleeping",
     )
     assert session.evaluate_l1a_gate(plain, 101, fsm_state=BotFsmState.BROWSING) == (
-        False,
-        "cooldown",
+        True,
+        "pass",
     )
 
 
@@ -268,33 +261,6 @@ def test_l1a_caps_peer_turns_until_human_message(session: GroupSession) -> None:
     assert session.consecutive_peer_bot_turns == 0
     peer_after_human = _ingest(session, 5, "继续", _PEER)
     assert session.evaluate_l1a_gate(peer_after_human, 105) == (True, "pass")
-
-
-def test_l1a_energy_recovers_lazily_and_direct_address_bypasses_exhaustion(
-    session: GroupSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    now = 100.0
-    monkeypatch.setattr(group_session, "monotonic", lambda: now)
-    profile = session.profile.model_copy(deep=True)
-    profile.gate.enabled = True
-    profile.gate.energy_max = 30
-    profile.gate.energy_recover_per_min = 6
-    group = GroupSession(profile, _GROUP)
-    plain = _ingest(group, 1, "群聊")
-    mention = plain.model_copy(update={"is_at_bot": True})
-
-    assert group.energy == 30
-    group.consume_energy(profile.gate.energy_cost_reply)
-    group.consume_energy(profile.gate.energy_cost_react)
-    assert group.energy == 0
-    assert group.evaluate_l1a_gate(plain, now) == (False, "low_energy")
-    assert group.evaluate_l1a_gate(mention, now) == (True, "pass")
-    now += 60
-    assert group.evaluate_l1a_gate(plain, now) == (True, "pass")
-    assert group.energy == 6
-    now += 360
-    assert group.evaluate_l1a_gate(plain, now) == (True, "pass")
-    assert group.energy == 30
 
 
 def test_warmup_replays_only_uncovered_messages_and_tracks_threads(session: GroupSession) -> None:
@@ -326,7 +292,7 @@ def test_warmup_replays_only_uncovered_messages_and_tracks_threads(session: Grou
         compactor=DefaultContextCompactor(AsyncMock(spec=LLMClient)),
     )
     assert group.summaries == [first, second]
-    assert [message.content for message in group.buffer] == ["需要回放 / 继续"]
+    assert [message.content for message in group.buffer] == ["需要回放", "继续"]
     assert list(group.bot_msg_ids) == ["2"]
     assert group.seq == 2
     reply = _ingest(group, 5, "[CQ:reply,id=2]好的")
@@ -338,7 +304,7 @@ def test_warmup_replays_only_uncovered_messages_and_tracks_threads(session: Grou
 
 
 @pytest.mark.parametrize("direct_flag", ["is_at_bot", "is_reply_to_bot", "mentions_bot_name"])
-async def test_debounce_deadlines(
+async def test_fast_window_respects_the_batch_start(
     session: GroupSession, monkeypatch: pytest.MonkeyPatch, direct_flag: str
 ) -> None:
     # Keep real timer cancellation but advance a deterministic monotonic clock for assertions.
@@ -354,27 +320,24 @@ async def test_debounce_deadlines(
         pass
 
     session.schedule_trigger(ordinary, callback)
-    assert arm.call_args.args[0] == pytest.approx(1.8)
-    now = 1.5
-    session.schedule_trigger(ordinary, callback)
-    assert arm.call_args.args[0] == pytest.approx(1.8)
-    now = 3.0
-    session.schedule_trigger(ordinary, callback)
-    assert arm.call_args.args[0] == pytest.approx(1.5)
-    now = 3.5
+    assert arm.call_args.args[0] == pytest.approx(2.0)
+    now = 0.7
+    session.schedule_trigger(_ingest(session, 2, "还有一条新消息"), callback)
+    assert arm.call_args.args[0] == pytest.approx(2.0)
+    now = 1.1
     session.schedule_trigger(addressed, callback)
-    assert arm.call_args.args[0] == pytest.approx(0.5)
-    now = 3.75
-    session.schedule_trigger(ordinary, callback)
-    assert arm.call_args.args[0] == pytest.approx(0.25)
+    assert arm.call_args.args[0] == pytest.approx(0.4)
+    now = 1.3
+    session.schedule_trigger(_ingest(session, 3, "+1"), callback)
+    assert arm.call_count == 3
 
 
-async def test_debounce_fires_once_when_ordinary_stream_reaches_hard_deadline(
+async def test_window_fires_once_when_ordinary_stream_reaches_max_wait(
     session: GroupSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = 0.0
     monkeypatch.setattr(group_session, "monotonic", lambda: now)
-    msg = _ingest(session, 1, "连续普通消息")
+    session.coalescer = DynamicCoalescer(CoalesceConfig(calm_max_batch=20))
     triggered = asyncio.Event()
     calls: list[float] = []
 
@@ -382,17 +345,18 @@ async def test_debounce_fires_once_when_ordinary_stream_reaches_hard_deadline(
         calls.append(now)
         triggered.set()
 
-    for now in (0.0, 1.5, 3.0, 4.5):
-        session.schedule_trigger(msg, callback)
+    for index, now in enumerate((0.0, 1.5, 3.0, 4.5, 5.0), 1):
+        session.schedule_trigger(_ingest(session, index, f"连续消息 {index}"), callback)
     await asyncio.wait_for(triggered.wait(), timeout=1)
     await asyncio.sleep(0)
-    assert calls == [4.5]
+    assert calls == [5.0]
 
 
 async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
     session: GroupSession,
 ) -> None:
-    session.profile.debounce = DebounceConfig(normal_seconds=0)
+    session.profile.coalesce = CoalesceConfig(calm_quiet_seconds=0, active_quiet_seconds=0)
+    session.coalescer = DynamicCoalescer(session.profile.coalesce)
     msg = _ingest(session, 1, "触发推理")
     started = asyncio.Event()
     release = asyncio.Event()
@@ -416,7 +380,7 @@ async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
     for _ in range(10):
         session.schedule_trigger(msg, superseded)
         await asyncio.sleep(0)
-    session.schedule_trigger(msg, latest)
+    session.schedule_trigger(_ingest(session, 2, "最新的有效消息"), latest)
     assert calls == ["first"]
 
     release.set()
@@ -425,7 +389,8 @@ async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
 
 
 async def test_close_cancels_waiting_and_running_triggers(session: GroupSession) -> None:
-    session.profile.debounce = DebounceConfig(normal_seconds=0)
+    session.profile.coalesce = CoalesceConfig(calm_quiet_seconds=0, active_quiet_seconds=0)
+    session.coalescer = DynamicCoalescer(session.profile.coalesce)
     msg = _ingest(session, 1, "触发后关闭")
     started = asyncio.Event()
     cleaned = asyncio.Event()

@@ -46,7 +46,13 @@ class OneBotSender(Protocol):
     ) -> str | None: ...
 
     async def set_msg_emoji_like(
-        self, self_id: int, message_id: str, emoji_id: str, *, set_like: bool = True
+        self,
+        self_id: int,
+        message_id: str,
+        emoji_id: str,
+        *,
+        set_like: bool = True,
+        emoji_type: str | None = None,
     ) -> None: ...
 
     async def send_group_image(

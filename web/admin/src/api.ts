@@ -1,5 +1,12 @@
 import type {
   ActiveBotConfig,
+  DreamingLog,
+  MemoryBudget,
+  MemoryNote,
+  MemoryScope,
+  MemorySearch,
+  MemoryTree,
+  MemoryUser,
   ConfigYaml,
   ContextOperationResult,
   LogEntry,
@@ -94,6 +101,12 @@ export interface ApiClient {
   ) => Promise<RequestContext>;
   resetContext: (botId: string, groupId: string, clearHot: boolean) => Promise<ContextOperationResult>;
   compactContext: (botId: string, groupId: string) => Promise<ContextOperationResult>;
+  getMemoryTree: (botId: string, scope: MemoryScope, scopeId: string, budget: MemoryBudget,
+    nodeId?: string, signal?: AbortSignal) => Promise<MemoryTree>;
+  searchMemory: (botId: string, query: URLSearchParams, signal?: AbortSignal) => Promise<MemorySearch>;
+  getMemoryScratchpad: (botId: string, groupId: string, signal?: AbortSignal) => Promise<{items: MemoryNote[]}>;
+  getMemoryUsers: (botId: string, userQQ: string, signal?: AbortSignal) => Promise<{users: MemoryUser[]}>;
+  getDreamingLogs: (botId: string, signal?: AbortSignal) => Promise<{logs: DreamingLog[]}>;
   getWorkspace: (botId: string, signal?: AbortSignal) => Promise<WorkspacePayload>;
   getWorkspaceImage: (botId: string, relPath: string, signal?: AbortSignal) => Promise<Blob>;
   reloadProfiles: () => Promise<{ ok: boolean }>;
@@ -199,11 +212,10 @@ export function createApiClient(
     getBotConfig: (botId, signal) =>
       getJson<ActiveBotConfig>(`/api/bots/${encodeURIComponent(botId)}/config`, { signal }),
     previewContext: (botId, payload, signal) =>
-      getJson<RequestContext>(`/api/bots/${encodeURIComponent(botId)}/context-preview`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-        signal,
-      }),
+      getJson<RequestContext>(
+        `/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(payload.group_id_text)}/context`,
+        { signal },
+      ),
     resetContext: (botId, groupId, clearHot) =>
       getJson<ContextOperationResult>(`/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(groupId)}/context/reset`, {
         method: "POST",
@@ -214,6 +226,17 @@ export function createApiClient(
         method: "POST",
         body: "{}",
       }),
+    getMemoryTree: (botId, scope, scopeId, budget, nodeId, signal) => {
+      const params = new URLSearchParams({ scope_type: scope, scope_id: scopeId, budget: String(budget) });
+      if (nodeId) params.set("node_id", nodeId);
+      return getJson<MemoryTree>(memoryPath(botId, "tree", params), { signal });
+    },
+    searchMemory: (botId, query, signal) => getJson<MemorySearch>(memoryPath(botId, "search", query), { signal }),
+    getMemoryScratchpad: (botId, groupId, signal) =>
+      getJson<{items: MemoryNote[]}>(memoryPath(botId, "scratchpad", new URLSearchParams({group_id: groupId})), { signal }),
+    getMemoryUsers: (botId, userQQ, signal) =>
+      getJson<{users: MemoryUser[]}>(memoryPath(botId, "users", new URLSearchParams({user_qq: userQQ})), { signal }),
+    getDreamingLogs: (botId, signal) => getJson<{logs: DreamingLog[]}>(memoryPath(botId, "dreaming/logs"), { signal }),
     getWorkspace: (botId, signal) =>
       getJson<WorkspacePayload>(`/api/bots/${encodeURIComponent(botId)}/workspace`, { signal }),
     getWorkspaceImage: async (botId, relPath, signal) => {
@@ -226,4 +249,8 @@ export function createApiClient(
     restartProcess: () =>
       getJson<{ ok: boolean }>("/api/control/restart", { method: "POST", body: "{}" }),
   };
+}
+
+function memoryPath(botId: string, endpoint: string, params?: URLSearchParams): string {
+  return `/api/bots/${encodeURIComponent(botId)}/memory/${endpoint}${params ? `?${params}` : ""}`;
 }

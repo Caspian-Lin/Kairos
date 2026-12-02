@@ -1,5 +1,5 @@
 import { Fragment } from "react";
-import { AlertTriangle, ArrowDown, ArrowRight, CheckCircle2, MinusCircle, RotateCcw, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowRight, CheckCircle2, MinusCircle, XCircle } from "lucide-react";
 import type { PipelineStep, PipelineTrace, StageKey } from "../types";
 import { STAGE_META, formatMs, summarizeStep } from "../utils";
 
@@ -127,26 +127,25 @@ export function PipelineFlowchart({
               </div>
             </div>
             <div className="flow-band flow-route" data-active={consideredByGate}>
-              <div className="flow-band-label"><h3>普通群消息</h3></div>
+              <div className="flow-band-label"><h3>普通群消息或仅引用 Bot</h3></div>
               <div className="flow-gate-nodes">
                 {renderNode("L1b_model_gate")}
                 <div className="flow-connector flow-reaction-edge" data-active={tookReaction}>
                   <ArrowRight size={15} aria-hidden="true" />
-                  转反馈
+                  批量映射
                 </div>
                 {renderNode("L1c_reaction")}
               </div>
-              <div className="flow-route-exit" data-active={tookReaction}>
-                <RotateCcw size={15} aria-hidden="true" />
-                执行结果回到 L1-b，重新判断
-              </div>
               <div className="flow-gate-exits">
-                <span className="flow-route-exit" data-active={gate?.detail.action === "silent"} data-stop="true">
+                <span className="flow-route-exit" data-active={gate?.detail.speak === false && !tookReaction} data-stop="true">
                   沉默，结束本轮
                 </span>
-                <span className="flow-route-exit" data-active={gate?.detail.action === "pass"}>
+                <span className="flow-route-exit" data-active={gate?.detail.speak === true || gate?.detail.action === "pass"}>
                   <ArrowDown size={15} aria-hidden="true" />
                   放行，进入 L2
+                </span>
+                <span className="flow-route-exit" data-active={gate?.detail.speak === false && tookReaction} data-stop="true">
+                  仅反馈，结束本轮
                 </span>
               </div>
             </div>

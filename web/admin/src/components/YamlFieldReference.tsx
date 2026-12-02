@@ -37,11 +37,15 @@ export function YamlFieldReference() {
             <dt><code>bot.&lt;预设&gt;.reaction_model_key</code></dt>
             <dd>指定 L1-c 模型槽名，用于选择反馈的目标消息与表情。省略时使用门控模型槽。</dd>
             <dt><code>bot.&lt;预设&gt;.gate.decision_prompt</code></dt>
-            <dd>L1-b 的判断提示词，用于决定沉默、转反馈或放行。</dd>
+            <dd>L1-b 的判断提示词，一次决定是否发言及至多两个表情意图。</dd>
             <dt><code>bot.&lt;预设&gt;.gate.fail_open</code></dt>
             <dd><code>false</code> 表示门控失败时沉默，<code>true</code> 表示失败时放行。</dd>
-            <dt><code>gate.recent_messages_limit</code>、<code>gate.timeout_seconds</code></dt>
-            <dd>控制门控可见的近期消息数和单次请求的总时限。时限默认 6 秒，包含并发等待和模型请求。</dd>
+            <dt><code>gate.timeout_seconds</code>、<code>gate.pass_reason_to_main</code></dt>
+            <dd>限制单次门控时间，控制是否把 L1-b 判定理由传给主模型。</dd>
+            <dt><code>coalesce</code>、<code>emoji_catalog</code></dt>
+            <dd>调整三档合并窗口及 RPM 抬档、暂缓阈值，设置 QFace 索引和候选刷新。</dd>
+            <dt><code>memory.dreaming_hour_local</code>、<code>memory.dreaming_mode</code></dt>
+            <dd>设置记忆整理的本地时点，默认 4 点。模式支持关闭、试运行和执行。</dd>
           </dl>
         </section>
 

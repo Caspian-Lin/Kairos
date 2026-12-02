@@ -4,7 +4,7 @@ import type { ApiClient } from "../api";
 import type { PipelineStep } from "../types";
 import {
   OUTCOME_LABELS, REACTION_STATUS_LABELS, STAGE_META,
-  emojiLabel, errorLabel, formatMs, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
+  emojiLabel, formatMs, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
 } from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
 
@@ -138,8 +138,7 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
             </div>
           );
         }
-        const rounds = asRecords(d.rounds);
-        const needTools = asStringArray(d.need_tools);
+        const intents = asRecords(d.react_intents);
 
         return (
           <>
@@ -148,45 +147,14 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
               <Kv label="门控模型槽" value={asString(d.model_slot) || "—"} mono />
               {typeof d.timeout_seconds === "number" && <Kv label="单次门控时限" value={`${d.timeout_seconds} 秒`} />}
               <Kv label="判断理由" value={reasonLabel(d.reason)} />
-              {asNumber(d.reaction_count) !== null && (
-                <Kv label="已成功反馈" value={asNumber(d.reaction_count) ?? 0} mono />
-              )}
-              {d.candidate_target ? (
-                <Kv label="建议目标消息" value={`m${String(d.candidate_target)}`} mono />
-              ) : null}
-              {d.emoji_id ? <Kv label="建议表情" value={emojiLabel(d.emoji_id)} /> : null}
-              {d.direct_bypass ? <Kv label="直接提及" value="跳过门控模型" /> : null}
-              {needTools.length > 0 && <Kv label="建议挂载工具" value={needTools.join("、")} mono />}
+              {typeof d.speak === "boolean" && <Kv label="生成回复" value={d.speak ? "是" : "否"} />}
             </div>
-            {rounds.length > 0 && (
-              <div className="table-wrap panel" tabIndex={0} aria-label="各轮门控结果">
-                <table>
-                  <caption>各轮门控结果</caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">轮次</th>
-                      <th scope="col">决定</th>
-                      <th scope="col">理由</th>
-                      <th scope="col">剩余反馈次数</th>
-                      <th scope="col">耗时</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rounds.map((round, index) => (
-                      <tr key={index}>
-                        <td className="mono">{asNumber(round.round) ?? index + 1}</td>
-                        <td>{gateActionLabel(round.action)}</td>
-                        <td>
-                          {reasonLabel(round.reason)}
-                          {asString(round.error_type) && <div>{errorLabel(round.error_type)}</div>}
-                        </td>
-                        <td className="mono">{asNumber(round.remaining_reactions) ?? "—"}</td>
-                        <td className="mono">{formatMs(asNumber(round.latency_ms))}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+            {intents.length > 0 && (
+              <ul className="check-list" aria-label="表情意图">
+                {intents.map((intent, index) => <li className="check-row" key={index}>
+                  m{asString(intent.target_msg_id).replace(/^m/, "")} · {asString(intent.mood)}
+                </li>)}
+              </ul>
             )}
           </>
         );
@@ -197,12 +165,11 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
         if (step.status === "skipped") return <div className="note">本轮未触发表情反馈。</div>;
         if (reactions.length === 0) return <div className="note">暂无表情反馈结果。</div>;
         return (
-          <div className="table-wrap panel" tabIndex={0} aria-label="每轮表情反馈执行结果">
+          <div className="table-wrap panel" tabIndex={0} aria-label="批量表情派发结果">
             <table>
-              <caption>每轮表情反馈执行结果{d.model_slot ? ` · 模型槽 ${String(d.model_slot)}` : ""}</caption>
+              <caption>批量表情派发结果{d.model_slot ? ` · 模型槽 ${String(d.model_slot)}` : ""}</caption>
               <thead>
                 <tr>
-                  <th scope="col">门控轮次</th>
                   <th scope="col">执行结果</th>
                   <th scope="col">目标消息</th>
                   <th scope="col">表情</th>
@@ -216,7 +183,6 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
                   const summary = asString(item.summary);
                   return (
                     <tr key={index}>
-                      <td className="mono">{asNumber(item.round) ?? "—"}</td>
                       <td>
                         <span className={`badge ${status === "sent" ? "ok" : status === "failed" ? "error" : "filtered"}`}>
                           {REACTION_STATUS_LABELS[status] ?? (status || "—")}
@@ -464,6 +430,8 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
           <>
             <div className="kv-grid">
               <Kv label="解析动作" value={asString(d.action).toUpperCase() || "—"} mono />
+              {asString(d.think_hint) && <Kv label="L4-c 联想提示" value={asString(d.think_hint)} />}
+              {asString(d.note_text) && <Kv label="M1 便签" value={asString(d.note_text)} />}
               <Kv label="主模型选择沉默" value={asBool(d.vetoed) ? "是" : "否"} />
               <Kv label="防复读拦截" value={asBool(d.repeated) ? "是（相似度超阈值）" : "否"} />
               <Kv label="最高二元组相似度" value={`${sim.toFixed(3)} / ${threshold.toFixed(2)}`} mono />
