@@ -32,6 +32,7 @@ from kairos.harness.gate import ModelGate
 from kairos.harness.tool_registry import ToolRegistry
 from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
 from kairos.llm.router import LLMRouter
+from kairos.memory import pg_store
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import PgMemoryProvider
@@ -143,7 +144,7 @@ class MultiBotManager:
         self._adaptive_store = (
             adaptive_store
             if adaptive_store is not None
-            else (memory_store if isinstance(memory_store, PgStore) else None)
+            else (memory_store if isinstance(memory_store, pg_store.PgStore) else None)
         )
         self._inspiration_store = inspiration_store
         self._activity_http_client = activity_http_client
@@ -210,10 +211,8 @@ class MultiBotManager:
         }
         runtimes: dict[int, BotRuntime] = {}
         worker = None
-        if (
-            providers
-            or self._summary_store is not None
-            or any(p.workspace.enabled or p.activity.enabled for p in profiles)
+        if providers or any(
+            p.compaction.enabled or p.workspace.enabled or p.activity.enabled for p in profiles
         ):
             worker = AsyncMemoryWorker(
                 provider=_BotMemoryProviders(providers),

@@ -16,9 +16,8 @@ from aiohttp import web
 from kairos.admin.config_editor import MAX_YAML_BYTES, ConfigConflict, YamlConfigFile
 from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
-from kairos.harness.context_builder import ContextBuilder
 from kairos.memory.provider import memory_path_costs
-from kairos.models import GateDecision, MemoryNodeStatus, MemoryScope, PipelineTrace, WarmMemory
+from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
 from kairos.protocols import AdaptiveMemoryStore, WorkspaceSandboxProtocol
 from kairos.sandbox.workspace import is_workspace_image
 from kairos.telemetry.log_buffer import LogRingBuffer, redact_payload
@@ -465,19 +464,13 @@ class AdminServer:
             raise web.HTTPNotFound() from None
         if group_id is not None and not runtime._allows_group(group_id):
             raise web.HTTPNotFound(text="该群未获授权")
-        profile = runtime.profile
+        inspected = runtime.preview_context(group_id)
         session = (
             runtime.sessions.get(group_id)
             if group_id is not None
             else next(iter(runtime.sessions.values()), None)
         )
-        now = datetime.now(UTC)
-        history = list(session.buffer) if session is not None else []
-        memory = WarmMemory()
-        gate_decision = None
-        if session is not None:
-            threads = session.thread_tracker.active_threads(now) if session.thread_tracker else []
-            memory, history = runtime._hot_context(session, history, threads)
+        if session is not None and not inspected.get("gate_reason"):
             traces = self.traces.list_recent(limit=1, bot_id=bot_id, group_id=session.group_id)
             for trace in traces:
                 if session.context_reset_at and trace.started_at < session.context_reset_at:
@@ -486,23 +479,7 @@ class AdminServer:
                     if step.stage == "L1b_model_gate" and isinstance(
                         reason := step.detail.get("reason"), str
                     ):
-                        gate_decision = GateDecision(reason=reason)
-        latest = next((message for message in reversed(history) if not message.is_bot), None)
-        tools = self.manager.tool_registry.resolve_definitions(profile, profile.enabled_tools)
-        inspected = ContextBuilder.inspect_context(
-            profile,
-            history,
-            now=now,
-            warm_memory=memory,
-            attached_tools=tools,
-            force_reply=latest.is_direct_trigger if latest else False,
-            gate_decision=gate_decision,
-            token_budget=profile.compaction.input_token_budget,
-            stage="main",
-            group_id=session.group_id if session is not None else group_id,
-        )
-        if hasattr(runtime, "preview_context"):
-            inspected = runtime.preview_context(group_id)
+                        inspected["gate_reason"] = reason
         inspected["has_session"] = session is not None
         safe = redact_payload(inspected, secrets=self._secrets())
         for field in ("total_tokens", "tool_tokens", "budget_tokens"):

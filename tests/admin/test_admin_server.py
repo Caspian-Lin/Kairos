@@ -422,6 +422,23 @@ async def test_context_preview_includes_live_manual_summary_without_auto_compact
         )
 
 
+def _append_human(session, msg_id: str, text: str, at: datetime):
+    event = RawGroupEvent(
+        self_id=session.profile.self_id,
+        group_id=session.group_id,
+        msg_id=msg_id,
+        sender_qq=123,
+        sender_nickname="群友",
+        sender_card="",
+        segments=[],
+        raw_message=text,
+        timestamp=at,
+    )
+    message, _ = session.ingest_event(event, {session.profile.self_id})
+    assert message is not None
+    return message
+
+
 async def test_context_admin_preserves_adjacent_group_ids_above_javascript_precision(admin) -> None:
     server, url, _ = admin
     runtime = server.manager.get_runtime("1")
@@ -447,8 +464,8 @@ async def test_context_admin_preserves_adjacent_group_ids_above_javascript_preci
                 token_estimate=4,
             )
         )
-        session.record_bot_message("1", "待压缩内容" * 20, now)
-        session.record_bot_message("2", "稍后消息", now + timedelta(seconds=1))
+        _append_human(session, "1", "待压缩内容" * 20, now)
+        _append_human(session, "2", "稍后消息", now + timedelta(seconds=1))
 
     preview_url = f"{url}/api/bots/1/context-preview"
     context_url = f"{url}/api/bots/1/groups/{target_id}/context"
@@ -504,7 +521,7 @@ async def test_context_compact_and_reset_serialize_then_restore_from_watermark(
     assert session is not None
     start = datetime.now(UTC)
     messages = [
-        session.record_bot_message(str(index), "旧对话" * 30, start + timedelta(seconds=index))
+        _append_human(session, str(index), "旧对话" * 30, start + timedelta(seconds=index))
         for index in range(4)
     ]
     runtime._store.load_recent_messages.return_value = messages
