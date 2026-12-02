@@ -439,6 +439,23 @@ def _append_human(session, msg_id: str, text: str, at: datetime):
     return message
 
 
+def _append_human(session, msg_id: str, text: str, at: datetime):
+    event = RawGroupEvent(
+        self_id=session.profile.self_id,
+        group_id=session.group_id,
+        msg_id=msg_id,
+        sender_qq=123,
+        sender_nickname="群友",
+        sender_card="",
+        segments=[],
+        raw_message=text,
+        timestamp=at,
+    )
+    message, _ = session.ingest_event(event, {session.profile.self_id})
+    assert message is not None
+    return message
+
+
 async def test_context_admin_preserves_adjacent_group_ids_above_javascript_precision(admin) -> None:
     server, url, _ = admin
     runtime = server.manager.get_runtime("1")
