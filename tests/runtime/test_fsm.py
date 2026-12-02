@@ -1,12 +1,14 @@
 from datetime import UTC, datetime, timedelta
 
+from runtime_config_fixture import runtime_config
+
 from kairos.config import ScheduleConfig
 from kairos.models import BotFsmState
 from kairos.runtime.fsm import BioRhythmFSM
 
 
 def test_sleep_hours_follow_the_configured_timezone_and_allow_direct_wake() -> None:
-    fsm = BioRhythmFSM(ScheduleConfig(enabled=True))
+    fsm = BioRhythmFSM(runtime_config(ScheduleConfig, enabled=True))
     sleep_start = datetime(2026, 11, 30, 17, tzinfo=UTC)  # 01:00 in Shanghai
     sleep_end = datetime(2026, 12, 1, 0, tzinfo=UTC)
 
@@ -22,8 +24,12 @@ def test_sleep_hours_follow_the_configured_timezone_and_allow_direct_wake() -> N
 
 def test_browsing_has_a_cadence_and_sleep_can_start_during_a_run() -> None:
     fsm = BioRhythmFSM(
-        ScheduleConfig(
-            enabled=True, timezone="UTC", sleep_hours=(23, 7), browsing_interval_minutes=45
+        runtime_config(
+            ScheduleConfig,
+            enabled=True,
+            timezone="UTC",
+            sleep_hours=(23, 7),
+            browsing_interval_minutes=45,
         )
     )
     awake = datetime(2026, 12, 1, 22, 54, tzinfo=UTC)
@@ -44,7 +50,7 @@ def test_browsing_has_a_cadence_and_sleep_can_start_during_a_run() -> None:
 
 def test_temporary_override_and_disabled_direct_wake() -> None:
     now = datetime(2026, 12, 1, tzinfo=UTC)
-    fsm = BioRhythmFSM(ScheduleConfig(wake_on_direct_address=False))
+    fsm = BioRhythmFSM(runtime_config(ScheduleConfig, wake_on_direct_address=False))
     assert fsm.current_state(now=now) == BotFsmState.CHATTING
 
     fsm.override(BotFsmState.SLEEPING, until=now + timedelta(minutes=1))

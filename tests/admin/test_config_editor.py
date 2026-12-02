@@ -1,12 +1,22 @@
 from hashlib import sha256
 from pathlib import Path
+from textwrap import indent
 
 import pytest
+import yaml
+from runtime_config_fixture import preset_settings
 
 from kairos.admin.config_editor import ConfigConflict, YamlConfigFile
 from kairos.config import ConfigSyntaxError, load_bot_profile, load_global_config
 
-_YAML = """# configuration heading
+
+def _test_yaml() -> str:
+    anya = preset_settings()
+    del anya["persona_prompt"]
+    strict = preset_settings("strict")
+    strict["l2"]["reminder"] = "核对格式"
+    return (
+        """# configuration heading
 postgres:
   dsn: postgresql://unused
 llm_models:
@@ -22,10 +32,15 @@ bot:
     persona_prompt: | # persona comment
       大家好
       我是安雅
-  strict:
-    instruction_reminder: 核对格式
-# end of file
 """
+        + indent(yaml.safe_dump(anya, allow_unicode=True, sort_keys=False), "    ")
+        + "  strict:\n"
+        + indent(yaml.safe_dump(strict, allow_unicode=True, sort_keys=False), "    ")
+        + "# end of file\n"
+    )
+
+
+_YAML = _test_yaml()
 
 
 @pytest.fixture
@@ -51,7 +66,7 @@ def test_save_keeps_exact_yaml_and_file_permissions(editor: tuple[YamlConfigFile
     assert list(path.parent.iterdir()) == [path]
 
     profile = load_bot_profile(load_global_config(path))
-    assert profile.prompt_style == "strict" and profile.instruction_reminder == "核对格式"
+    assert profile.prompt_style == "strict" and profile.system_reminders.l2 == "核对格式"
     assert profile.llm["chat"].model == "updated-model"
     assert profile.llm["chat"].api_key == "expanded-test-key"
     assert "expanded-test-key" not in updated
@@ -93,7 +108,7 @@ def test_syntax_diagnostic_includes_source_location(editor: tuple[YamlConfigFile
     "invalid",
     [
         _YAML.replace("preset: anya", "preset: missing"),
-        _YAML.replace("persona_prompt:", "chat_model_key: missing\n    persona_prompt:"),
+        _YAML.replace("    l2:\n      model: chat", "    l2:\n      model: missing", 1),
         _YAML.replace("provider: openai", "provider: unsupported"),
         _YAML.replace("KAIROS_TEST_ADMIN_KEY", "KAIROS_TEST_UNSET_EDITOR_KEY"),
         _YAML + "logging: {level: INOF}\n",
@@ -146,16 +161,18 @@ def test_rejects_symlink_to_another_file(editor: tuple[YamlConfigFile, Path]) ->
     assert tool.read() == (source, revision)
 
 
-def test_save_validates_and_reloads_m4_fields(editor: tuple[YamlConfigFile, Path]) -> None:
+def test_save_validates_and_reloads_stage_fields(editor: tuple[YamlConfigFile, Path]) -> None:
     tool, path = editor
     source, revision = tool.read()
-    updated = source.replace(
-        "  anya:",
-        "  anya:\n"
-        "    gate: {pass_reason_to_main: false}\n"
-        "    coalesce: {active_rate_max: 30}\n"
-        "    emoji_catalog: {qface_index_path: tmp-qface.json}\n"
-        "    memory: {dreaming_hour_local: 5}",
+    updated = (
+        source.replace("pass_reason_to_main: true", "pass_reason_to_main: false", 1)
+        .replace("active_rate_max: 25", "active_rate_max: 30", 1)
+        .replace(
+            "qface_index_path: data/emoji/qface_index_v2.json",
+            "qface_index_path: tmp-qface.json",
+            1,
+        )
+        .replace("hour_local: 4", "hour_local: 5", 1)
     )
     revision = tool.save(updated, revision)
     profile = load_bot_profile(load_global_config(path))
@@ -163,6 +180,6 @@ def test_save_validates_and_reloads_m4_fields(editor: tuple[YamlConfigFile, Path
     assert profile.coalesce.active_rate_max == 30
     assert profile.emoji_catalog.qface_index_path == "tmp-qface.json"
     assert profile.memory.dreaming_hour_local == 5
-    with pytest.raises(ValueError, match="dreaming_hour_local"):
-        tool.save(updated.replace("dreaming_hour_local: 5", "dreaming_hour_local: 25"), revision)
+    with pytest.raises(ValueError, match=r"l4d\.hour_local"):
+        tool.save(updated.replace("hour_local: 5", "hour_local: 25", 1), revision)
     assert tool.read() == (updated, revision)

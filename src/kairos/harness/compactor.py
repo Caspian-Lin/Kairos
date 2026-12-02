@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 
 import structlog
 
-from kairos.config import BotProfile, CompactionConfig
+from kairos.config import BotProfile
 from kairos.models import ChatMessage, CompactionOutcome, ContextSummary, NormalizedMessage
 from kairos.protocols import ContextCompactor, LLMClient
 
@@ -104,17 +104,6 @@ def _after_watermark(
     ]
 
 
-def _uses_legacy_budget(settings: CompactionConfig) -> bool:
-    fields = settings.model_fields_set
-    return bool(fields & {"input_token_budget", "trigger_ratio", "summary_max_tokens"}) and not (
-        fields & {"trigger_tokens", "target_summary_tokens", "max_retries"}
-    )
-
-
-def _epoch_trigger_budget(settings: CompactionConfig) -> int:
-    return min(settings.trigger_tokens, int(settings.input_token_budget * settings.trigger_ratio))
-
-
 def _message_cost(message: NormalizedMessage) -> int:
     return 10 + estimate_tokens(f"{message.sender_alias} {message.content}")
 
@@ -131,7 +120,7 @@ def _epoch_chunk(
         return []
     costs = [_message_cost(message) for message in messages]
     total = sum(costs)
-    trigger = _epoch_trigger_budget(settings)
+    trigger = settings.trigger_tokens
     head = estimate_tokens(profile.persona_prompt)
     summary_cost = estimate_tokens(summaries[-1].summary_text) if summaries else 0
     if (
@@ -189,8 +178,6 @@ class DefaultContextCompactor(ContextCompactor):
         estimated += sum(map(_message_cost, uncovered))
         if len(uncovered) >= profile.ring_buffer_size:
             return True
-        if _uses_legacy_budget(settings):
-            return estimated > settings.input_token_budget * settings.trigger_ratio
         return estimated >= settings.trigger_tokens
 
     async def compact(
@@ -275,9 +262,8 @@ class DefaultContextCompactor(ContextCompactor):
             return CompactionOutcome(status="skipped", reason="worker_model_missing")
 
         settings = profile.compaction
-        legacy_budget = not epoch and _uses_legacy_budget(settings)
-        max_attempts = 1 if legacy_budget else settings.max_retries
-        target = settings.summary_max_tokens if legacy_budget else settings.target_summary_tokens
+        max_attempts = settings.max_retries
+        target = settings.target_summary_tokens
         history = "\n".join(
             f"截至 m{summary.covered_until_msg_id}：{summary.summary_text}" for summary in summaries
         )
@@ -347,7 +333,7 @@ class DefaultContextCompactor(ContextCompactor):
             )
 
         return CompactionOutcome(
-            status="skipped" if legacy_budget else "reset_required",
+            status="reset_required",
             attempts=max_attempts,
             reason=reason,
         )

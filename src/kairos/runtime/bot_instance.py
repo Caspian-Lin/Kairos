@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
-from kairos.config import GATE_FIRST_TOKEN_TIMEOUT_SECONDS, BotProfile
+from kairos.config import BotProfile, ScheduleConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError
 from kairos.harness.compactor import DefaultContextCompactor, estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, ContextSnapshot
@@ -90,7 +90,6 @@ from kairos.telemetry.operations import (
 from kairos.telemetry.trace_store import PipelineEvent, PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
-_GREETING_TIMEZONE = ZoneInfo("Asia/Shanghai")
 _MEDIA_ACTION = re.compile(r"<\|act:(image|sticker):([^|\r\n]*)\|>")
 _DEEP_RECALL = ToolDefinition(
     name="deep_recall_memory",
@@ -107,12 +106,13 @@ _DEEP_REQUEST = re.compile(
 )
 
 
-def _online_greeting(hour: int) -> str:
+def _online_greeting(hour: int, schedule: ScheduleConfig) -> str:
+    greetings = schedule.online_greetings
     if 5 <= hour < 11:
-        return "早上好"
+        return greetings.morning
     if 11 <= hour < 18:
-        return "中午好"
-    return "晚上好"
+        return greetings.midday
+    return greetings.evening
 
 
 def _missing_reply(content: str, *, strict: bool) -> bool:
@@ -365,10 +365,10 @@ class BotRuntime:
     async def handle_online(self) -> None:
         self.start_background()
         if not self._closing and self.profile.allowed_groups and self.fsm.allows_proactive_share():
-            hour = datetime.now(_GREETING_TIMEZONE).hour
-            await self._send_status(
-                self.profile.allowed_groups[0], _online_greeting(hour), "online"
-            )
+            schedule = self.profile.schedule
+            hour = datetime.now(ZoneInfo(schedule.timezone)).hour
+            if greeting := _online_greeting(hour, schedule).strip():
+                await self._send_status(self.profile.allowed_groups[0], greeting, "online")
 
     async def handle_group_poke(self, group_id: int) -> None:
         reply = self.profile.poke_reply.strip()
@@ -506,7 +506,7 @@ class BotRuntime:
             self._start_background(self._warm_group_history(self._store), "group_history_warmup")
         if self._memory_worker is not None and self.profile.memory.enabled:
             self._memory_worker.start_adaptive_jobs(self.profile)
-            if self.profile.memory.dreaming_mode != "off":
+            if self.profile.dreaming_model_key and self.profile.memory.dreaming_mode != "off":
                 self._dreaming_task = asyncio.create_task(self._dreaming_loop())
         if self.slow_brain is not None:
             self.slow_brain.start()
@@ -543,7 +543,8 @@ class BotRuntime:
         if utilization is None:
             return 0.0
         profile = self.profile
-        return float(utilization(profile.gate_model_key or profile.chat_model_key))
+        model_key = profile.gate_model_key if profile.gate.enabled else profile.chat_model_key
+        return float(utilization(model_key)) if model_key else 0.0
 
     async def run_dreaming_due(
         self, now: datetime | None = None, *, jitter_seconds: float = 0.0
@@ -552,6 +553,7 @@ class BotRuntime:
         if (
             worker is None
             or not self.profile.memory.enabled
+            or not self.profile.dreaming_model_key
             or self.profile.memory.dreaming_mode == "off"
         ):
             return False
@@ -1465,7 +1467,8 @@ class BotRuntime:
             result = await self._llm.chat_completion(
                 profile.chat_model_key, chat_messages, session_id=session.llm_session_id
             )
-        fallback = bool(forced_reply and _missing_reply(result.content, strict=strict))
+        empty_after_retry = forced_reply and _missing_reply(result.content, strict=strict)
+        fallback = profile.empty_reply_fallback.strip() if empty_after_retry else ""
         trace.end(
             model=result.model,
             model_slot=profile.chat_model_key,
@@ -1475,7 +1478,7 @@ class BotRuntime:
             output_chars=len(result.content),
             raw_output_preview=result.content[:600],
             forced_reply_retried=retried,
-            forced_reply_fallback=fallback,
+            forced_reply_fallback=bool(fallback),
             tool_calls=[call.name for call in result.tool_calls],
             tool_results=[fact.model_dump(mode="json") for fact in facts],
         )
@@ -1485,7 +1488,7 @@ class BotRuntime:
             return "FSM_SLEEPING"
         trace.start("postprocess")
         processed = process_llm_output(
-            "我在。" if fallback else result.content,
+            (fallback or SILENT_ACTION) if empty_after_retry else result.content,
             []
             if forced_reply
             else [
@@ -1493,6 +1496,10 @@ class BotRuntime:
                 for message in history
                 if message.is_bot and message.event_kind == "message"
             ],
+            similarity_threshold=profile.reply_similarity_threshold,
+            max_bubbles=profile.reply_max_bubbles,
+            note_max_chars=profile.memory.note_max_chars,
+            think_max_chars=profile.memory.associative_hint_max_chars,
             enable_react=not forced_reply and session.m2_enabled,
             strict=strict,
             split_lines=True,
@@ -1514,10 +1521,10 @@ class BotRuntime:
             vetoed=processed.vetoed,
             forced_reply=forced_reply,
             forced_reply_retried=retried,
-            forced_reply_fallback=fallback,
+            forced_reply_fallback=bool(fallback),
             repeated=processed.repeated_dropped,
             max_similarity=processed.max_similarity,
-            similarity_threshold=0.70,
+            similarity_threshold=profile.reply_similarity_threshold,
             target_msg_id=processed.action.target_msg_id,
             emoji_id=processed.action.emoji_id,
             reply_preview=reply_text[:400],
@@ -1546,7 +1553,7 @@ class BotRuntime:
             action = "VETOED" if processed.vetoed else "DROPPED_REPEAT"
             trace.start("L3_stale_check")
             trace.end("skipped", skip_reason=action.lower())
-            if processed.vetoed and group_id in profile.debug_groups:
+            if processed.vetoed and not empty_after_retry and group_id in profile.debug_groups:
                 trace.start("dispatch")
                 await self._send_status(
                     group_id,
@@ -1677,8 +1684,8 @@ class BotRuntime:
             error_detail=decision.error_detail,
             timeout_seconds=self.profile.gate.timeout_seconds,
             response_headers_retries=self.profile.gate.response_headers_retries,
-            first_text_timeout_seconds=GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
-            model_slot=self.profile.gate_model_key or self.profile.chat_model_key,
+            first_text_timeout_seconds=self.profile.gate.first_text_timeout_seconds,
+            model_slot=self.profile.gate_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
         )
         return decision
@@ -1695,6 +1702,9 @@ class BotRuntime:
         hook = self._gate_hook
         receipts: list[GateReactionReceipt] = []
         reactions: list[NormalizedMessage] = []
+        if isinstance(hook, ModelGate) and not self.profile.reaction_model_key:
+            trace.end("skipped", reason="reaction_model_unconfigured")
+            return receipts, reactions
         targets = set(message_refs.values())
         catalog = self.emoji_catalog.candidates() if isinstance(hook, ModelGate) else ()
         if isinstance(hook, ModelGate):
@@ -1763,10 +1773,9 @@ class BotRuntime:
             "ok" if any(receipt.status == "sent" for receipt in receipts) else "filtered",
             reactions=[receipt.model_dump(mode="json") for receipt in receipts],
             model_slot=self.profile.reaction_model_key
-            or self.profile.gate_model_key
-            or self.profile.chat_model_key
             if isinstance(hook, ModelGate) and catalog
             else None,
+            timeout_seconds=self.profile.reaction_timeout_seconds,
             candidate_emojis=[
                 {
                     **entry.model_dump(include={"emoji_id", "emoji_type", "name", "mood"}),
@@ -1884,6 +1893,7 @@ class BotRuntime:
         bubbles = (
             split_reply_bubbles(
                 content,
+                max_bubbles=self.profile.reply_max_bubbles,
                 strict=self.profile.prompt_style == "strict",
                 split_lines=True,
             )
@@ -2283,7 +2293,15 @@ class SlowBrainScheduler:
                 ],
                 session_id=f"{profile.bot_id}:{event.group_id}:proactive_share",
             )
-        processed = process_llm_output(result.content, [], enable_react=False)
+        processed = process_llm_output(
+            result.content,
+            [],
+            similarity_threshold=profile.reply_similarity_threshold,
+            max_bubbles=profile.reply_max_bubbles,
+            note_max_chars=profile.memory.note_max_chars,
+            think_max_chars=profile.memory.associative_hint_max_chars,
+            enable_react=False,
+        )
         if not processed.content:
             return False
         caption = _MEDIA_ACTION.sub("", processed.content).strip()[:400]

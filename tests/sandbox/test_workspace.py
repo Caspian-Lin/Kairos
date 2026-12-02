@@ -1,3 +1,5 @@
+from runtime_config_fixture import runtime_config
+
 """Exercise workspace containment and quotas on real temporary directories."""
 
 import json
@@ -12,7 +14,9 @@ from kairos.sandbox.workspace import BotWorkspaceSandbox, WorkspacePathError, Wo
 
 
 def _workspace(root: Path, **limits: int) -> BotWorkspaceSandbox:
-    return BotWorkspaceSandbox("bot", WorkspaceConfig(root_dir=str(root), enabled=True, **limits))
+    return BotWorkspaceSandbox(
+        "bot", runtime_config(WorkspaceConfig, root_dir=str(root), enabled=True, **limits)
+    )
 
 
 def test_workspace_is_scoped_and_indexes_metadata(tmp_path: Path) -> None:
@@ -31,7 +35,9 @@ def test_workspace_is_scoped_and_indexes_metadata(tmp_path: Path) -> None:
 
     index = json.loads((workspace.root / ".index.json").read_text())
     assert index[entry.rel_path]["shared"] is True
-    other = BotWorkspaceSandbox("other", WorkspaceConfig(root_dir=str(tmp_path), enabled=True))
+    other = BotWorkspaceSandbox(
+        "other", runtime_config(WorkspaceConfig, root_dir=str(tmp_path), enabled=True)
+    )
     assert other.list_files() == []
     workspace.delete_file(entry.rel_path)
     assert workspace.usage()["files"] == 0
@@ -80,7 +86,9 @@ def test_symlinks_and_hard_links_are_never_opened(tmp_path: Path) -> None:
     assert [item.rel_path for item in workspace.list_files()] == ["notes/local.txt"]
     assert outside.read_text() == "outside"
     with pytest.raises(WorkspacePathError):
-        BotWorkspaceSandbox("../invalid", WorkspaceConfig(root_dir=str(tmp_path), enabled=True))
+        BotWorkspaceSandbox(
+            "../invalid", runtime_config(WorkspaceConfig, root_dir=str(tmp_path), enabled=True)
+        )
 
 
 def test_workspace_quota_accounts_for_overwrites_and_external_files(tmp_path: Path) -> None:

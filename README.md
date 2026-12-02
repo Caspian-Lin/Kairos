@@ -35,60 +35,29 @@ uv run --env-file .env alembic current
 
 在 `.env` 中设置 PostgreSQL 连接串、NapCat 反向 WebSocket 令牌和模型 API 密钥。数据库密码中的 URL 保留字符需要编码。`.env` 由 Git 忽略。 [.env 模板](.env.sample)
 
-首次启动时，将下面的内容保存为 `config/global.yaml`，填入 NapCat 登录的实际 QQ 号和测试群号。空的 `allowed_groups` 列表允许接入所有群。`bot.preset` 选择 `anya` 或 `strict`，分别沿用 Bot ID `1` 和 `2`。两种预设共享账号和模型配置，历史消息、记忆和工作区按 Bot ID 隔离。
+首次启动时，复制注释模板并填写 `bot.self_id` 和 `bot.allowed_groups`。空的 `allowed_groups` 列表允许接入所有群。 [global.example.yaml](config/global.example.yaml)
 
-完整的字段、合法值、大小写、范围和默认配置见注释版 [global.example.yaml](config/global.example.yaml)。
-
-```yaml
-postgres:  # 群消息和决策日志的数据库设置。
-  dsn: "${KAIROS_PG_DSN}"  # PostgreSQL 连接串。
-onebot_ws:  # NapCat 反向 WebSocket 设置。
-  access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"  # 与 NapCat 客户端的令牌一致。
-llm_models:  # 以名称定义模型槽，供不同阶段引用。
-  chat:  # L2 主模型槽。
-    provider: google_ai_studio  # 从 Google AI Studio 获取模型服务。
-    api_format: gemini_generate_content  # 使用 Gemini GenerateContent 协议。
-    model: gemini-3.5-flash-lite  # 服务商的模型标识。
-    api_key: "${GEMINI_API_KEY}"  # 从 .env 读取 API 密钥。
-    thinking_level: minimal  # 可选 minimal、low、medium、high，须由模型支持。
-  gate:  # L1-b 门控模型槽，L1-c 默认复用。
-    provider: google_ai_studio  # 门控可选择独立的模型服务商。
-    api_format: gemini_generate_content  # 须与服务商匹配。
-    model: gemini-3.5-flash-lite  # 门控模型标识。
-    api_key: "${GEMINI_API_KEY}"  # 从 .env 读取 API 密钥。
-    thinking_level: minimal  # 门控优先使用低延迟的思考级别。
-bot:  # 账号、群白名单和当前预设。
-  preset: anya  # anya 运行群聊伙伴，strict 运行严格测试 Bot。
-  self_id: 10000000000000001  # 替换为 NapCat 登录的实际 QQ 号。
-  allowed_groups: [123456789]  # 替换为实际测试群号。
-  anya:  # Anya 的行为覆盖项。
-    trigger_names: [Anya, 安雅]  # 触发词命中后直达 L2，英文忽略大小写。
-    gate_model_key: gate  # 引用 llm_models 下的模型槽名称。
-    system_reminders:  # 各阶段的提示正文，支持 YAML 多行字符串。
-      l1b: |-
-        有明确问题或对方在继续讨论时再发言。
-      l1c: |-
-        优先选与情绪贴合的表情。
-      l2: |-
-        先回答对方问的事，群聊回复保持简短。
-    gate:  # 普通群消息的门控设置。
-      timeout_seconds: 6.0  # 每次等待 HTTP 响应头的时限，也是表情模型的单次请求时限。
-      response_headers_retries: 2  # 未收到 HTTP 响应头时额外重试的次数。
-      fail_open: false  # 其他门控错误发生时，false 沉默，true 放行。
-      decision_prompt: 话题无关时沉默。适合简短反馈时贴表情。感兴趣或对方明确回应我时放行。  # 门控判定标准。
+```sh
+cp config/global.example.yaml config/global.yaml
 ```
 
-`bot.anya` 和 `bot.strict` 可分别覆盖对应预设的行为字段。更改 `bot` 或 `llm_models` 后，可在管理台保存并热重载。连接、日志、Admin 监听设置和 `.env` 在启动时加载。
+Kairos 从 `config/global.yaml` 读取配置。`bot.preset` 只接受 `anya` 和 `strict`，分别沿用 Bot ID `1` 和 `2`。两套预设共享账号、白名单和模型槽定义，历史消息、记忆和工作区按 Bot ID 隔离。
 
-`system_reminders.l1b` 优先于 `gate.decision_prompt`，`l1c` 配置表情模型尾注，`l2` 配置主模型尾注。省略字段或设为 `null` 使用默认提示，设为 `""` 省略该阶段的 `<system-reminder>` 块。自定义块使用 YAML 中的正文，运行信息和协议说明单独提供。尾注独立于 `memory.enabled`。便签使用 `<|act:note:便签正文|>`，写入 M1 需要启用记忆。
+在 `bot.<预设>` 下按阶段修改 `l0`、`l1a` 至 `l4d`、`m0` 至 `m2`。各阶段的 `model` 填写 `llm_models` 中对应的槽名。模板中的 YAML 别名表示两套预设明确共用该阶段配置。各设置行下方的注释列出含义和允许的值。
+
+从旧配置升级时，保留顶层数据库、OneBot、日志、Admin 和模型定义。按模板重整 `bot.anya` 和 `bot.strict`，把原来的合并窗口、门控、表情目录、过期校验与记忆设置分别填入 `l0`、`l1b`、`l1c.catalog`、`l3`、`m1` 和 `m2`。
+
+`l1b.reminder`、`l1c.reminder` 和 `l2.reminder` 分别设置门控、表情和主模型的补充提示。省略或填 `""` 时该阶段的附加提示为空。多行正文用 `|-` 开始，并继续缩进。便签用 `<|act:note:便签正文|>`，由 `m1.enabled` 控制记忆写入，单条字符数、存留条数和有效期均在 `m1` 设置。
+
+修改 `bot` 或 `llm_models` 后，可在管理台保存并热重载。连接、日志、Admin 监听设置和 `.env` 在启动时加载。
 
 M0 用 `<#1 [时间] [U1:昵称]>` 标记消息，用 `<回复 #1：原文>` 显示引用。普通回复输出正文。L2 可在开头用 `<回复 #1>` 指定引用目标，该目标优先于 L3 自动引用。L3 的整条回复过期检查仍然生效。
 
-管理台 YAML 编辑器支持全屏、搜索高亮和跳转到行。点击行号旁的箭头可逐级折叠配置块和多行文本。编辑器内可用 Ctrl+F 或 Cmd+F 搜索，Esc 可退出搜索或全屏。
+管理台 YAML 编辑器支持全屏、搜索高亮和跳转到行。点击行号旁的箭头可逐级折叠配置块、多行文本和单行配置下方的注释。编辑器内可用 Ctrl+F 或 Cmd+F 搜索，Esc 可退出搜索或全屏。
 
 `provider` 选择默认地址和认证方式，`api_format` 选择请求和响应格式。OpenCode Go 可按同一个 API Key 选择不同格式，`model` 填 Go API 的模型 ID。
 
-每个模型可配置 `max_tokens`、`max_concurrency`、`max_retries`、`timeout_connect` 和 `timeout_read`。兼容代理的 `base_url` 写到 API 版本，例如 `https://your-provider.example/v1`。`chat_model_key` 默认为 `chat`，不同用途可引用同一个槽。
+每个模型可配置 `max_tokens`、`max_concurrency`、`max_retries`、`timeout_connect` 和 `timeout_read`。请求采样温度统一由 `llm_models.<槽名>.temperature` 控制。兼容代理的 `base_url` 写到 API 版本，例如 `https://your-provider.example/v1`。不同阶段可显式引用同一个槽。
 
 ```sh
 make dev
@@ -133,25 +102,23 @@ Kairos 的反向监听端口写在 `config/global.yaml` 的 `onebot_ws.port`，�
 
 这条 WebSocket 连接的令牌取 `KAIROS_ONEBOT_ACCESS_TOKEN` 的值。在 `config/global.yaml` 中填好 `bot.self_id` 和 `bot.allowed_groups`，再运行 `make kairos`。启用连接后，在白名单群内 `@` Bot 验证收发。联调结束后停用新增连接，再按 Ctrl+C 清理本次启动的进程。
 
-NapCat 连接 Kairos 后，Kairos 会查询 QQ 账号的在线状态。在线时，Bot 按北京时间向 `allowed_groups` 中的第一个群发送「早上好」「中午好」或「晚上好」。出现 `onebot_qq_offline` 时，在 NapCat WebUI 重启 NapCat 并重新登录 QQ。群友在白名单群内戳到这个 Bot 时，Bot 会在原群回复 `QAQ`。 [本机 NapCat WebUI](http://127.0.0.1:6099/webui/)
+NapCat 连接 Kairos 后，Kairos 会查询 QQ 账号的在线状态。已设置 `schedule.online_greetings` 时，Bot 向 `allowed_groups` 中的第一个群发送对应时段的上线问候。出现 `onebot_qq_offline` 时，在 NapCat WebUI 重启 NapCat 并重新登录 QQ。群友在白名单群内戳到这个 Bot 时，Bot 会按 `l1a.poke_reply` 在原群回复。 [本机 NapCat WebUI](http://127.0.0.1:6099/webui/)
 
 ### 群消息处理流水线
 
-允许接入的群消息先经过 L0 规范化、去重和防抖。每个 Bot 在每个群默认保留最近 40 个消息块，逐条收发消息进入 PostgreSQL。管理台的「消息流水线」可按群查看每次执行。
+允许接入的群消息先经过 L0 规范化、去重和合并窗口。每群近期上下文容量由 `m0.ring_buffer_size` 管理，逐条收发消息进入 PostgreSQL。管理台的「消息流水线」可按群查看每次执行。
 
-1. **L1-a 规则门控**。真正的 QQ @ 或匹配 `trigger_names` 直接进入 L2。英文触发词忽略大小写，并按词边界匹配。仅引用 Bot 的消息进入 L1-b，供模型判断是否在回应。
-2. **L1-b 模型门控**。把近期群消息和 `gate.decision_prompt` 发给门控模型。门控输出是否发言及表情意图。超时后本轮沉默，等待期间收到的新消息由下一轮处理。`gate.fail_open` 控制其他请求失败或 JSON 无效时的行为。
-3. **L1-c 表情反馈**。模型从当前群的候选消息和支持的 QQ 表情中选择。Kairos 执行反馈后把目标、表情预览和回执交还 L1-b。每轮最多尝试三次反馈，之后模型决定放行或结束。
-4. **L2 主模型**。上下文包含本轮成功的表情反馈。最后一个用户轮次的 reminder 标记来源。L1-b 放行后允许输出 `<|act:silent|>`。L1-a 直达须给出正文，模型返回沉默或空文本时重试一次，再用短句兜底。
-5. **L3 和派发**。校验过期与回复引用。多行聊天正文会分气泡发送，最多三条，代码块和 JSON 保持完整。每条气泡都记录独立的 OneBot 回执。
+1. **L1-a 规则门控**。真正的 QQ @ 或匹配 `l1a.trigger_names` 直接进入 L2。英文触发词忽略大小写，并按词边界匹配。仅引用 Bot 的消息进入 L1-b，供模型判断是否在回应。
+2. **L1-b 模型门控**。模型依据近期群消息和 `l1b.reminder` 输出发言决定与表情意图。超时后本轮沉默，等待期间收到的新消息由下一轮处理。`l1b.fail_open` 控制其他请求失败或 JSON 无效时的行为。
+3. **L1-c 表情反馈**。全量门控意图一次交给表情模型。模型从近期消息和支持的 QQ 表情中选择目标与表情，Kairos 记录并派发表情反馈。
+4. **L2 主模型**。上下文带上本轮成功的表情反馈。L1-b 放行后允许输出 `<|act:silent|>`。L1-a 直达须给出正文，模型返回沉默或空文本时重试一次，仍无正文时用 `l2.empty_reply_fallback`。
+5. **L3 和派发**。校验过期与回复引用。文本按 `l2.max_reply_bubbles` 限制气泡数，代码块和 JSON 保持完整。每条气泡都记录独立的 OneBot 回执。
 
-`chat_model_key`、`gate_model_key` 和 `reaction_model_key` 引用 `config/global.yaml` 里的 `llm_models`。省略门控槽时优先使用 `gate`，其次使用主聊天槽。表情选择默认复用门控槽。管理台「Bot 配置」提供字段说明和合法选项。 [本地 Admin 管理台](#本地-admin-管理台)
-
-`gate.timeout_seconds` 默认 6 秒，用于限制 L1-b 每次等待 HTTP 响应头的时间，也是 L1-c 的单次请求总时限。L1-b 在响应头超时后最多额外重试 `gate.response_headers_retries` 次，默认 2 次，设为 `0` 可关闭。每次请求从提交到首段模型文本最多等待 10 秒。整包响应按读完响应体计时。管理台可查看各次尝试、超时阶段和脱敏后的原始错误。
+`l1b.timeout_seconds` 设置每次等待 HTTP 响应头的时限。`l1b.response_headers_retries` 设置响应头超时后额外重试次数，`0` 表示不重试。`l1b.first_text_timeout_seconds` 设置单次请求等待首段模型文本的时限。`l1c.timeout_seconds` 设置表情反馈模型的单次请求总时限。整包响应按读完响应体计时。管理台可查看各次尝试、超时阶段和脱敏后的原始错误。
 
 支持视觉输入的模型可以读取 QQ 图片和表情包。门控读取触发消息的最后一张图，主模型最多读取上下文里最近四张图。图片保持比例缩到最长边 768 像素以内，以 JPEG 附在模型请求中。GIF 等动态图片取第一帧。纯文本模型继续收到 `[图片]` 或 `[表情]` 标记。图片引用保留在运行中的会话缓冲。 [Gemini 图片格式](https://ai.google.dev/gemini-api/docs/image-understanding#supported-formats)
 
-作息、精力限制、后台记忆与活动、自动摘要和技能调用在两套运行预设中暂时冻结。依然可以通过管理台手动压缩或重置上下文。已持久化摘要可用于恢复旧会话。 [本地 Admin 管理台](#本地-admin-管理台)
+作息、后台记忆、活动和自动压缩分别由 YAML 对应阶段控制。也可通过管理台手动压缩或重置上下文。已持久化摘要可用于恢复旧会话。 [本地 Admin 管理台](#本地-admin-管理台)
 
 ### 本地 Admin 管理台
 

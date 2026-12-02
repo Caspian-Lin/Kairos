@@ -71,7 +71,7 @@ const yamlIndentGuides = ViewPlugin.fromClass(class {
   }
 }, { decorations: (plugin) => plugin.decorations });
 
-const commentedSetting = /^#\s*[\w-]+:/;
+const commentedSetting = /^#\s*(?:[\w.-]+|"[^"]+"|'[^']+'):(?:\s|$)/;
 
 const yamlSectionFolding = foldService.of((state, from, to) => {
   const line = state.doc.lineAt(from);
@@ -82,26 +82,37 @@ const yamlSectionFolding = foldService.of((state, from, to) => {
   const first = syntaxTree(state).resolveInner(start, 1);
   const commentedKey = first.name === "Comment" && commentedSetting.test(line.text.slice(indent));
   let pairEnd = 0;
+  let blockScalar = false;
   if (!commentedKey) {
     for (let node: typeof first | null = first; node?.from === start; node = node.parent) {
       if (node.name === "Pair") {
         pairEnd = node.to;
+        blockScalar = node.getChild("BlockLiteral") !== null;
         break;
       }
     }
     if (!pairEnd) return null;
   }
 
-  // Keep indented example settings with their header, including under a null value.
+  // An adjacent comment belongs to the preceding setting. A blank line or a sibling setting ends it.
   let end = to;
+  let adjacent = true;
   for (let number = line.number + 1; number <= state.doc.lines; number++) {
     const next = state.doc.line(number);
     const nextIndent = next.text.search(/\S/);
-    if (nextIndent < 0) continue;
+    if (nextIndent < 0) {
+      adjacent = false;
+      continue;
+    }
     if (nextIndent === indent && next.text[indent] === "#" &&
-        !commentedSetting.test(next.text.slice(indent))) continue;
+        !commentedSetting.test(next.text.slice(indent))) {
+      if (adjacent) end = next.to;
+      continue;
+    }
     if (nextIndent <= indent) break;
     end = next.to;
+    // For a block scalar the annotation follows its body at key indentation.
+    adjacent = blockScalar;
   }
   return end > to && end >= pairEnd ? { from: to, to: end } : null;
 });

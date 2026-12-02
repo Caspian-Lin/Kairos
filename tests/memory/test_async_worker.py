@@ -3,6 +3,8 @@ import json
 from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
+from runtime_config_fixture import runtime_config
+
 from kairos.config import BotProfile, CompactionConfig, MemoryConfig
 from kairos.memory.async_worker import AsyncMemoryWorker, HotContextCache
 from kairos.memory.pg_store import PgStore
@@ -32,17 +34,21 @@ _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
 
 def _profile(*, compaction: bool = False, worker_key: str | None = None) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id="bot",
         self_id=100,
         nickname="小满",
         persona_prompt="爱聊天",
         worker_model_key=worker_key,
-        memory=MemoryConfig(
-            enabled=True, warm_trigger_messages=2, note_extract_interval_messages=2
+        association_model_key="association" if worker_key is not None else None,
+        attribution_model_key="attribution" if worker_key is not None else None,
+        dreaming_model_key="dreaming" if worker_key is not None else None,
+        memory=runtime_config(
+            MemoryConfig, enabled=True, warm_trigger_messages=2, note_extract_interval_messages=2
         ),
-        compaction=CompactionConfig(
-            enabled=compaction, keep_recent_messages=1, max_persisted_summaries=2
+        compaction=runtime_config(
+            CompactionConfig, enabled=compaction, keep_recent_messages=1, max_persisted_summaries=2
         ),
     )
 
@@ -181,12 +187,14 @@ async def test_m4_l4c_issues_one_model_query_and_updates_the_hot_scratchpad() ->
     cache_row = _recall().model_copy(update={"origin": "l4c_assoc"})
     store.append_scratchpad.return_value = [cache_row]
     try:
-        turn = worker.schedule_association(
-            _profile(worker_key="worker"), 10, "想想宠物", [_message(3)]
-        )
+        profile = _profile(worker_key="worker")
+        profile.memory.associative_hint_max_chars = 3
+        turn = worker.schedule_association(profile, 10, "想想宠物", [_message(3)])
         assert turn is not None
         await turn
         llm.chat_completion.assert_awaited_once()
+        assert llm.chat_completion.await_args.args[0] == "association"
+        assert json.loads(llm.chat_completion.await_args.args[1][1].content)["hint"] == "想想宠"
         assert provider.recall_memory_tree.await_args.kwargs["query"] == "养猫 猫粮"
         appended = store.append_scratchpad.await_args.args[2][0]
         assert appended.origin == "l4c_assoc" and appended.source_node_id == 12
@@ -223,6 +231,7 @@ async def test_m4_attribution_invalidates_every_groups_cache_and_stale_publicati
     )
     try:
         await worker.evaluate_attributions(_profile(worker_key="worker"), at=_AT)
+        assert llm.chat_completion.await_args.args[0] == "attribution"
         store.decide_memory_attribution.assert_awaited_once_with(
             "bot",
             1,
@@ -285,6 +294,7 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
     store.apply_dreaming.return_value = None
     try:
         await worker.run_dreaming(profile, at=at)
+        assert llm.chat_completion.await_args.args[0] == "dreaming"
         record, promotions = store.apply_dreaming.await_args.args
         assert record.local_date == date(2026, 11, 28) and record.mode == "dry_run"
         assert record.changes == [{"action": "skip_recalled", "group_id": 10, "count": 1}]

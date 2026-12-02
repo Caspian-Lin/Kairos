@@ -8,6 +8,7 @@ from threading import Event
 import httpx
 import pytest
 from PIL import Image
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile, LLMAPIFormat, LLMModelConfig, LLMProvider
 from kairos.harness.context_builder import ContextBuilder
@@ -40,7 +41,9 @@ def _gif() -> bytes:
 async def test_qq_image_reaches_vision_model_as_resized_first_frame(
     provider: LLMProvider, api_format: LLMAPIFormat, model: str
 ) -> None:
-    profile = BotProfile(bot_id="1", self_id=10, nickname="Anya", persona_prompt="你叫 Anya")
+    profile = runtime_config(
+        BotProfile, bot_id="1", self_id=10, nickname="Anya", persona_prompt="你叫 Anya"
+    )
     now = datetime.now(UTC)
     event = RawGroupEvent(
         self_id=10,

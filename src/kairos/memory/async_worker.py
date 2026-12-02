@@ -793,12 +793,16 @@ class AsyncMemoryWorker:
     def schedule_note(
         self, profile: BotProfile, group_id: int, text: str
     ) -> asyncio.Task[None] | None:
+        note = text.strip()[: profile.memory.note_max_chars].rstrip()
+        if not note or not profile.memory.m1_max_notes:
+            return None
+
         async def save(store: PgStore) -> None:
             item = MemoryScratchpadItem(
                 bot_id=profile.bot_id,
                 scope_group_id=group_id,
                 origin="l2_note",
-                summary_text=text.strip()[:40],
+                summary_text=note,
             )
             event = PipelineEvent(
                 self._trace_store, profile.bot_id, group_id, "note", "L2 便签写入 M1"
@@ -810,8 +814,6 @@ class AsyncMemoryWorker:
                     )
                     self._put_scratchpad(profile.bot_id, group_id, updated)
 
-        if not text.strip() or not profile.memory.m1_max_notes:
-            return None
         return self._schedule_adaptive("l2_note", profile, group_id, save)
 
     def schedule_extraction(
@@ -875,6 +877,7 @@ class AsyncMemoryWorker:
                             "working_memory": [item.model_dump(mode="json") for item in working],
                             "evicted_messages": _dialogue(batch),
                         },
+                        model_key=profile.worker_model_key,
                         max_tokens=1200,
                     )
                 if payload is None or not isinstance(payload.get("facts"), list):
@@ -906,7 +909,9 @@ class AsyncMemoryWorker:
         hint: str,
         recent: Sequence[NormalizedMessage],
     ) -> asyncio.Task[None] | None:
-        if not hint.strip() or profile.bot_id not in self._adaptive_providers:
+        hint = hint.strip()[: profile.memory.associative_hint_max_chars].rstrip()
+        model_key = profile.association_model_key
+        if not hint or not model_key or profile.bot_id not in self._adaptive_providers:
             return None
         messages = tuple(
             msg for msg in recent[-12:] if (msg.bot_id, msg.group_id) == (profile.bot_id, group_id)
@@ -940,10 +945,11 @@ class AsyncMemoryWorker:
                             f"{group_id}:l4c",
                             '根据联想线索、对话和记忆目录生成最多三个相关检索词。仅输出 {"queries":["检索词"]}。',
                             {
-                                "hint": hint.strip()[:200],
+                                "hint": hint,
                                 "recent": _dialogue(messages),
                                 "topics": directory,
                             },
+                            model_key=model_key,
                             max_tokens=240,
                         )
                         queries = _strings(result.get("queries"), 3, 100) if result else []
@@ -1032,7 +1038,7 @@ class AsyncMemoryWorker:
         self._memory_configs[profile.bot_id] = profile.memory
         if (
             self._llm is None
-            or profile.worker_model_key is None
+            or not profile.attribution_model_key
             or profile.bot_id in self._attribution_tasks
         ):
             return
@@ -1059,7 +1065,7 @@ class AsyncMemoryWorker:
             and item.origin in {"m2_recalled", "l4c_assoc"}
             and item.source_node_id is not None
         }
-        if not node_ids or not reply_msg_id:
+        if not node_ids or not reply_msg_id or not profile.attribution_model_key:
             return None
 
         async def record(store: PgStore) -> None:
@@ -1097,7 +1103,9 @@ class AsyncMemoryWorker:
                 "l4b_attribution", self.evaluate_attributions(profile), (profile.bot_id, 0)
             )
             try:
-                await asyncio.wait_for(event.wait(), timeout=5)
+                await asyncio.wait_for(
+                    event.wait(), timeout=profile.memory.attribution_poll_seconds
+                )
             except TimeoutError:
                 continue
 
@@ -1105,7 +1113,8 @@ class AsyncMemoryWorker:
         self, profile: BotProfile, *, at: datetime | None = None
     ) -> None:
         store = self._adaptive_store
-        if store is None or not self._adaptive_allowed(profile):
+        model_key = profile.attribution_model_key
+        if store is None or not model_key or not self._adaptive_allowed(profile):
             return
         pending = await store.load_ready_attributions(
             profile.bot_id, at or datetime.now(UTC), profile.allowed_groups
@@ -1149,6 +1158,7 @@ class AsyncMemoryWorker:
                         '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。'
                         "没有后续消息时根据回复评估。没有明确反证时不要判 contradicted。",
                         cases,
+                        model_key=model_key,
                         max_tokens=900,
                     )
                     if not decision:
@@ -1191,12 +1201,13 @@ class AsyncMemoryWorker:
         instruction: str,
         data: object,
         *,
+        model_key: str | None,
         max_tokens: int,
     ) -> dict[str, Any] | None:
-        if self._llm is None or profile.worker_model_key is None:
+        if self._llm is None or not model_key:
             return None
         response = await self._llm.chat_completion(
-            profile.worker_model_key,
+            model_key,
             [
                 ChatMessage(role="system", content=instruction),
                 ChatMessage(
@@ -1218,7 +1229,12 @@ class AsyncMemoryWorker:
     ) -> DreamingAuditRecord | None:
         store = self._adaptive_store
         mode = profile.memory.dreaming_mode
-        if mode == "off" or store is None or not self._adaptive_allowed(profile):
+        if (
+            mode == "off"
+            or store is None
+            or not profile.dreaming_model_key
+            or not self._adaptive_allowed(profile)
+        ):
             return None
         timezone = ZoneInfo(profile.schedule.timezone)
         now = at or datetime.now(UTC)
@@ -1327,6 +1343,7 @@ class AsyncMemoryWorker:
             '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
             '"cue_terms":["关键词"],"related_node_id":null}]}。同一事实才可选择已有节点 ID。',
             {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            model_key=profile.dreaming_model_key,
             max_tokens=1600,
         )
         if result is None:

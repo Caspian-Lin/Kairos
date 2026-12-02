@@ -34,8 +34,6 @@ _SYSTEM_SECTION = re.compile(
 _REMINDER_START = "\n\n<system-reminder>\n"
 _REMINDER_END = "\n</system-reminder>"
 _REMINDER_TAG = re.compile(r"</?system-reminder>", re.IGNORECASE)
-_THINK_REMINDER = "可使用 <|act:think:线索|> 发起后台联想。"
-_NOTE_REMINDER = "仅有明确的短期待跟进事项时才附 <|act:note:便签|>，便签最多 40 字。"
 
 type ContextStage = Literal["gate", "main"]
 
@@ -48,9 +46,9 @@ def configured_reminder_text(text: str) -> str:
     return _REMINDER_TAG.sub(lambda match: escape(match[0], quote=False), text.strip())
 
 
-def _stage_tail(runtime: str, configured: str | None, budget: int | None) -> str:
-    guidance = runtime if configured is None else configured_reminder_text(configured)
-    runtime = "" if configured is None else runtime.strip()
+def _stage_tail(runtime: str, configured: str, budget: int | None) -> str:
+    guidance = configured_reminder_text(configured)
+    runtime = runtime.strip()
     if budget is not None:
         runtime = clip_to_tokens(runtime, budget)
         guidance = clip_to_tokens(
@@ -117,8 +115,8 @@ class ContextSnapshot:
         now: datetime | None = None,
     ) -> list[ChatMessage]:
         if stage == "gate":
-            tail = _gate_tail(profile, is_reply_to_bot)
-            configured = profile.system_reminders.l1b
+            tail = _gate_tail(is_reply_to_bot)
+            configured = profile.gate.decision_prompt
         else:
             tail = _main_tail(
                 profile,
@@ -230,6 +228,7 @@ class ContextBuilder:
                 + estimate_tokens(_join_blocks(zone_a, zone_b))
                 + estimate_tokens(_render_system([("working_memory", "")]))
                 + scratchpad_budget
+                + estimate_tokens("\n\n")
                 + tail_budget
             )
             zone_c = _bound_dialogue(zone_c, token_budget - fixed_tokens)
@@ -280,8 +279,6 @@ class ContextBuilder:
             reminders.append(
                 f"本轮由 L1-b 放行。若判断话题不适合接话，可以仅输出 {SILENT_ACTION}。"
             )
-        if configured_reminder := profile.instruction_reminder.strip():
-            reminders.append(configured_reminder)
         reminder = escape("\n".join(reminders), quote=False)
         configured = profile.system_reminders.l2
         tail = _stage_tail(reminder, configured, None)
@@ -389,7 +386,7 @@ class ContextBuilder:
 
         reminder = ""
         if (
-            force_reply is not None or profile.instruction_reminder or profile.system_reminders.l2
+            force_reply is not None or profile.system_reminders.l2 or profile.system_reminders.l2
         ) and (last_user := _last_user(request)) is not None:
             _, separator, suffix = last_user.content.rpartition(_REMINDER_START)
             if separator and suffix.endswith(_REMINDER_END):
@@ -626,7 +623,7 @@ def _working_memory(
     budget: int,
 ) -> str:
     lines: list[str] = []
-    if profile.gate.memory_snapshot_enabled:
+    if profile.memory.snapshot_enabled:
         seen_nodes: set[int] = set()
         for item in memory.scratchpad:
             if (
@@ -656,16 +653,13 @@ def _working_memory(
     return _render_system([("working_memory", body)]) if body.strip() else ""
 
 
-def _gate_tail(profile: BotProfile, is_reply_to_bot: bool) -> str:
+def _gate_tail(is_reply_to_bot: bool) -> str:
     quote_to_bot = "true" if is_reply_to_bot else "false"
-    decision = profile.gate.decision_prompt if profile.system_reminders.l1b is None else ""
-    guidance = (profile.gate.persona_card, decision)
     return (
         f"判断这一轮是否参与群聊。is_reply_to_bot={quote_to_bot}。\n"
         '只输出一个 JSON 对象 {"speak":false,"react_intents":[],"reason":"简短原因"}。'
         'react_intents 最多两项，每项为 {"target_msg_id":"#1","mood":"笑哭"}，'
-        "目标必须是历史中带编号的群友发言。mood 不超过 80 字，reason 不超过 120 字。\n"
-        + escape("\n".join(filter(None, guidance)), quote=False)
+        "目标必须是历史中带编号的群友发言。mood 不超过 80 字，reason 不超过 120 字。"
     )
 
 
@@ -694,10 +688,6 @@ def _main_tail(
             lines.append("上一次没有可发送内容。请直接回答最近的明确提问。")
     else:
         lines.append(f"如需沉默，只输出 {SILENT_ACTION}。")
-    if profile.system_reminders.l2 is None:
-        lines.append(_THINK_REMINDER + _NOTE_REMINDER + "动作标记必须以 |> 结束。")
-    if profile.instruction_reminder:
-        lines.append(escape(profile.instruction_reminder, quote=False))
     if profile.gate.pass_reason_to_main and gate_decision and gate_decision.reason:
         lines.append(f"L1-b gate_reason：{escape(gate_decision.reason[:120], quote=False)}")
     if enable_react:
@@ -815,7 +805,7 @@ def _system_sections(
         or profile.compaction.enabled
         or profile.memory.enabled
         or profile.prompt_style == "strict"
-        or profile.instruction_reminder
+        or profile.system_reminders.l2
         or profile.enabled_tools
     ):
         return [

@@ -53,7 +53,9 @@ class OpenAICompatibleImageGen:
     async def generate(self, prompt: str, config: ImageGenConfig) -> bytes:
         if config.provider != "openai_compatible":
             raise ValueError("Unsupported image provider")
-        base = (config.base_url or "https://api.openai.com/v1").rstrip("/")
+        if not config.base_url:
+            raise ValueError("Image generator base URL is required")
+        base = config.base_url.rstrip("/")
         headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
         body: dict[str, object] = {"model": config.model, "prompt": prompt, "n": 1}
         if not config.model.startswith("gpt-image-"):

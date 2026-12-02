@@ -1,3 +1,5 @@
+from runtime_config_fixture import runtime_config
+
 """Replay groups across OneBot v11 WebSockets and model HTTP APIs."""
 
 import asyncio
@@ -319,8 +321,9 @@ def _replay_profiles(
                 thinking_level="minimal",
             )
         profiles.append(
-            BotProfile.model_validate(
-                {
+            runtime_config(
+                BotProfile,
+                **{
                     "bot_id": bot_id,
                     "self_id": self_id,
                     "nickname": nickname,
@@ -340,9 +343,9 @@ def _replay_profiles(
                         "fast_quiet_seconds": 0.015,
                         "fast_max_seconds": 0.05,
                     },
-                    "rate_limit": {"cooldown_seconds": 0, "peer_bot_max_turns": 2},
+                    "rate_limit": {"peer_bot_max_turns": 2},
                     **options,
-                }
+                },
             )
         )
     return profiles
@@ -458,7 +461,9 @@ async def test_bots_can_share_a_slot_name_with_different_formats_and_keys(make_r
 async def test_online_and_group_poke_send_status_messages(
     make_replay, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(bot_instance, "_online_greeting", lambda _hour: "中午好")
+    monkeypatch.setattr(
+        bot_instance, "_online_greeting", lambda _hour, schedule: schedule.online_greetings.midday
+    )
     case = await make_replay(status_messages=True, trigger_mode="mention_only")
     assert (await case.lin.next_send()).segments == _text("中午好")
     assert (await case.chen.next_send()).segments == _text("中午好")
@@ -730,7 +735,7 @@ def _gate_options(**settings: Any) -> dict[str, Any]:
         "reaction_model_key": "reaction",
         "gate": {
             "enabled": True,
-            "persona_card": "爱聊做饭",
+            "decision_prompt": "爱聊做饭",
             **settings,
         },
     }

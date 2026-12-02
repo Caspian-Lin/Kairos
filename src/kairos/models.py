@@ -131,7 +131,7 @@ class BotAction(BaseModel):
     target_msg_id: str | None = None
     emoji_id: str | None = None
     think_hint: str | None = None
-    note_text: str | None = Field(default=None, max_length=40)
+    note_text: str | None = None
 
 
 class GateAction(StrEnum):

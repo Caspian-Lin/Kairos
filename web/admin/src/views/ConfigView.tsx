@@ -17,6 +17,11 @@ const MODEL_ROLES = [
   ["chat", "主模型"],
   ["gate", "模型门控"],
   ["reaction", "表情反馈"],
+  ["l4a", "压缩与提取"],
+  ["l4b", "反馈归因"],
+  ["l4c", "联想"],
+  ["l4d", "记忆整理"],
+  ["activity", "活动"],
 ] as const;
 
 interface EditorState extends ConfigYaml {
@@ -36,7 +41,6 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
   const dirty = editor !== null && editor.source !== editor.savedSource;
   const diagnostic = editor?.diagnostic;
   const busy = reading || saving;
-  const gateInstruction = config?.system_reminders?.l1b ?? config?.gate.decision_prompt;
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const status = await api.getStatus(signal);
@@ -256,14 +260,15 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
             <p className="config-hint">
               修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
             </p>
-            <details className="section-box">
-              <summary>预设提示词</summary>
-              <div className="section-box-body">
-                <p className="config-prompt">{config.persona_prompt}</p>
-                {config.instruction_reminder && <p className="config-prompt">{config.instruction_reminder}</p>}
-                {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
-              </div>
-            </details>
+            {(config.persona_prompt || config.system_reminders?.l2) && (
+              <details className="section-box">
+                <summary>预设提示词</summary>
+                <div className="section-box-body">
+                  {config.persona_prompt && <p className="config-prompt">{config.persona_prompt}</p>}
+                  {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
+                </div>
+              </details>
+            )}
           </section>
 
           <section className="panel panel-pad config-section" aria-labelledby="config-gate">
@@ -276,9 +281,7 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               <dt>必回触发</dt>
               <dd>{config.trigger_names?.length ? `@ Bot 或命中触发词 ${config.trigger_names.join("、")}` : "@ Bot"}</dd>
               <dt>L1-b 模型门控</dt>
-              <dd>普通群消息进入门控</dd>
-              <dt>门控窗口</dt>
-              <dd>最近 {config.gate.recent_messages_limit} 条</dd>
+              <dd>{config.gate.enabled ? "普通群消息进入门控" : "已关闭"}</dd>
               <dt>等待 HTTP 响应头</dt>
               <dd>{config.gate.timeout_seconds} 秒{config.gate.response_headers_retries != null &&
                 ` · 超时重试 ${config.gate.response_headers_retries} 次`}</dd>
@@ -288,10 +291,16 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               </>}
               <dt>其他门控错误</dt>
               <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
-              {gateInstruction && (
+              {config.gate.decision_prompt && (
                 <>
                   <dt>门控判断提示词</dt>
-                  <dd className="config-prompt">{gateInstruction}</dd>
+                  <dd className="config-prompt">{config.gate.decision_prompt}</dd>
+                </>
+              )}
+              {config.reaction && (
+                <>
+                  <dt>L1-c 表情候选上下文</dt>
+                  <dd>最近 {config.reaction.recent_messages_limit} 条 · 请求时限 {config.reaction.timeout_seconds} 秒</dd>
                 </>
               )}
               {config.system_reminders?.l1c && (

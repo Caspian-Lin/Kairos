@@ -235,7 +235,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         self._max_notes = max_notes_recalled
         self._max_summaries = max_persisted_summaries
         self._adaptive_store = adaptive_store
-        self._memory_config = memory_config or MemoryConfig()
+        self._memory_config = memory_config
 
     async def recall(
         self,
@@ -288,7 +288,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         query: str | None = None,
     ) -> list[MemoryRecallHit]:
         store = self._adaptive_store
-        if store is None or not self._max_notes:
+        config = self._memory_config
+        if store is None or config is None or not self._max_notes:
             return []
         scoped_messages = [
             message
@@ -302,9 +303,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         terms = _keywords((query,), 12) if query is not None else extract_keywords(scoped_messages)
         if not terms and query and query.strip():
             terms = [query.strip().casefold()[:256]]
-        budget = (
-            self._memory_config.deep_budget if deep_recall else self._memory_config.normal_budget
-        )
+        budget = config.deep_budget if deep_recall else config.normal_budget
         trees = await asyncio.gather(
             store.load_memory_tree(bot_id, "group", group_id),
             *(store.load_memory_tree(bot_id, "user", qq) for qq in users),
@@ -364,6 +363,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         recent_messages: Sequence[NormalizedMessage],
     ) -> WarmMemory:
         store = self._adaptive_store
+        config = self._memory_config
         assert store is not None
         users = list(dict.fromkeys(active_user_qqs))[: self._max_impressions]
         local, global_profiles, summaries, hits = await asyncio.gather(
@@ -396,10 +396,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         )
         scratchpad = await _load(
             "scratchpad",
-            store.append_scratchpad(
-                bot_id, group_id, recall_items(bot_id, group_id, hits), self._memory_config
-            )
-            if hits
+            store.append_scratchpad(bot_id, group_id, recall_items(bot_id, group_id, hits), config)
+            if hits and config is not None
             else store.load_scratchpad(bot_id, group_id),
             bot_id,
             group_id,

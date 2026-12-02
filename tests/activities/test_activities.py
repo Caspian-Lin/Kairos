@@ -1,3 +1,5 @@
+from runtime_config_fixture import runtime_config
+
 """Slow-brain activity and cache contracts using deterministic HTTP responses."""
 
 import asyncio
@@ -46,13 +48,15 @@ _NOW = datetime(2026, 12, 1, tzinfo=UTC)
 
 
 def _profile(tmp_path: Path, **settings: object) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id="bot",
         self_id=10,
         nickname="小满",
         persona_prompt="喜欢阴天和旧建筑",
         worker_model_key="worker",
-        workspace=WorkspaceConfig(enabled=True, root_dir=str(tmp_path)),
+        activity_model_key="worker",
+        workspace=runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path)),
     ).model_copy(update=settings)
 
 
@@ -67,7 +71,9 @@ async def test_rss_and_atom_scoring_notes_and_limited_url_storage(tmp_path: Path
         "https://feeds.example.test/rss",
         "https://feeds.example.test/atom",
     ]
-    profile = _profile(tmp_path, activity=ActivityConfig(enabled=True, rss_feeds=urls))
+    profile = _profile(
+        tmp_path, activity=runtime_config(ActivityConfig, enabled=True, rss_feeds=urls)
+    )
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
     bodies = {
         "/rss": """
@@ -126,7 +132,8 @@ async def test_rss_and_atom_scoring_notes_and_limited_url_storage(tmp_path: Path
 async def test_invalid_feed_and_redirect_do_not_stop_other_feeds(tmp_path: Path) -> None:
     profile = _profile(
         tmp_path,
-        activity=ActivityConfig(
+        activity=runtime_config(
+            ActivityConfig,
             enabled=True,
             rss_feeds=[
                 f"https://feed.example.test/{path}" for path in ("xml", "redirect", "valid")
@@ -159,7 +166,9 @@ async def test_invalid_feed_and_redirect_do_not_stop_other_feeds(tmp_path: Path)
 async def test_rss_rating_error_preserves_valid_entries_before_and_after(tmp_path: Path) -> None:
     profile = _profile(
         tmp_path,
-        activity=ActivityConfig(enabled=True, rss_feeds=["https://feed.example.test/rss"]),
+        activity=runtime_config(
+            ActivityConfig, enabled=True, rss_feeds=["https://feed.example.test/rss"]
+        ),
     )
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
     feed = (
@@ -188,7 +197,8 @@ async def test_rss_rating_error_preserves_valid_entries_before_and_after(tmp_pat
 async def test_image_provider_uses_inline_bytes_and_per_bot_cooldown(tmp_path: Path) -> None:
     profile = _profile(
         tmp_path,
-        image_gen=ImageGenConfig(
+        image_gen=runtime_config(
+            ImageGenConfig,
             enabled=True,
             model="image-model",
             base_url="https://images.example.test/v1/",
@@ -228,8 +238,11 @@ async def test_image_provider_uses_inline_bytes_and_per_bot_cooldown(tmp_path: P
 async def test_image_provider_rejects_url_results_without_fetching_them(tmp_path: Path) -> None:
     profile = _profile(
         tmp_path,
-        image_gen=ImageGenConfig(
-            enabled=True, model="image-model", base_url="https://images.example.test/v1"
+        image_gen=runtime_config(
+            ImageGenConfig,
+            enabled=True,
+            model="image-model",
+            base_url="https://images.example.test/v1",
         ),
     )
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
@@ -298,7 +311,7 @@ def _summary(number: int, text: str) -> ContextSummary:
 
 
 async def test_hot_workspace_and_latent_recall_stay_off_the_calling_path(tmp_path: Path) -> None:
-    profile = _profile(tmp_path, activity=ActivityConfig(enabled=True))
+    profile = _profile(tmp_path, activity=runtime_config(ActivityConfig, enabled=True))
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
     artwork = workspace.write_file("artworks/cloud.png", _PNG, caption="雨天")
     now = datetime.now(UTC)
@@ -334,7 +347,7 @@ async def test_hot_workspace_and_latent_recall_stay_off_the_calling_path(tmp_pat
 
 
 async def test_durable_reset_disarms_inflight_warmup(tmp_path: Path) -> None:
-    profile = _profile(tmp_path, memory=MemoryConfig(enabled=True))
+    profile = _profile(tmp_path, memory=runtime_config(MemoryConfig, enabled=True))
     provider = AsyncMock(spec=MemoryProvider)
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -361,7 +374,9 @@ async def test_durable_reset_disarms_inflight_warmup(tmp_path: Path) -> None:
 
 
 async def test_manual_compaction_supersedes_older_inflight_compaction(tmp_path: Path) -> None:
-    profile = _profile(tmp_path, compaction=CompactionConfig(enabled=True, keep_recent_messages=1))
+    profile = _profile(
+        tmp_path, compaction=runtime_config(CompactionConfig, enabled=True, keep_recent_messages=1)
+    )
     store = AsyncMock(spec=SummaryStore)
     compactor = Mock(spec=ContextCompactor)
     compactor.should_compact.return_value = True

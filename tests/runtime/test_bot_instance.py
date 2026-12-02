@@ -13,6 +13,7 @@ import httpx
 import pytest
 from aiohttp import ClientSession
 from conftest import FakeSender, FakeStore
+from runtime_config_fixture import runtime_config
 from structlog.testing import capture_logs
 
 from kairos import main as entry_point
@@ -23,7 +24,7 @@ from kairos.config import (
     GlobalConfig,
     OneBotWSConfig,
     PostgresConfig,
-    RateLimitConfig,
+    ScheduleConfig,
     WorkspaceConfig,
 )
 from kairos.gateway.onebot_ws import OneBotSendError, OneBotWSGateway
@@ -69,24 +70,25 @@ _REPLY = "收到，下次见。"
     ],
 )
 def test_online_greeting_time_buckets(hour: int, greeting: str) -> None:
-    assert bot_instance._online_greeting(hour) == greeting
+    assert bot_instance._online_greeting(hour, runtime_config(ScheduleConfig)) == greeting
 
 
 def _profile(bot_id: str = "first", self_id: int = 1) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id=bot_id,
         self_id=self_id,
         nickname=f"昵称 {bot_id}",
         persona_prompt=f"独立人设 {bot_id}",
         chat_model_key=f"{bot_id}-model",
         trigger_mode="all_with_veto",
-        coalesce=CoalesceConfig(
+        coalesce=runtime_config(
+            CoalesceConfig,
             calm_quiet_seconds=0,
             active_quiet_seconds=0,
             burst_quiet_seconds=0,
             fast_quiet_seconds=0,
         ),
-        rate_limit=RateLimitConfig(cooldown_seconds=0),
     )
 
 
@@ -200,6 +202,44 @@ async def make_case() -> AsyncIterator[Callable[[Sequence[BotProfile]], _Runtime
             return case
 
         yield create
+
+
+@pytest.mark.parametrize("greeting", ["在这里打招呼", ""])
+async def test_online_only_sends_configured_greeting(make_case, greeting: str) -> None:
+    profile = _profile()
+    profile.allowed_groups = [_GROUP]
+    settings = profile.schedule.online_greetings
+    settings.morning = settings.midday = settings.evening = greeting
+    case = make_case([profile])
+
+    await case.manager.runtimes[1].handle_online()
+
+    if greeting:
+        assert case.sends.get_nowait() == (1, _GROUP, greeting, None)
+    else:
+        case.sender.send_group_msg.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fallback_text", ["听到啦。", ""])
+async def test_addressed_empty_reply_only_sends_explicit_fallback(
+    make_case, fallback_text: str
+) -> None:
+    profile = _profile()
+    profile.empty_reply_fallback = fallback_text
+    profile.debug_groups = [_GROUP]
+    case = make_case([profile])
+    case.llm.chat_completion.return_value = _result("")
+
+    await case.manager.handle_group_event(_event("10", mention=True))
+    audit = await case.next_audit()
+
+    assert case.llm.chat_completion.await_count == 2
+    if fallback_text:
+        assert audit.final_reply == fallback_text
+        assert case.sends.get_nowait() == (1, _GROUP, fallback_text, None)
+    else:
+        assert audit.stale_action == "VETOED"
+        case.sender.send_group_msg.assert_not_awaited()
 
 
 async def test_reply_echo_updates_history_store_and_audit(make_case) -> None:
@@ -577,7 +617,7 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     assert [call.args[0] for call in calls] == ["gate", "first-model"]
     prompt = calls[1].args[1][-1].content
     assert "初筛理由" in prompt
-    assert "<|act:think:线索|>" in prompt
+    assert "<|act:think:线索|>" not in prompt
     assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")
@@ -918,7 +958,7 @@ async def test_cold_context_load_retries_before_replaying_history_if_watermark_q
 
 async def test_proactive_receipt_does_not_block_next_chat_turn(tmp_path: Path, make_case) -> None:
     profile = _profile()
-    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     profile.activity.enabled = True
     profile.activity.quiet_window_minutes = (0, 5)
     case = make_case([_profile()])
@@ -1059,10 +1099,10 @@ async def test_main_keeps_private_rss_urls_out_of_httpx_request_logs(
 ) -> None:
     subscription = "synthetic-rss-subscription"
     profile = _profile()
-    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     profile.activity.enabled = True
     profile.activity.rss_feeds = [f"https://feeds.invalid/rss?subscription={subscription}"]
-    profile.worker_model_key = "worker"
+    profile.activity_model_key = "worker"
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
     controller = entry_point.RestartController()
     received = []
@@ -1170,7 +1210,7 @@ async def test_reload_switches_profile_on_same_websocket_and_rolls_back(
 ) -> None:
     old, new = _profile(), _profile("second", 1)
     old.allowed_groups = new.allowed_groups = [_GROUP]
-    new.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    new.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     case = make_case([old])
     gateway = OneBotWSGateway(OneBotWSConfig(port=0), case.manager.handle_group_event)
     gateway.on_bot_online = case.manager.handle_bot_online

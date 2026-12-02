@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile, CoalesceConfig
 from kairos.harness.compactor import DefaultContextCompactor
@@ -29,7 +30,8 @@ _HOSTED = {_SELF, _PEER}
 
 @pytest.fixture
 async def session() -> AsyncIterator[GroupSession]:
-    profile = BotProfile(
+    profile = runtime_config(
+        BotProfile,
         bot_id="companion",
         self_id=_SELF,
         nickname="助手",
@@ -71,7 +73,7 @@ def _ingest(
 def test_adaptive_window_preserves_the_first_arrival_and_folds_noise(
     session: GroupSession,
 ) -> None:
-    window = DynamicCoalescer(CoalesceConfig(calm_rate_max=24, calm_max_batch=20))
+    window = DynamicCoalescer(runtime_config(CoalesceConfig, calm_rate_max=24, calm_max_batch=20))
     normal = _ingest(session, 1, "先来聊一件事")
     assert window.add_message(normal, now=0) == (2, True)
     for msg_id, text in enumerate(
@@ -86,7 +88,7 @@ def test_adaptive_window_preserves_the_first_arrival_and_folds_noise(
 def test_adaptive_window_releases_a_full_batch_without_counting_noise(
     session: GroupSession,
 ) -> None:
-    window = DynamicCoalescer(CoalesceConfig())
+    window = DynamicCoalescer(runtime_config(CoalesceConfig))
     for index, text in enumerate(("开始测试", "讲一件事", "再说一个细节"), 1):
         deadline, _ = window.add_message(_ingest(session, index, text), now=index / 10)
         assert deadline == pytest.approx(index / 10 + 2)
@@ -99,7 +101,7 @@ def test_adaptive_window_releases_a_full_batch_without_counting_noise(
 def test_adaptive_rate_uses_sliding_minute_and_continuous_hysteresis(
     session: GroupSession,
 ) -> None:
-    window = DynamicCoalescer(CoalesceConfig())
+    window = DynamicCoalescer(runtime_config(CoalesceConfig))
     for index in range(25):
         window.add_message(_ingest(session, index, f"第 {index} 条消息"), now=index)
     assert window.status(now=24).tier is CoalesceTier.BURST
@@ -145,7 +147,7 @@ async def test_adaptive_fast_lane_preserves_direct_trigger_and_raw_epoch(
 ) -> None:
     profile = session.profile
     profile.compaction.enabled = True
-    profile.coalesce = CoalesceConfig(fast_quiet_seconds=0)
+    profile.coalesce = runtime_config(CoalesceConfig, fast_quiet_seconds=0)
     adaptive = GroupSession(profile, _GROUP)
     try:
         normal = _ingest(adaptive, 1, "这里有个问题")
@@ -341,7 +343,7 @@ async def test_window_fires_once_when_ordinary_stream_reaches_max_wait(
 ) -> None:
     now = 0.0
     monkeypatch.setattr(group_session, "monotonic", lambda: now)
-    session.coalescer = DynamicCoalescer(CoalesceConfig(calm_max_batch=20))
+    session.coalescer = DynamicCoalescer(runtime_config(CoalesceConfig, calm_max_batch=20))
     triggered = asyncio.Event()
     calls: list[float] = []
 
@@ -359,7 +361,9 @@ async def test_window_fires_once_when_ordinary_stream_reaches_max_wait(
 async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
     session: GroupSession,
 ) -> None:
-    session.profile.coalesce = CoalesceConfig(calm_quiet_seconds=0, active_quiet_seconds=0)
+    session.profile.coalesce = runtime_config(
+        CoalesceConfig, calm_quiet_seconds=0, active_quiet_seconds=0
+    )
     session.coalescer = DynamicCoalescer(session.profile.coalesce)
     msg = _ingest(session, 1, "触发推理")
     started = asyncio.Event()
@@ -396,7 +400,9 @@ async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
 
 
 async def test_close_cancels_waiting_and_running_triggers(session: GroupSession) -> None:
-    session.profile.coalesce = CoalesceConfig(calm_quiet_seconds=0, active_quiet_seconds=0)
+    session.profile.coalesce = runtime_config(
+        CoalesceConfig, calm_quiet_seconds=0, active_quiet_seconds=0
+    )
     session.coalescer = DynamicCoalescer(session.profile.coalesce)
     msg = _ingest(session, 1, "触发后关闭")
     started = asyncio.Event()

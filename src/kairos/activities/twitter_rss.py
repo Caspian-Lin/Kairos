@@ -181,7 +181,7 @@ class TwitterRssActivity:
     ) -> list[InspirationItem]:
         settings = profile.activity
         feeds = tuple(dict.fromkeys(settings.rss_feeds))
-        model_key = profile.worker_model_key
+        model_key = profile.activity_model_key
         if not (settings.enabled and profile.workspace.enabled and feeds and model_key):
             return []
 

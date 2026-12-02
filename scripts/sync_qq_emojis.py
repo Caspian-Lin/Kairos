@@ -8,7 +8,7 @@ from tempfile import NamedTemporaryFile
 
 import httpx
 
-from kairos.config import EmojiCatalogConfig
+from kairos.config import load_bot_profile, load_global_config
 from kairos.harness.emoji_catalog import EmojiIndex, EmojiKey, load_emoji_index, parse_emoji_index
 from kairos.models import EmojiCatalogEntry
 
@@ -63,7 +63,11 @@ def _write_index(output: Path, entries: list[EmojiCatalogEntry], removed: set[Em
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path(EmojiCatalogConfig().qface_index_path))
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Override the active preset's catalog path in config/global.yaml",
+    )
     qface = parser.add_mutually_exclusive_group()
     qface.add_argument("--qface-index", type=Path, help="Read a local copy of the QFace index")
     qface.add_argument("--offline", action="store_true", help="Use only existing and local data")
@@ -77,7 +81,11 @@ def main() -> int:
     args = parser.parse_args()
 
     try:
-        previous = load_emoji_index(args.output) if args.output.is_file() else EmojiIndex([], set())
+        output = args.output
+        if output is None:
+            profile = load_bot_profile(load_global_config("config/global.yaml"))
+            output = Path(profile.emoji_catalog.qface_index_path)
+        previous = load_emoji_index(output) if output.is_file() else EmojiIndex([], set())
         local = _local_entries(args.napcat)
         upstream = None
         if args.qface_index is not None:
@@ -109,11 +117,11 @@ def main() -> int:
             (entry for key, entry in merged.items() if key not in removed),
             key=lambda entry: (entry.emoji_type, int(entry.emoji_id)),
         )
-        _write_index(args.output, ordered, removed)
+        _write_index(output, ordered, removed)
     except (OSError, ValueError, RecursionError) as error:
         print(f"Could not sync emoji catalog: {error}", file=sys.stderr)
         return 1
-    print(f"Synced {len(ordered)} emoji definitions to {args.output}")
+    print(f"Synced {len(ordered)} emoji definitions to {output}")
     return 0
 
 

@@ -1,3 +1,5 @@
+from runtime_config_fixture import runtime_config
+
 """M4 replays through real OneBot WebSockets and local model HTTP endpoints."""
 
 import asyncio
@@ -514,7 +516,8 @@ async def _replay(bot_id, store, **options):
             },
             **options,
         }
-        profile = BotProfile(
+        profile = runtime_config(
+            BotProfile,
             bot_id=bot_id,
             self_id=_SELF,
             nickname="安雅",
@@ -524,6 +527,9 @@ async def _replay(bot_id, store, **options):
             gate_model_key="chat",
             reaction_model_key="reaction",
             worker_model_key="worker",
+            attribution_model_key="worker",
+            association_model_key="worker",
+            dreaming_model_key="worker",
             llm={
                 key: {"model": key, "base_url": provider_url, "api_key": _TOKEN, "max_retries": 0}
                 for key in ("chat", "reaction", "worker")
@@ -636,7 +642,8 @@ async def test_noisy_burst_retains_absolute_window(replay_store):
 async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
     async with _replay(
         *replay_store,
-        system_reminders={"l1b": "及时回应引用", "l1c": "优先温和表情", "l2": "先回答追问"},
+        gate={"enabled": True, "decision_prompt": "及时回应引用"},
+        system_reminders={"l1c": "优先温和表情", "l2": "先回答追问"},
     ) as case:
         case.models.plan("chat", "第一条正文。", "接上你的引用。")
         await case.peer.message(10, "安雅，请先回复这一条。")
