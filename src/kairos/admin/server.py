@@ -409,6 +409,7 @@ class AdminServer:
             "preset": profile.preset,
             "nickname": profile.nickname,
             "prompt_style": profile.prompt_style,
+            "system_rules": profile.system_rules,
             "persona_prompt": profile.persona_prompt,
             "system_reminders": profile.system_reminders.model_dump(include={"l1c", "l2"}),
             "trigger_names": profile.trigger_names,

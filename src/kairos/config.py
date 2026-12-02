@@ -392,6 +392,7 @@ class BotProfile(_ConfigModel):
     profile_type: Literal["social_companion", "utility_assistant"]
     prompt_style: Literal["companion", "strict"]
     nickname: str = ""
+    system_rules: str = ""
     persona_prompt: str = ""
     system_reminders: SystemRemindersConfig = Field(default_factory=SystemRemindersConfig)
     enabled_tools: list[str] = Field(default_factory=list)
@@ -567,6 +568,8 @@ class BotPresetConfig(_ConfigModel):
     """Every effective preset uses the same stage layout."""
 
     nickname: str = ""
+    # Shared Zone A rules. Empty text omits the block for both L1-b and L2.
+    system_rules: str = ""
     persona_prompt: str = ""
     l0: CoalesceConfig
     l1a: L1aConfig
@@ -815,6 +818,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         profile_type="utility_assistant" if strict else "social_companion",
         prompt_style="strict" if strict else "companion",
         nickname=behavior.nickname,
+        system_rules=behavior.system_rules,
         persona_prompt=behavior.persona_prompt,
         llm=config.llm_models,
         allowed_groups=bot.allowed_groups,

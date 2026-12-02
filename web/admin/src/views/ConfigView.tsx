@@ -260,10 +260,11 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
             <p className="config-hint">
               修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
             </p>
-            {(config.persona_prompt || config.system_reminders?.l2) && (
+            {(config.system_rules || config.persona_prompt || config.system_reminders?.l2) && (
               <details className="section-box">
                 <summary>预设提示词</summary>
                 <div className="section-box-body">
+                  {config.system_rules && <p className="config-prompt">{config.system_rules}</p>}
                   {config.persona_prompt && <p className="config-prompt">{config.persona_prompt}</p>}
                   {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
                 </div>
