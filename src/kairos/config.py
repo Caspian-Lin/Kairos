@@ -10,7 +10,6 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from pydantic.json_schema import SkipJsonSchema
 
 _ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -245,17 +244,6 @@ class GateConfig(_ConfigModel):
     memory_snapshot_enabled: bool = True
 
 
-class _LegacyRuntimeGateConfig(GateConfig):
-    """Bridge older callers until the runtime switches to dynamic coalescing."""
-
-    energy_max: SkipJsonSchema[float] = Field(default=100.0, gt=0, exclude=True, repr=False)
-    energy_recover_per_min: SkipJsonSchema[float] = Field(
-        default=5.0, ge=0, exclude=True, repr=False
-    )
-    energy_cost_reply: SkipJsonSchema[float] = Field(default=25.0, ge=0, exclude=True, repr=False)
-    energy_cost_react: SkipJsonSchema[float] = Field(default=5.0, ge=0, exclude=True, repr=False)
-
-
 class CompactionConfig(_ConfigModel):
     enabled: bool = False
     input_token_budget: int = Field(default=65536, ge=512)
@@ -406,7 +394,7 @@ class BotBehaviorConfig(_ConfigModel):
     stale_check: StaleCheckConfig = Field(default_factory=StaleCheckConfig)
     poke_reply: str = Field(default="QAQ", max_length=80)
     ring_buffer_size: int = Field(default=40, gt=0)
-    gate: _LegacyRuntimeGateConfig = Field(default_factory=_LegacyRuntimeGateConfig)
+    gate: GateConfig = Field(default_factory=GateConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
@@ -446,18 +434,11 @@ class BotBehaviorConfig(_ConfigModel):
     def default_empty_block(cls, value: Any) -> Any:
         return {} if value is None else value
 
-    @field_validator("gate", mode="before")
-    @classmethod
-    def accept_gate_config(cls, value: Any) -> Any:
-        if isinstance(value, GateConfig) and not isinstance(value, _LegacyRuntimeGateConfig):
-            return value.model_dump()
-        return value
-
 
 class BotProfile(BotBehaviorConfig):
     bot_id: str = Field(min_length=1)
     self_id: int
-    preset: BotPreset | None = None
+    preset: BotPreset = "anya"
     profile_type: Literal["social_companion", "utility_assistant"] = "social_companion"
     prompt_style: Literal["companion", "strict"] = "companion"
     llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
@@ -705,12 +686,15 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
                 f"{section}.{field} references missing llm_models slot {key!r}",
                 f"{section}.{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",
             )
+    gate = behavior.gate
+    if "enabled" not in gate.model_fields_set:
+        gate = gate.model_copy(update={"enabled": True})
     settings = dict(behavior)
     settings.update(
-        gate={**behavior.gate.model_dump(), "enabled": True},
+        gate=gate,
         gate_model_key=gate_slot,
         reaction_model_key=reaction_slot,
-        trigger_mode="all_with_veto",
+        trigger_mode=behavior.trigger_mode or ("all_with_veto" if gate.enabled else "mention_only"),
     )
     return BotProfile(
         **settings,

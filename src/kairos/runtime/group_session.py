@@ -12,7 +12,7 @@ from uuid import uuid4
 import structlog
 
 from kairos.config import BotProfile, CoalesceConfig
-from kairos.harness.normalizer import MessageNormalizer, UidAliasTable, coalesce_message
+from kairos.harness.normalizer import MessageNormalizer, UidAliasTable, clean_nickname
 from kairos.harness.thread_tracker import ThreadTracker
 from kairos.models import (
     BotFsmState,
@@ -175,7 +175,6 @@ def _is_noise(text: str) -> bool:
 
 @dataclass(slots=True)
 class _PendingTrigger:
-    first_at: float
     deadline: float
     message: NormalizedMessage
     callback: TriggerCallback
@@ -189,14 +188,11 @@ class GroupSession:
         profile: BotProfile,
         group_id: int,
         gate_hook: GateHook | RuntimeGateHook | None = None,
-        *,
-        adaptive: bool = False,
     ) -> None:
         self.profile = profile
         self.group_id = group_id
         self.llm_session_id = f"ses_{uuid4().hex}"
         self.gate_hook = gate_hook
-        self._adaptive = adaptive
         self.coalescer = DynamicCoalescer(profile.coalesce)
         self.m2_enabled = (
             profile.gate.enabled or profile.compaction.enabled or profile.memory.enabled
@@ -208,10 +204,8 @@ class GroupSession:
         self._reset_watermark: ContextSummary | None = None
         self._arrivals_during_reset: int | None = None
         self._latest_receipt: tuple[datetime, str] | None = None
-        self.energy = profile.gate.energy_max
-        self._energy_updated_at = monotonic()
         ring_limit = profile.ring_buffer_size
-        if adaptive and profile.compaction.enabled:
+        if profile.compaction.enabled:
             ring_limit = max(
                 ring_limit,
                 profile.compaction.epoch_trigger_messages + profile.coalesce.burst_max_batch,
@@ -227,7 +221,6 @@ class GroupSession:
             profile.bot_id,
             profile.self_id,
             self.alias_table,
-            bot_name=profile.nickname if not adaptive and profile.preset is None else "",
             bot_names=profile.trigger_names,
         )
         self._pending: _PendingTrigger | None = None
@@ -414,7 +407,15 @@ class GroupSession:
             return None, False
         if not message.is_bot and not message.is_peer_bot:
             self.consecutive_peer_bot_turns = 0
-        return message, self._append_message(message)
+            if event.sender_card.strip() or event.sender_nickname.strip():
+                speaker_id, _, _ = message.sender_alias.partition(":")
+                current = clean_nickname(event.sender_card, event.sender_nickname)
+                alias = f"{speaker_id}:{current}"
+                if alias != message.sender_alias:
+                    self.alias_table.restore_alias(message.sender_qq, alias)
+                    message = message.model_copy(update={"sender_alias": alias})
+        self._append_message(message)
+        return message, False
 
     def record_bot_message(
         self,
@@ -453,7 +454,7 @@ class GroupSession:
     ) -> tuple[bool, str]:
         """Apply group-level rules and count a peer turn on admission."""
         rate = self.profile.rate_limit
-        addressed = latest_msg.is_direct_trigger if self._adaptive else latest_msg.addresses_bot
+        addressed = latest_msg.is_direct_trigger
         allowed, reason = allows_reply_in_state(
             fsm_state,
             addressed=addressed,
@@ -461,91 +462,39 @@ class GroupSession:
         )
         if not allowed:
             return allowed, reason
-        if self._adaptive:
-            if (
-                not addressed
-                and self.profile.gate.enabled
-                and slot_utilization >= self.profile.coalesce.rpm_hard_ratio
-            ):
-                return False, "provider_rpm_limit"
-        elif self.profile.gate.enabled:
-            self._recover_energy(now_mono)
-            gate = self.profile.gate
-            if not addressed and self.energy < min(gate.energy_cost_reply, gate.energy_cost_react):
-                return False, "low_energy"
+        if not addressed:
+            if self.profile.gate.enabled:
+                if slot_utilization >= self.profile.coalesce.rpm_hard_ratio:
+                    return False, "provider_rpm_limit"
+            elif self.profile.trigger_mode != "all_with_veto":
+                return False, self.profile.trigger_mode or "not_addressed"
         if latest_msg.is_peer_bot and self.consecutive_peer_bot_turns >= rate.peer_bot_max_turns:
             return False, "peer_bot_limit"
-        if (
-            not self._adaptive
-            and not addressed
-            and self.last_bot_reply_at is not None
-            and now_mono - self.last_bot_reply_at < rate.cooldown_seconds
-        ):
-            return False, "cooldown"
-        if not self._adaptive and not addressed and self.profile.trigger_mode != "all_with_veto":
-            return False, self.profile.trigger_mode or "not_addressed"
         if latest_msg.is_peer_bot:
             self.consecutive_peer_bot_turns += 1
         return True, "pass"
-
-    def consume_energy(self, cost: float) -> None:
-        self._recover_energy(monotonic())
-        self.energy = max(0.0, self.energy - cost)
-
-    def _recover_energy(self, now_mono: float) -> None:
-        elapsed = max(0.0, now_mono - self._energy_updated_at)
-        gate = self.profile.gate
-        self.energy = min(gate.energy_max, self.energy + elapsed * gate.energy_recover_per_min / 60)
-        self._energy_updated_at = max(self._energy_updated_at, now_mono)
 
     def schedule_trigger(
         self,
         msg: NormalizedMessage,
         callback: TriggerCallback,
         *,
-        buffered: NormalizedMessage | None = None,
         slot_utilization: float = 0.0,
     ) -> None:
-        """Coalesce waiting work and preserve the earliest addressed-message deadline."""
+        """Coalesce waiting work and preserve the highest-priority trigger."""
         if self._closed:
             return
 
-        now = monotonic()
+        deadline, replace = self.coalescer.add_message(
+            msg, now=monotonic(), slot_utilization=slot_utilization
+        )
         pending = self._pending
-        if self._adaptive:
-            deadline, replace = self.coalescer.add_message(
-                msg, now=now, slot_utilization=slot_utilization
-            )
-            if pending is None or replace:
-                first_at = pending.first_at if pending is not None else now
-                self._pending = _PendingTrigger(first_at, deadline, msg, callback)
-            else:
-                if pending.deadline == deadline:
-                    return
-                pending.deadline = deadline
-            self._arm_timer()
+        if pending is None or replace:
+            self._pending = _PendingTrigger(deadline, msg, callback)
+        elif pending.deadline == deadline:
             return
-
-        debounce = self.profile.debounce
-        first_at = pending.first_at if pending is not None else now
-        deadline = min(now + debounce.normal_seconds, first_at + debounce.max_wait_seconds)
-        preset = self.profile.preset is not None
-        addressed = msg.is_direct_trigger if preset else msg.addresses_bot
-        message = (buffered or msg) if addressed else msg
-        if addressed:
-            deadline = min(deadline, now + debounce.mention_seconds)
-        if pending is not None:
-            pending_addressed = (
-                pending.message.is_direct_trigger if preset else pending.message.addresses_bot
-            )
-            if addressed or pending_addressed or pending.deadline <= now:
-                deadline = min(deadline, pending.deadline)
-            if pending_addressed and not addressed:
-                message = pending.message
-                if buffered is not None and buffered.msg_id == message.msg_id:
-                    message = buffered
-
-        self._pending = _PendingTrigger(first_at, deadline, message, callback)
+        else:
+            pending.deadline = deadline
         self._arm_timer()
 
     def close(self) -> None:
@@ -564,23 +513,16 @@ class GroupSession:
         if self._trigger_task is not None:
             await gather(self._trigger_task, return_exceptions=True)
 
-    def _append_message(self, incoming: NormalizedMessage) -> bool:
+    def _append_message(self, incoming: NormalizedMessage) -> None:
         self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
         if self.thread_tracker is not None:
             self.thread_tracker.observe(incoming)
-        # A database write can suspend a reset while the gateway keeps ingesting.
-        coalescible = self.buffer if not self._adaptive and self._arrivals_during_reset != 0 else ()
-        message, merged = coalesce_message(coalescible, incoming)
-        if merged:
-            self.buffer[-1] = message
-        else:
-            self.buffer.append(message)
-            if self._arrivals_during_reset is not None:
-                self._arrivals_during_reset += 1
+        self.buffer.append(incoming)
+        if self._arrivals_during_reset is not None:
+            self._arrivals_during_reset += 1
         if incoming.is_bot:
             self.bot_msg_ids.append(incoming.msg_id)
         self.seq += 1
-        return merged
 
     def _arm_timer(self) -> None:
         if self._timer is not None:
