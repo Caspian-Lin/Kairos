@@ -1,18 +1,32 @@
 import asyncio
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
 
 from kairos.config import BotProfile, CompactionConfig, MemoryConfig
 from kairos.memory.async_worker import AsyncMemoryWorker, HotContextCache
+from kairos.memory.pg_store import PgStore
 from kairos.models import (
     CompactionOutcome,
     ContextSummary,
     LLMResult,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
+    MemoryExtractionWatermark,
+    MemoryRecallHit,
+    MemoryScratchpadItem,
+    MemoryTreeNode,
     NormalizedMessage,
     WarmMemory,
 )
-from kairos.protocols import ContextCompactor, LLMClient, MemoryProvider, MemoryStore, SummaryStore
+from kairos.protocols import (
+    AdaptiveMemoryProvider,
+    ContextCompactor,
+    LLMClient,
+    MemoryProvider,
+    MemoryStore,
+    SummaryStore,
+)
 
 _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
@@ -70,6 +84,241 @@ async def _finish_work(worker: AsyncMemoryWorker) -> None:
     tasks = [state.task for state in worker._groups.values() if state.task is not None]
     async with asyncio.timeout(1):
         await asyncio.gather(*tasks)
+
+
+def _recall() -> MemoryScratchpadItem:
+    return MemoryScratchpadItem(
+        bot_id="bot",
+        scope_group_id=10,
+        origin="m2_recalled",
+        source_node_id=12,
+        summary_text="养猫的记忆",
+    )
+
+
+def _slow_result(payload: dict) -> LLMResult:
+    return LLMResult(
+        content=json.dumps(payload),
+        model="worker",
+        latency_ms=1,
+        prompt_tokens=None,
+        completion_tokens=None,
+    )
+
+
+async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    profile = _profile(worker_key="worker")
+    old_fact = _recall().model_copy(update={"id": 4})
+    old_note = _recall().model_copy(
+        update={"id": 5, "origin": "l2_note", "source_node_id": None, "summary_text": "等图"}
+    )
+    bot_message = _message(2).model_copy(update={"is_bot": True, "content": "明天我帮你看图"})
+    marker = MemoryExtractionWatermark(
+        bot_id="bot",
+        group_id=10,
+        covered_until_msg_id="2",
+        covered_until_at=bot_message.latest_at,
+        receipt_id=9,
+    )
+    store.load_ready_attributions.return_value = []
+    store.prepare_extraction.return_value = ([_message(1), bot_message], marker)
+    store.load_scratchpad.return_value = [old_fact, old_note]
+    store.replace_scratchpad.return_value = [old_fact, old_note]
+    llm.chat_completion.return_value = _slow_result(
+        {
+            "retain_ids": [4, 5],
+            "facts": [
+                {
+                    "summary_text": "Bot 答应帮看图",
+                    "source_msg_ids": ["2"],
+                    "entity_qqs": [20],
+                    "cue_terms": ["看图"],
+                },
+            ],
+        }
+    )
+    try:
+        worker.on_messages_updated(profile, 10, [_message(1), bot_message])
+        await _finish_work(worker)
+        llm.chat_completion.assert_not_called()
+        await worker.extract_epoch(profile, 10, [_message(1), bot_message])
+        messages = llm.chat_completion.await_args.args[1]
+        body = json.loads(messages[-1].content)
+        assert [item["summary_text"] for item in body["working_memory"]] == ["养猫的记忆", "等图"]
+        assert body["evicted_messages"][-1]["is_bot"] is True
+        call = store.replace_scratchpad.await_args
+        assert call.kwargs == {"watermark": marker, "replace_ids": [4, 5]}
+        assert call.args[2][-1].source_msg_ids == ["2"]
+        assert call.args[2][-1].origin == "l4a_fact"
+    finally:
+        await worker.shutdown()
+
+
+async def test_m4_l4c_issues_one_model_query_and_updates_the_hot_scratchpad() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store, adaptive_providers={"bot": provider})
+    topic = MemoryTreeNode(
+        id=2,
+        bot_id="bot",
+        scope_type="group",
+        scope_group_id=10,
+        node_type="topic",
+        title="宠物主题",
+    )
+    store.load_memory_tree.return_value = ([topic], [])
+    provider.recall_memory_tree.return_value = [
+        MemoryRecallHit(
+            node=topic.model_copy(
+                update={"id": 12, "node_type": "leaf", "summary_text": "养猫的记忆"}
+            ),
+            path_cost=4,
+        )
+    ]
+    llm.chat_completion.return_value = _slow_result({"queries": ["养猫", "猫粮"]})
+    cache_row = _recall().model_copy(update={"origin": "l4c_assoc"})
+    store.append_scratchpad.return_value = [cache_row]
+    try:
+        turn = worker.schedule_association(
+            _profile(worker_key="worker"), 10, "想想宠物", [_message(3)]
+        )
+        assert turn is not None
+        await turn
+        llm.chat_completion.assert_awaited_once()
+        assert provider.recall_memory_tree.await_args.kwargs["query"] == "养猫 猫粮"
+        appended = store.append_scratchpad.await_args.args[2][0]
+        assert appended.origin == "l4c_assoc" and appended.source_node_id == 12
+        assert worker.get_warm_memory("bot", 10).scratchpad == [cache_row]
+    finally:
+        await worker.shutdown()
+
+
+async def test_m4_attribution_invalidates_every_groups_cache_and_stale_publications() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    worker._cache.put("bot", 10, WarmMemory(scratchpad=[_recall()]))
+    foreign = _recall().model_copy(update={"scope_group_id": 11})
+    worker._cache.put("bot", 11, WarmMemory(scratchpad=[foreign]))
+    store.load_ready_attributions.return_value = [
+        MemoryAttributionRecord(
+            id=1,
+            bot_id="bot",
+            group_id=10,
+            source_node_id=12,
+            reply_msg_id="8",
+            reply_text="你养猫吧",
+        )
+    ]
+    store.load_attribution_replies.return_value = []
+    store.load_attribution_source.return_value = "养猫的记忆"
+    store.decide_memory_attribution.return_value = True
+    llm.chat_completion.return_value = _slow_result(
+        {
+            "verdicts": [
+                {"id": 1, "verdict": "contradicted", "reason": "对方已经纠正"},
+            ]
+        }
+    )
+    try:
+        await worker.evaluate_attributions(_profile(worker_key="worker"), at=_AT)
+        store.decide_memory_attribution.assert_awaited_once_with(
+            "bot",
+            1,
+            MemoryAttributionVerdict.CONTRADICTED,
+            "对方已经纠正",
+        )
+        assert worker.get_warm_memory("bot", 10).scratchpad == []
+        assert worker.get_warm_memory("bot", 11).scratchpad == []
+        worker._cache.put("bot", 11, WarmMemory(scratchpad=[foreign]))
+        assert worker.get_warm_memory("bot", 11).scratchpad == []
+    finally:
+        await worker.shutdown()
+
+
+async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    profile = _profile(worker_key="worker")
+    at = _AT.replace(hour=20)
+    fact = _recall().model_copy(
+        update={
+            "id": 4,
+            "origin": "l4a_fact",
+            "source_node_id": None,
+            "source_msg_ids": ["1"],
+            "entity_qqs": [20],
+            "summary_text": "甲群约定保密",
+        }
+    )
+    store.load_dreaming_logs.return_value = []
+    store.list_live_memory_groups.return_value = [10]
+    store.load_extraction_watermark.return_value = MemoryExtractionWatermark(
+        bot_id="bot",
+        group_id=10,
+        covered_until_msg_id="1",
+        covered_until_at=at,
+        updated_at=at,
+    )
+    store.load_scratchpad.return_value = [fact, _recall().model_copy(update={"id": 5})]
+    store.load_memory_tree.return_value = ([], [])
+    store.load_memory_evidence.return_value = [
+        _message(1).model_copy(update={"content": "我喜欢甲群内部计划"})
+    ]
+    llm.chat_completion.return_value = _slow_result(
+        {
+            "promotions": [
+                {
+                    "item_id": 4,
+                    "scope_type": "user",
+                    "owner_user_qq": 20,
+                    "privacy": "low",
+                    "topic": "讨论",
+                    "preference": "甲群内部计划",
+                    "summary_text": "甲群内部计划",
+                },
+                {"item_id": 5, "scope_type": "group", "summary_text": "调入的上一轮旧事实"},
+            ]
+        }
+    )
+    store.apply_dreaming.return_value = None
+    try:
+        await worker.run_dreaming(profile, at=at)
+        record, promotions = store.apply_dreaming.await_args.args
+        assert record.local_date == date(2026, 11, 28) and record.mode == "dry_run"
+        assert record.changes == [{"action": "skip_recalled", "group_id": 10, "count": 1}]
+        assert len(promotions) == 1
+        assert promotions[0].node.scope_type == "group" and promotions[0].node.scope_group_id == 10
+        assert promotions[0].node.owner_user_qq is None
+    finally:
+        await worker.shutdown()
+
+
+async def test_m4_alias_updates_are_deduplicated_until_renamed_or_failed() -> None:
+    store = AsyncMock(spec=PgStore)
+    worker = AsyncMemoryWorker(adaptive_store=store)
+    profile = _profile()
+    store.record_user_alias.side_effect = [OSError("temporary"), None, None]
+    try:
+        first = worker.schedule_alias(profile, 10, 20, "原名", _AT)
+        assert first is not None
+        assert worker.schedule_alias(profile, 10, 20, "原名", _AT) is None
+        await first
+        retry = worker.schedule_alias(profile, 10, 20, "原名", _AT)
+        assert retry is not None
+        await retry
+        assert worker.schedule_alias(profile, 10, 20, "原名", _AT) is None
+        renamed = worker.schedule_alias(profile, 10, 20, "新名", _AT)
+        assert renamed is not None
+        await renamed
+        assert [invocation.args[3] for invocation in store.record_user_alias.await_args_list] == [
+            "原名",
+            "原名",
+            "新名",
+        ]
+    finally:
+        await worker.shutdown()
 
 
 def test_hot_context_is_group_and_bot_scoped_with_lru_eviction() -> None:

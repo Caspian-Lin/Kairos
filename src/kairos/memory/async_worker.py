@@ -2,28 +2,44 @@
 
 import asyncio
 import json
+import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from math import isfinite
+from time import monotonic
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import structlog
 
-from kairos.config import BotProfile
-from kairos.memory.provider import extract_keywords
+from kairos.config import BotProfile, MemoryConfig
+from kairos.harness.compactor import clip_to_tokens
+from kairos.memory.pg_store import MemoryPromotion, PgStore
+from kairos.memory.provider import (
+    current_speaker_names,
+    extract_keywords,
+    recall_items,
+    render_scratchpad,
+)
 from kairos.models import (
     ChatMessage,
     CompactionOutcome,
     ContextSummary,
+    DreamingAuditRecord,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
     MemoryNote,
+    MemoryScratchpadItem,
+    MemoryTreeNode,
     NormalizedMessage,
     UserImpression,
     WarmMemory,
     WorkspaceFileEntry,
 )
 from kairos.protocols import (
+    AdaptiveMemoryProvider,
     ContextCompactor,
     InspirationStore,
     LLMClient,
@@ -42,6 +58,7 @@ class HotContextCache:
             raise ValueError("max_groups must be positive")
         self._max_groups = max_groups
         self._entries: OrderedDict[_GroupKey, WarmMemory] = OrderedDict()
+        self._superseded: OrderedDict[tuple[str, int], None] = OrderedDict()
 
     def get_warm_memory(self, bot_id: str, group_id: int) -> WarmMemory:
         key = (bot_id, group_id)
@@ -53,6 +70,15 @@ class HotContextCache:
 
     def put(self, bot_id: str, group_id: int, memory: WarmMemory) -> None:
         key = (bot_id, group_id)
+        live = [
+            item
+            for item in memory.scratchpad
+            if item.source_node_id is None
+            or item.corrected
+            or (bot_id, item.source_node_id) not in self._superseded
+        ]
+        if len(live) != len(memory.scratchpad):
+            memory = memory.model_copy(update={"scratchpad": live})
         self._entries[key] = memory
         self._entries.move_to_end(key)
         if len(self._entries) > self._max_groups:
@@ -66,6 +92,24 @@ class HotContextCache:
 
     def clear_group(self, bot_id: str, group_id: int) -> None:
         self._entries.pop((bot_id, group_id), None)
+
+    def forget_memory_source(self, bot_id: str, node_id: int) -> None:
+        self._superseded[(bot_id, node_id)] = None
+        self._superseded.move_to_end((bot_id, node_id))
+        if len(self._superseded) > self._max_groups * 12:
+            self._superseded.popitem(last=False)
+        for (owner, group_id), memory in self._entries.items():
+            if owner != bot_id:
+                continue
+            retained = [
+                item
+                for item in memory.scratchpad
+                if item.source_node_id != node_id or item.corrected
+            ]
+            if len(retained) != len(memory.scratchpad):
+                self._entries[(owner, group_id)] = memory.model_copy(
+                    update={"scratchpad": retained}
+                )
 
     def forget_inspiration(self, bot_id: str, inspiration_id: int) -> None:
         for (owner, group_id), memory in self._entries.items():
@@ -90,6 +134,7 @@ class _GroupWork:
     task: asyncio.Task[None] | None = None
     reset_at: datetime | None = None
     generation: int = 0
+    last_association_at: float | None = None
 
 
 class AsyncMemoryWorker:
@@ -103,6 +148,8 @@ class AsyncMemoryWorker:
         *,
         max_groups: int = 64,
         inspiration_store: InspirationStore | None = None,
+        adaptive_store: PgStore | None = None,
+        adaptive_providers: Mapping[str, AdaptiveMemoryProvider] | None = None,
         on_context_reset: Callable[[str, int, Sequence[NormalizedMessage]], ContextSummary | None]
         | None = None,
     ) -> None:
@@ -121,10 +168,45 @@ class AsyncMemoryWorker:
         self._inspiration_revision = 0
         self._write_lock = asyncio.Lock()
         self._manual_compactions: dict[_GroupKey, object] = {}
+        self._adaptive_store = adaptive_store
+        self._adaptive_providers = dict(adaptive_providers or {})
+        self._memory_configs: dict[str, MemoryConfig] = {}
+        self._adaptive_tasks: set[asyncio.Task[None]] = set()
+        self._observed_aliases: OrderedDict[tuple[str, int, int], tuple[str, object]] = (
+            OrderedDict()
+        )
+        self._attribution_tasks: dict[str, asyncio.Task[None]] = {}
+        self._attribution_events: dict[str, asyncio.Event] = {}
+        self._scratchpad_locks = [asyncio.Lock() for _ in range(max_groups)]
+        self._extraction_locks = [asyncio.Lock() for _ in range(max_groups)]
+        self._dreaming_locks: dict[str, asyncio.Lock] = {}
 
-    def get_warm_memory(self, bot_id: str, group_id: int) -> WarmMemory:
+    def get_warm_memory(
+        self,
+        bot_id: str,
+        group_id: int,
+        *,
+        recent_messages: Sequence[NormalizedMessage] | None = None,
+    ) -> WarmMemory:
         current = self._cache.get_warm_memory(bot_id, group_id)
         files = self._workspace_files.get(bot_id)
+        if bot_id in self._memory_configs:
+            scoped_messages = (
+                [
+                    msg
+                    for msg in recent_messages
+                    if msg.bot_id == bot_id and msg.group_id == group_id
+                ]
+                if recent_messages is not None
+                else None
+            )
+            current = current.model_copy(
+                update={
+                    "scratchpad": render_scratchpad(
+                        current.scratchpad, scoped_messages, self._memory_configs[bot_id]
+                    )
+                }
+            )
         if not current.inspirations and not files:
             return current
         now = datetime.now(UTC)
@@ -171,6 +253,7 @@ class AsyncMemoryWorker:
     ) -> None:
         if self._closed or not self._has_jobs(profile):
             return
+        self.start_adaptive_jobs(profile)
         state = self._state((profile.bot_id, group_id))
         if state is None or state.startup_scheduled:
             return
@@ -184,6 +267,10 @@ class AsyncMemoryWorker:
     ) -> None:
         if self._closed or not messages or not self._has_jobs(profile):
             return
+        self.start_adaptive_jobs(profile)
+        event = self._attribution_events.get(profile.bot_id)
+        if event is not None and not (messages[-1].is_bot or messages[-1].is_peer_bot):
+            event.set()
         state = self._state((profile.bot_id, group_id))
         if state is None or state.last_msg_id == messages[-1].last_msg_id:
             return
@@ -191,6 +278,18 @@ class AsyncMemoryWorker:
         state.last_msg_id = messages[-1].last_msg_id
         state.warm_arrivals += arrivals
         state.note_arrivals += arrivals
+        if (
+            self._adaptive_store is not None
+            and profile.memory.associative_auto_enabled
+            and not (messages[-1].is_bot or messages[-1].is_peer_bot)
+        ):
+            now = monotonic()
+            if (
+                state.last_association_at is None
+                or now - state.last_association_at >= profile.memory.associative_cooldown_seconds
+            ):
+                state.last_association_at = now
+                self.schedule_association(profile, group_id, messages[-1].content[:120], messages)
         if (
             state.task is not None
             or self._warm_due(profile, state)
@@ -237,13 +336,14 @@ class AsyncMemoryWorker:
     def _warm_due(self, profile: BotProfile, state: _GroupWork) -> bool:
         return state.startup_pending or (
             profile.memory.enabled
-            and self._provider is not None
+            and (self._provider is not None or profile.bot_id in self._adaptive_providers)
             and state.warm_arrivals >= profile.memory.warm_trigger_messages
         )
 
     def _notes_due(self, profile: BotProfile, state: _GroupWork) -> bool:
         return (
             profile.memory.enabled
+            and self._adaptive_store is None
             and self._llm is not None
             and self._memory_store is not None
             and profile.worker_model_key is not None
@@ -253,6 +353,7 @@ class AsyncMemoryWorker:
     def _compaction_due(self, profile: BotProfile, messages: Sequence[NormalizedMessage]) -> bool:
         return (
             profile.compaction.enabled
+            and self._adaptive_store is None
             and self._compactor is not None
             and len(messages) > profile.compaction.keep_recent_messages
         )
@@ -310,14 +411,20 @@ class AsyncMemoryWorker:
         generation: int,
     ) -> None:
         bot_id = profile.bot_id
-        if profile.memory.enabled and self._provider is not None:
-            active_users = list(
-                dict.fromkeys(
-                    message.sender_qq
-                    for message in reversed(messages)
-                    if not (message.is_bot or message.is_peer_bot)
-                )
+        active_users = list(
+            dict.fromkeys(
+                message.sender_qq
+                for message in reversed(messages)
+                if not (message.is_bot or message.is_peer_bot)
             )
+        )
+        adaptive = self._adaptive_providers.get(bot_id)
+        if profile.memory.enabled and adaptive is not None:
+            async with self._scratchpad_lock(bot_id, group_id):
+                recalled = await adaptive.recall(bot_id, group_id, active_users, messages)
+                self._put_recalled(profile, group_id, recalled, state, generation)
+            return
+        if profile.memory.enabled and self._provider is not None:
             recalled = await self._provider.recall(bot_id, group_id, active_users, messages)
         elif profile.compaction.enabled and self._summary_store is not None:
             summaries = await self._summary_store.load_recent_summaries(
@@ -326,9 +433,19 @@ class AsyncMemoryWorker:
             recalled = WarmMemory(summaries=summaries)
         else:
             return
+        self._put_recalled(profile, group_id, recalled, state, generation)
 
+    def _put_recalled(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        recalled: WarmMemory,
+        state: _GroupWork,
+        generation: int,
+    ) -> None:
         if generation != state.generation:
             return
+        bot_id = profile.bot_id
         current = self._cache.get_warm_memory(bot_id, group_id)
         restored = [*current.summaries, *recalled.summaries]
         resets = [item.created_at for item in restored if not item.summary_text]
@@ -599,18 +716,617 @@ class AsyncMemoryWorker:
                     note.importance = max(1, min(note.importance, 32767))
                     await self._memory_store.save_memory_note(note)
 
+    def _adaptive_allowed(self, profile: BotProfile, group_id: int | None = None) -> bool:
+        return (
+            not self._closed
+            and self._adaptive_store is not None
+            and profile.memory.enabled
+            and (
+                group_id is None or not profile.allowed_groups or group_id in profile.allowed_groups
+            )
+        )
+
+    def _scratchpad_lock(self, bot_id: str, group_id: int) -> asyncio.Lock:
+        return self._scratchpad_locks[hash((bot_id, group_id)) % len(self._scratchpad_locks)]
+
+    def _put_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: list[MemoryScratchpadItem],
+    ) -> None:
+        current = self._cache.get_warm_memory(bot_id, group_id)
+        self._cache.put(bot_id, group_id, current.model_copy(update={"scratchpad": items}))
+
+    def _schedule_adaptive(
+        self,
+        name: str,
+        profile: BotProfile,
+        group_id: int,
+        operation: Callable[[PgStore], Awaitable[None]],
+    ) -> asyncio.Task[None] | None:
+        store = self._adaptive_store
+        if store is None or not self._adaptive_allowed(profile, group_id):
+            return None
+        self._memory_configs[profile.bot_id] = profile.memory
+        task = asyncio.create_task(_run_job(name, operation(store), (profile.bot_id, group_id)))
+        self._adaptive_tasks.add(task)
+        task.add_done_callback(self._adaptive_tasks.discard)
+        return task
+
+    def schedule_alias(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        user_qq: int,
+        alias: str,
+        seen_at: datetime,
+    ) -> asyncio.Task[None] | None:
+        alias = alias.strip()[:80]
+        if not alias or not self._adaptive_allowed(profile, group_id):
+            return None
+        key = (profile.bot_id, group_id, user_qq)
+        previous = self._observed_aliases.get(key)
+        if previous is not None and previous[0] == alias:
+            self._observed_aliases.move_to_end(key)
+            return None
+        token = object()
+        self._observed_aliases[key] = (alias, token)
+        self._observed_aliases.move_to_end(key)
+        if len(self._observed_aliases) > self._max_groups * 32:
+            self._observed_aliases.popitem(last=False)
+
+        async def save(store: PgStore) -> None:
+            try:
+                async with self._scratchpad_lock(profile.bot_id, group_id):
+                    await store.record_user_alias(profile.bot_id, group_id, user_qq, alias, seen_at)
+            except Exception:
+                if self._observed_aliases.get(key) == (alias, token):
+                    self._observed_aliases.pop(key)
+                raise
+
+        return self._schedule_adaptive("user_alias", profile, group_id, save)
+
+    def schedule_note(
+        self, profile: BotProfile, group_id: int, text: str
+    ) -> asyncio.Task[None] | None:
+        async def save(store: PgStore) -> None:
+            item = MemoryScratchpadItem(
+                bot_id=profile.bot_id,
+                scope_group_id=group_id,
+                origin="l2_note",
+                summary_text=text.strip()[:40],
+            )
+            async with self._scratchpad_lock(profile.bot_id, group_id):
+                updated = await store.append_scratchpad(
+                    profile.bot_id, group_id, [item], profile.memory
+                )
+                self._put_scratchpad(profile.bot_id, group_id, updated)
+
+        if not text.strip() or not profile.memory.m1_max_notes:
+            return None
+        return self._schedule_adaptive("l2_note", profile, group_id, save)
+
+    def schedule_extraction(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        evicted: Sequence[NormalizedMessage],
+    ) -> asyncio.Task[None] | None:
+        batch = tuple(evicted)
+
+        async def extract(_store: PgStore) -> None:
+            await self.extract_epoch(profile, group_id, batch)
+
+        return (
+            self._schedule_adaptive("l4a_extraction", profile, group_id, extract) if batch else None
+        )
+
+    async def extract_epoch(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        evicted: Sequence[NormalizedMessage],
+    ) -> None:
+        store = self._adaptive_store
+        if not self._adaptive_allowed(profile, group_id) or store is None:
+            return
+        self._memory_configs[profile.bot_id] = profile.memory
+        lock = self._extraction_locks[
+            hash((profile.bot_id, group_id)) % len(self._extraction_locks)
+        ]
+        async with lock:
+            batch, watermark = await store.prepare_extraction(profile.bot_id, group_id, evicted)
+            if not batch or watermark is None:
+                return
+            working = await store.load_scratchpad(profile.bot_id, group_id)
+            payload = await self._worker_json(
+                profile,
+                f"{group_id}:l4a",
+                "根据离开当前纪元的消息与完整 M1 工作台更新事实。保留有用的约定、数字、纠正和 Bot 承诺。"
+                "忽略闲聊，不把本纪元活跃消息混进来。仅输出 JSON，"
+                '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
+                '"source_msg_ids":["消息 ID"],"entity_qqs":[QQ],"cue_terms":["关键词"],'
+                '"corrected_source_node_id":null}]}。只有明确纠正时填写旧节点 ID。',
+                {
+                    "working_memory": [item.model_dump(mode="json") for item in working],
+                    "evicted_messages": _dialogue(batch),
+                },
+                max_tokens=1200,
+            )
+            if payload is None or not isinstance(payload.get("facts"), list):
+                return
+            retain = payload.get("retain_ids")
+            retain_ids = set(_integer_list(retain, 12)) if isinstance(retain, list) else None
+            items = [item for item in working if retain_ids is None or item.id in retain_ids]
+            items.extend(
+                _extracted_facts(profile.bot_id, group_id, batch, working, payload["facts"])
+            )
+            async with self._scratchpad_lock(profile.bot_id, group_id):
+                updated = await store.replace_scratchpad(
+                    profile.bot_id,
+                    group_id,
+                    items,
+                    profile.memory,
+                    watermark=watermark,
+                    replace_ids=[item.id for item in working if item.id is not None],
+                )
+                self._put_scratchpad(profile.bot_id, group_id, updated)
+
+    def schedule_association(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        hint: str,
+        recent: Sequence[NormalizedMessage],
+    ) -> asyncio.Task[None] | None:
+        if not hint.strip() or profile.bot_id not in self._adaptive_providers:
+            return None
+        messages = tuple(
+            msg for msg in recent[-12:] if (msg.bot_id, msg.group_id) == (profile.bot_id, group_id)
+        )
+
+        async def associate(store: PgStore) -> None:
+            async with asyncio.timeout(profile.memory.associative_timeout_seconds):
+                names = current_speaker_names(messages)
+                nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+                directory = clip_to_tokens(
+                    "\n".join(
+                        node.title
+                        for node in nodes
+                        if node.node_type == "topic" and node.status != "superseded"
+                    ),
+                    300,
+                )
+                result = await self._worker_json(
+                    profile,
+                    f"{group_id}:l4c",
+                    '根据联想线索、对话和记忆目录生成最多三个相关检索词。仅输出 {"queries":["检索词"]}。',
+                    {
+                        "hint": hint.strip()[:200],
+                        "recent": _dialogue(messages),
+                        "topics": directory,
+                    },
+                    max_tokens=240,
+                )
+                queries = _strings(result.get("queries"), 3, 100) if result else []
+                if not queries:
+                    return
+                async with self._scratchpad_lock(profile.bot_id, group_id):
+                    hits = await self._adaptive_providers[profile.bot_id].recall_memory_tree(
+                        profile.bot_id,
+                        group_id,
+                        list(names),
+                        messages,
+                        query=" ".join(queries),
+                    )
+                    if hits:
+                        updated = await store.append_scratchpad(
+                            profile.bot_id,
+                            group_id,
+                            recall_items(profile.bot_id, group_id, hits[:3], associative=True),
+                            profile.memory,
+                        )
+                        self._put_scratchpad(profile.bot_id, group_id, updated)
+
+        return self._schedule_adaptive("l4c_association", profile, group_id, associate)
+
+    async def recall_deep(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        query: str,
+        recent: Sequence[NormalizedMessage],
+    ) -> list[MemoryScratchpadItem]:
+        store = self._adaptive_store
+        provider = self._adaptive_providers.get(profile.bot_id)
+        if (
+            store is None
+            or provider is None
+            or not self._adaptive_allowed(profile, group_id)
+            or not query.strip()
+        ):
+            return []
+        messages = [
+            msg for msg in recent if (msg.bot_id, msg.group_id) == (profile.bot_id, group_id)
+        ]
+        names = current_speaker_names(messages)
+        self._memory_configs[profile.bot_id] = profile.memory
+        async with self._scratchpad_lock(profile.bot_id, group_id):
+            hits = await provider.recall_memory_tree(
+                profile.bot_id,
+                group_id,
+                list(names),
+                messages,
+                deep_recall=True,
+                query=query[:256],
+            )
+            if not hits:
+                return []
+            updated = await store.append_scratchpad(
+                profile.bot_id,
+                group_id,
+                recall_items(profile.bot_id, group_id, hits),
+                profile.memory,
+            )
+            self._put_scratchpad(profile.bot_id, group_id, updated)
+        source_ids = {hit.node.id for hit in hits}
+        return render_scratchpad(
+            [item for item in updated if item.source_node_id in source_ids],
+            messages,
+            profile.memory,
+        )
+
+    def start_adaptive_jobs(self, profile: BotProfile) -> None:
+        if not self._adaptive_allowed(profile):
+            return
+        self._memory_configs[profile.bot_id] = profile.memory
+        if (
+            self._llm is None
+            or profile.worker_model_key is None
+            or profile.bot_id in self._attribution_tasks
+        ):
+            return
+        event = self._attribution_events.setdefault(profile.bot_id, asyncio.Event())
+        self._attribution_tasks[profile.bot_id] = asyncio.create_task(
+            self._attribution_loop(profile, event)
+        )
+
+    def schedule_attribution(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        reply_msg_id: str,
+        reply_text: str,
+        working_memory: WarmMemory | Sequence[MemoryScratchpadItem],
+    ) -> asyncio.Task[None] | None:
+        items = (
+            working_memory.scratchpad if isinstance(working_memory, WarmMemory) else working_memory
+        )
+        node_ids = {
+            item.source_node_id
+            for item in items
+            if (item.bot_id, item.scope_group_id) == (profile.bot_id, group_id)
+            and item.origin in {"m2_recalled", "l4c_assoc"}
+            and item.source_node_id is not None
+        }
+        if not node_ids or not reply_msg_id:
+            return None
+
+        async def record(store: PgStore) -> None:
+            await store.save_memory_attributions(
+                [
+                    MemoryAttributionRecord(
+                        bot_id=profile.bot_id,
+                        group_id=group_id,
+                        source_node_id=node_id,
+                        reply_msg_id=reply_msg_id,
+                        reply_text=reply_text[:800],
+                    )
+                    for node_id in sorted(node_ids)
+                ]
+            )
+            self.start_adaptive_jobs(profile)
+            if (event := self._attribution_events.get(profile.bot_id)) is not None:
+                event.set()
+
+        return self._schedule_adaptive("l4b_register", profile, group_id, record)
+
+    async def _attribution_loop(self, profile: BotProfile, event: asyncio.Event) -> None:
+        while not self._closed:
+            event.clear()
+            await _run_job(
+                "l4b_attribution", self.evaluate_attributions(profile), (profile.bot_id, 0)
+            )
+            try:
+                await asyncio.wait_for(event.wait(), timeout=5)
+            except TimeoutError:
+                continue
+
+    async def evaluate_attributions(
+        self, profile: BotProfile, *, at: datetime | None = None
+    ) -> None:
+        store = self._adaptive_store
+        if store is None or not self._adaptive_allowed(profile):
+            return
+        pending = await store.load_ready_attributions(
+            profile.bot_id, at or datetime.now(UTC), profile.allowed_groups
+        )
+        if not pending:
+            return
+        grouped: dict[int, list[MemoryAttributionRecord]] = {}
+        for item in pending:
+            grouped.setdefault(item.group_id, []).append(item)
+        for group_id, records in grouped.items():
+            evidence: dict[str, list[dict[str, Any]]] = {}
+            cases = []
+            for record in records:
+                if record.reply_msg_id not in evidence:
+                    evidence[record.reply_msg_id] = _dialogue(
+                        await store.load_attribution_replies(record)
+                    )
+                cases.append(
+                    {
+                        "id": record.id,
+                        "memory": await store.load_attribution_source(record),
+                        "reply": record.reply_text,
+                        "reactions": evidence[record.reply_msg_id],
+                    }
+                )
+            decision = await self._worker_json(
+                profile,
+                f"{group_id}:l4b",
+                "按真实回复和后续对话判断每条记忆是否确实有帮助、未被用到或被事实纠正。只输出 "
+                '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。'
+                "没有后续消息时根据回复评估。没有明确反证时不要判 contradicted。",
+                cases,
+                max_tokens=900,
+            )
+            if not decision:
+                continue
+            by_id = {item.id: item for item in records}
+            for row in _rows(decision.get("verdicts"), len(records)):
+                attribution_id = _integer(row.get("id"))
+                attributed = by_id.get(attribution_id)
+                raw_verdict = row.get("verdict")
+                if not isinstance(raw_verdict, str):
+                    continue
+                try:
+                    verdict = MemoryAttributionVerdict(raw_verdict)
+                except ValueError:
+                    continue
+                if (
+                    attribution_id is None
+                    or attributed is None
+                    or verdict == MemoryAttributionVerdict.PENDING
+                ):
+                    continue
+                saved = await store.decide_memory_attribution(
+                    profile.bot_id,
+                    attribution_id,
+                    verdict,
+                    str(row.get("reason", ""))[:240],
+                )
+                if saved and verdict == MemoryAttributionVerdict.CONTRADICTED:
+                    self._cache.forget_memory_source(profile.bot_id, attributed.source_node_id)
+
+    async def _worker_json(
+        self,
+        profile: BotProfile,
+        session: str,
+        instruction: str,
+        data: object,
+        *,
+        max_tokens: int,
+    ) -> dict[str, Any] | None:
+        if self._llm is None or profile.worker_model_key is None:
+            return None
+        response = await self._llm.chat_completion(
+            profile.worker_model_key,
+            [
+                ChatMessage(role="system", content=instruction),
+                ChatMessage(
+                    role="user", content=json.dumps(data, ensure_ascii=False, allow_nan=False)
+                ),
+            ],
+            session_id=f"{profile.bot_id}:{session}",
+            max_tokens=max_tokens,
+            response_format={"type": "json_object"},
+        )
+        return _parse_json_object(response.content[:16_384])
+
+    async def run_dreaming(
+        self,
+        profile: BotProfile,
+        contexts: Mapping[int, Sequence[NormalizedMessage]] | None = None,
+        *,
+        at: datetime | None = None,
+    ) -> DreamingAuditRecord | None:
+        store = self._adaptive_store
+        mode = profile.memory.dreaming_mode
+        if mode == "off" or store is None or not self._adaptive_allowed(profile):
+            return None
+        timezone = ZoneInfo(profile.schedule.timezone)
+        now = at or datetime.now(UTC)
+        day = now.astimezone(timezone).date()
+        lock = self._dreaming_locks.setdefault(profile.bot_id, asyncio.Lock())
+        async with lock:
+            logged = await store.load_dreaming_logs(profile.bot_id, local_date=day, limit=5)
+            if any(row.mode == mode for row in logged):
+                return None
+            groups = set(
+                await store.list_live_memory_groups(profile.bot_id, profile.allowed_groups)
+            )
+            groups.update(contexts or {})
+            promotions: list[MemoryPromotion] = []
+            changes: list[dict[str, Any]] = []
+            for group_id in sorted(groups):
+                if profile.allowed_groups and group_id not in profile.allowed_groups:
+                    continue
+                watermark = await store.load_extraction_watermark(profile.bot_id, group_id)
+                if watermark is None or watermark.updated_at.astimezone(timezone).date() < day:
+                    persisted = await store.load_unextracted_messages(
+                        profile.bot_id,
+                        group_id,
+                        profile.compaction.epoch_trigger_messages,
+                    )
+                    tail = (contexts or {}).get(group_id) or persisted
+                    if tail and (now - tail[-1].latest_at).total_seconds() >= 90:
+                        await self.extract_epoch(profile, group_id, tail)
+                scratchpad = await store.load_scratchpad(profile.bot_id, group_id)
+                eligible = [
+                    item
+                    for item in scratchpad
+                    if item.id is not None
+                    and item.consolidated_at is None
+                    and (item.corrected or item.origin in {"l4a_fact", "l2_note"})
+                ]
+                recalled = sum(
+                    item.origin == "m2_recalled" and not item.corrected for item in scratchpad
+                )
+                if recalled:
+                    changes.append(
+                        {"action": "skip_recalled", "group_id": group_id, "count": recalled}
+                    )
+                if eligible:
+                    promotions.extend(
+                        await self._plan_promotions(store, profile, group_id, eligible, now)
+                    )
+            record = await store.apply_dreaming(
+                DreamingAuditRecord(
+                    bot_id=profile.bot_id,
+                    local_date=day,
+                    mode=mode,
+                    created_at=now,
+                    changes=changes,
+                ),
+                promotions,
+            )
+            if record is not None and mode == "active":
+                for change in record.changes:
+                    if (node_id := _integer(change.get("superseded_node_id"))) is not None:
+                        self._cache.forget_memory_source(profile.bot_id, node_id)
+                await store.prune_expired_scratchpad(profile.bot_id)
+            return record
+
+    async def _plan_promotions(
+        self,
+        store: PgStore,
+        profile: BotProfile,
+        group_id: int,
+        eligible: Sequence[MemoryScratchpadItem],
+        now: datetime,
+    ) -> list[MemoryPromotion]:
+        nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+        directory = [
+            {
+                "id": node.id,
+                "title": node.title,
+                "summary_text": node.summary_text[:120],
+                "cue_terms": node.cue_terms[:6],
+            }
+            for node in reversed(nodes)
+            if node.node_type == "leaf" and node.status != "superseded"
+        ][:16]
+        result = await self._worker_json(
+            profile,
+            f"{group_id}:l4d",
+            "把有证据的短期事实按主题合并到长期记忆，忽略已过期约定和重复回忆。"
+            "群内事件、群名、群名片、其他人的资料、联系方式和敏感信息必须留在群树。"
+            "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
+            '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
+            '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
+            '"cue_terms":["关键词"],"related_node_id":null}]}。同一事实才可选择已有节点 ID。',
+            {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            max_tokens=1600,
+        )
+        if result is None:
+            return []
+        items = {item.id: item for item in eligible}
+        known_nodes = {entry["id"] for entry in directory}
+        promotions = []
+        handled = set()
+        for row in _rows(result.get("promotions"), len(eligible)):
+            item_id = _integer(row.get("item_id"))
+            item = items.get(item_id)
+            if item is None or item_id is None or item_id in handled:
+                continue
+            text = _bounded_text(row.get("summary_text"), 200)
+            if not text:
+                continue
+            handled.add(item_id)
+            topic = _bounded_text(row.get("topic"), 36) or "群聊事实"
+            cue_terms = _strings(row.get("cue_terms"), 12, 32) or item.cue_terms[:12]
+            related = _integer(row.get("related_node_id"))
+            if item.corrected and item.source_node_id is not None:
+                related = item.source_node_id
+            elif related not in known_nodes:
+                related = None
+            owner = _integer(row.get("owner_user_qq"))
+            preference = _bounded_text(row.get("preference"), 28)
+            if (
+                row.get("scope_type") == "user"
+                and row.get("privacy") == "low"
+                and (
+                    owner is not None
+                    and owner in item.entity_qqs
+                    and preference
+                    and item.origin != "l2_note"
+                )
+            ):
+                evidence = await store.load_memory_evidence(
+                    profile.bot_id, group_id, item.source_msg_ids
+                )
+                if _is_personal_preference(owner, preference, evidence):
+                    node = MemoryTreeNode(
+                        bot_id=profile.bot_id,
+                        scope_type="user",
+                        owner_user_qq=owner,
+                        node_type="leaf",
+                        title=f"兴趣偏好：{preference}",
+                        summary_text=f"喜欢{preference}",
+                        cue_terms=[preference.casefold()],
+                        entity_qqs=[owner],
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    promotions.append(MemoryPromotion(item_id, group_id, node, "兴趣偏好"))
+                    continue
+            node = MemoryTreeNode(
+                bot_id=profile.bot_id,
+                scope_type="group",
+                scope_group_id=group_id,
+                node_type="leaf",
+                title=text[:48],
+                summary_text=text,
+                cue_terms=cue_terms,
+                entity_qqs=item.entity_qqs,
+                source_msg_ids=item.source_msg_ids,
+                created_at=now,
+                updated_at=now,
+            )
+            promotions.append(MemoryPromotion(item_id, group_id, node, topic, related))
+        return promotions
+
     async def shutdown(self) -> None:
         self._closed = True
         tasks = [state.task for state in self._groups.values() if state.task is not None]
+        tasks.extend(self._adaptive_tasks)
+        tasks.extend(self._attribution_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         # A task cancelled before its first turn never enters its finally block.
         self._groups.clear()
         self._manual_compactions.clear()
+        self._adaptive_tasks.clear()
+        self._attribution_tasks.clear()
+        self._attribution_events.clear()
 
 
 def _recent_summaries(summaries: Sequence[ContextSummary], limit: int) -> list[ContextSummary]:
+    if limit <= 0:
+        return []
     unique = {summary.covered_until_msg_id: summary for summary in summaries}
     return sorted(
         unique.values(), key=lambda summary: (summary.covered_until_at, summary.created_at)
@@ -641,6 +1357,111 @@ def _parse_json_object(content: str) -> dict[str, Any]:
 def _rows(value: object, limit: int) -> list[dict[str, Any]]:
     return (
         [row for row in value[:limit] if isinstance(row, dict)] if isinstance(value, list) else []
+    )
+
+
+def _integer(value: object) -> int | None:
+    if type(value) is int and 0 < value < 2**63:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 19:
+        parsed = int(value)
+        return parsed if 0 < parsed < 2**63 else None
+    return None
+
+
+def _integer_list(value: object, limit: int) -> list[int]:
+    if not isinstance(value, list):
+        return []
+    return list(
+        dict.fromkeys(number for item in value[:limit] if (number := _integer(item)) is not None)
+    )
+
+
+def _bounded_text(value: object, limit: int) -> str:
+    return value.strip()[:limit] if isinstance(value, str) else ""
+
+
+def _strings(value: object, limit: int, width: int) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return list(
+        dict.fromkeys(text for item in value[:limit] if (text := _bounded_text(item, width)))
+    )
+
+
+def _dialogue(messages: Sequence[NormalizedMessage]) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": msg.last_msg_id,
+            "speaker": msg.sender_alias,
+            "qq": msg.sender_qq,
+            "is_bot": msg.is_bot,
+            "text": msg.content[:240],
+        }
+        for msg in messages
+    ]
+
+
+def _extracted_facts(
+    bot_id: str,
+    group_id: int,
+    messages: Sequence[NormalizedMessage],
+    working: Sequence[MemoryScratchpadItem],
+    raw: object,
+) -> list[MemoryScratchpadItem]:
+    message_ids = {mid for msg in messages for mid in (msg.msg_id, msg.last_msg_id)}
+    users = {msg.sender_qq for msg in messages if not (msg.is_bot or msg.is_peer_bot)}
+    prior = {item.source_node_id: item for item in working if item.source_node_id is not None}
+    results = []
+    for row in _rows(raw, 12):
+        text = _bounded_text(row.get("summary_text"), 400)
+        source_ids = [
+            mid for mid in _strings(row.get("source_msg_ids"), 30, 64) if mid in message_ids
+        ]
+        if not text or not source_ids:
+            continue
+        corrected_id = _integer(row.get("corrected_source_node_id"))
+        original = prior.get(corrected_id) if corrected_id is not None else None
+        results.append(
+            MemoryScratchpadItem(
+                bot_id=bot_id,
+                scope_group_id=group_id,
+                origin="l4a_fact",
+                summary_text=text,
+                source_msg_ids=source_ids,
+                cue_terms=_strings(row.get("cue_terms"), 12, 32),
+                entity_qqs=[qq for qq in _integer_list(row.get("entity_qqs"), 12) if qq in users],
+                source_node_id=original.source_node_id if original is not None else None,
+                owner_user_qq=original.owner_user_qq if original is not None else None,
+                corrected=original is not None,
+            )
+        )
+    return results
+
+
+_PREFERENCE = re.compile(
+    r"^(?:我(?:一直|平时|很)?(?:喜欢|爱好|偏好)|i (?:really )?(?:like|prefer|enjoy) )\s*"
+    r"([^。，、；;！!？?\n]{1,28})(?:[。，、；;！!？?\n]|$)",
+    re.IGNORECASE,
+)
+_PRIVATE_PREFERENCE = re.compile(
+    r"群|昵称|名片|地址|账号|电话|口令|病|医院|政治|宗教|secret|password|address|phone|group|[0-9]{7,}",
+    re.IGNORECASE,
+)
+
+
+def _is_personal_preference(
+    owner: int,
+    preference: str,
+    evidence: Sequence[NormalizedMessage],
+) -> bool:
+    if not re.fullmatch(r"[\w\- ]{1,28}", preference) or _PRIVATE_PREFERENCE.search(preference):
+        return False
+    return any(
+        (match := _PREFERENCE.match(msg.content.strip())) is not None
+        and match[1].strip().casefold() == preference.casefold()
+        for msg in evidence
+        if msg.sender_qq == owner and not (msg.is_bot or msg.is_peer_bot)
     )
 
 

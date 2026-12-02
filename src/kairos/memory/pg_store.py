@@ -3,18 +3,35 @@
 import asyncio
 import json
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
 import asyncpg
 
-from kairos.config import PostgresConfig
+from kairos.config import MemoryConfig, PostgresConfig
+from kairos.harness.compactor import clip_to_tokens
+from kairos.memory.provider import bound_scratchpad
 from kairos.models import (
     AuditRecord,
+    ConsolidatedUserImpression,
     ContextSummary,
+    DreamingAuditRecord,
+    EmojiCatalogEntry,
     InspirationItem,
     InspirationStatus,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
+    MemoryExtractionWatermark,
+    MemoryNodeStatus,
     MemoryNote,
+    MemoryScope,
+    MemoryScratchpadItem,
+    MemoryTreeEdge,
+    MemoryTreeNode,
     NormalizedMessage,
+    UserAlias,
+    UserGlobalProfile,
     UserImpression,
 )
 
@@ -148,35 +165,128 @@ _INSERT_NOTE = """
 """
 
 _RECALL_NOTES = """
-    WITH matches AS (
-        SELECT id, (keywords && $3::text[])::int
-                   + CASE
-                         WHEN $4::text <> '' THEN GREATEST(
-                             similarity(summary_text, $4),
-                             word_similarity(summary_text, $4)
-                         )
-                         ELSE 0
-                     END AS score
-        FROM memory_notes
-        WHERE bot_id = $1 AND scope_group_id = $2
-          AND (
-              keywords && $3::text[]
-              OR ($4 <> '' AND (summary_text % $4 OR summary_text <% $4))
-          )
-        ORDER BY score DESC, importance DESC, created_at DESC, id DESC
-        LIMIT $5
-    ), recalled AS (
-        UPDATE memory_notes AS note
-        SET last_recalled_at = GREATEST(note.last_recalled_at, statement_timestamp())
-        FROM matches
-        WHERE note.id = matches.id AND note.bot_id = $1 AND note.scope_group_id = $2
-        RETURNING note.*, matches.score
-    )
     SELECT bot_id, scope_group_id, entity_qqs, summary_text, keywords, importance,
            last_recalled_at, created_at
-    FROM recalled
-    ORDER BY score DESC, importance DESC, created_at DESC, id DESC
+    FROM memory_notes
+    WHERE bot_id = $1 AND scope_group_id = $2
+      AND (keywords && $3::text[] OR ($4 <> '' AND (summary_text % $4 OR summary_text <% $4)))
+    ORDER BY (keywords && $3::text[])::int + CASE WHEN $4::text <> '' THEN GREATEST(
+                 similarity(summary_text, $4), word_similarity(summary_text, $4)
+             ) ELSE 0 END DESC,
+             importance DESC, created_at DESC, id DESC
+    LIMIT $5
 """
+
+
+_USER_PRESENT = """
+    EXISTS (SELECT 1 FROM group_messages AS m
+            WHERE m.bot_id = n.bot_id AND m.group_id = $2 AND m.sender_qq = n.owner_user_qq)
+    OR EXISTS (SELECT 1 FROM user_global_profiles AS p
+               WHERE p.bot_id = n.bot_id AND p.user_qq = n.owner_user_qq
+                 AND p.known_aliases @> jsonb_build_array(jsonb_build_object('group_id', $2::bigint)))
+"""
+
+_SCRATCHPAD_READ = f"""
+    SELECT s.* FROM memory_scratchpad AS s
+    LEFT JOIN memory_tree_nodes AS n ON n.id = s.source_node_id AND n.bot_id = s.bot_id
+    WHERE s.bot_id = $1 AND s.scope_group_id = $2
+      AND (s.expires_at IS NULL OR s.expires_at > statement_timestamp())
+      AND (s.source_node_id IS NULL OR (
+        (n.status <> 'superseded' OR s.corrected) AND (
+          (n.scope_type = 'group' AND n.scope_group_id = $2) OR
+          (n.scope_type = 'user' AND s.owner_user_qq = n.owner_user_qq AND ({_USER_PRESENT}))
+        )
+      ))
+    ORDER BY s.id
+"""
+
+_SOURCE_SCOPE = f"""
+    SELECT scope_type, owner_user_qq, status FROM memory_tree_nodes AS n
+    WHERE bot_id = $1 AND id = $3 AND (
+        (scope_type = 'group' AND scope_group_id = $2) OR
+        (scope_type = 'user' AND ({_USER_PRESENT}))
+    )
+"""
+
+_SCRATCHPAD_INSERT = """
+    INSERT INTO memory_scratchpad (
+        bot_id, scope_group_id, owner_user_qq, origin, source_node_id, source_msg_ids,
+        entity_qqs, summary_text, cue_terms, corrected, created_at, last_accessed_at,
+        expires_at, consolidated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+    ON CONFLICT (bot_id, scope_group_id, source_node_id) DO UPDATE
+    SET last_accessed_at = GREATEST(memory_scratchpad.last_accessed_at, EXCLUDED.last_accessed_at),
+        corrected = memory_scratchpad.corrected OR EXCLUDED.corrected,
+        summary_text = CASE WHEN EXCLUDED.corrected THEN EXCLUDED.summary_text
+                       ELSE memory_scratchpad.summary_text END,
+        origin = CASE WHEN EXCLUDED.corrected THEN EXCLUDED.origin ELSE memory_scratchpad.origin END,
+        cue_terms = CASE WHEN EXCLUDED.corrected THEN EXCLUDED.cue_terms ELSE memory_scratchpad.cue_terms END,
+        source_msg_ids = CASE WHEN EXCLUDED.corrected THEN EXCLUDED.source_msg_ids
+                         ELSE memory_scratchpad.source_msg_ids END,
+        consolidated_at = CASE WHEN EXCLUDED.corrected THEN NULL
+                          ELSE memory_scratchpad.consolidated_at END,
+        expires_at = CASE WHEN EXCLUDED.corrected THEN EXCLUDED.expires_at
+                     ELSE memory_scratchpad.expires_at END
+"""
+
+_EXTRACTION_WATERMARK_UPSERT = """
+    INSERT INTO memory_extraction_watermarks (
+        bot_id, group_id, covered_until_msg_id, covered_until_at, receipt_id, updated_at
+    ) VALUES ($1, $2, $3, $4, $5, $6)
+    ON CONFLICT (bot_id, group_id) DO UPDATE
+    SET covered_until_msg_id = EXCLUDED.covered_until_msg_id,
+        covered_until_at = EXCLUDED.covered_until_at, receipt_id = EXCLUDED.receipt_id,
+        updated_at = EXCLUDED.updated_at
+"""
+
+_LOAD_EXTRACTION_WATERMARK = """
+    SELECT * FROM memory_extraction_watermarks WHERE bot_id = $1 AND group_id = $2
+"""
+
+_TREE_COLUMNS = """
+    bot_id, scope_type, scope_group_id, owner_user_qq, node_type, status, title, summary_text,
+    cue_terms, entity_qqs, source_msg_ids, utility_score, embedding_json, superseded_by,
+    last_used_at, created_at, updated_at
+"""
+
+_TREE_INSERT = f"""
+    INSERT INTO memory_tree_nodes ({_TREE_COLUMNS})
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17)
+    RETURNING *
+"""
+
+_TREE_UPDATE = f"""
+    UPDATE memory_tree_nodes SET ({_TREE_COLUMNS}) = (
+        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15, $16, $17
+    ) WHERE id = $18 AND bot_id = $1 AND scope_type = $2
+      AND scope_group_id IS NOT DISTINCT FROM $3::bigint
+      AND owner_user_qq IS NOT DISTINCT FROM $4::bigint
+      AND node_type = $5
+    RETURNING *
+"""
+
+_TREE_EDGE_UPSERT = """
+    INSERT INTO memory_tree_edges (bot_id, parent_id, child_id, edge_cost, edge_kind, updated_at)
+    SELECT $1, $2, $3, $4, $5, $6 FROM memory_tree_nodes AS parent
+    JOIN memory_tree_nodes AS child ON child.id = $3 AND child.bot_id = parent.bot_id
+        AND child.scope_type = parent.scope_type
+        AND child.scope_group_id IS NOT DISTINCT FROM parent.scope_group_id
+        AND child.owner_user_qq IS NOT DISTINCT FROM parent.owner_user_qq
+    WHERE parent.bot_id = $1 AND parent.id = $2 AND parent.node_type <> 'leaf'
+      AND child.node_type <> 'root' AND ($5 = 'hierarchy' OR parent.node_type = 'root')
+    ON CONFLICT (bot_id, parent_id, child_id, edge_kind) DO UPDATE
+    SET edge_cost = EXCLUDED.edge_cost, updated_at = EXCLUDED.updated_at
+    RETURNING child_id
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryPromotion:
+    item_id: int
+    origin_group_id: int
+    node: MemoryTreeNode
+    topic: str
+    related_node_id: int | None = None
 
 
 _INSERT_INSPIRATION = """
@@ -423,6 +533,672 @@ class PgStore:
         )
         return [MemoryNote.model_validate(dict(row)) for row in rows]
 
+    async def load_emoji_catalog(self, bot_id: str) -> list[EmojiCatalogEntry]:
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM reaction_emoji_catalog WHERE bot_id = $1 ORDER BY emoji_id, emoji_type",
+            bot_id,
+        )
+        return [EmojiCatalogEntry.model_validate(dict(row)) for row in rows]
+
+    async def save_emoji_catalog_entry(self, bot_id: str, entry: EmojiCatalogEntry) -> None:
+        await self._connected_pool().execute(
+            """
+            INSERT INTO reaction_emoji_catalog (
+                bot_id, emoji_id, emoji_type, name, mood, source, verified,
+                consecutive_failures, cooldown_until, last_seen_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT (bot_id, emoji_id, emoji_type) DO UPDATE
+            SET name = EXCLUDED.name, mood = EXCLUDED.mood, source = EXCLUDED.source,
+                verified = EXCLUDED.verified, consecutive_failures = EXCLUDED.consecutive_failures,
+                cooldown_until = EXCLUDED.cooldown_until, last_seen_at = EXCLUDED.last_seen_at
+            """,
+            bot_id,
+            entry.emoji_id,
+            entry.emoji_type,
+            entry.name,
+            entry.mood,
+            entry.source,
+            entry.verified,
+            entry.consecutive_failures,
+            entry.cooldown_until,
+            entry.last_seen_at,
+        )
+
+    async def record_user_alias(
+        self, bot_id: str, group_id: int, user_qq: int, alias: str, seen_at: datetime
+    ) -> UserGlobalProfile:
+        alias = alias.strip()[:80]
+        if not alias:
+            raise ValueError("An observed display name is required")
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            await conn.execute(
+                "INSERT INTO user_global_profiles (bot_id, user_qq) VALUES ($1, $2) "
+                "ON CONFLICT (bot_id, user_qq) DO NOTHING",
+                bot_id,
+                user_qq,
+            )
+            row = await conn.fetchrow(
+                "SELECT * FROM user_global_profiles WHERE bot_id = $1 AND user_qq = $2 FOR UPDATE",
+                bot_id,
+                user_qq,
+            )
+            profile = _profile_row(row)
+            known = list(profile.known_aliases)
+            for index, seen in enumerate(known):
+                if seen.group_id == group_id and seen.alias == alias:
+                    known[index] = seen.model_copy(
+                        update={
+                            "first_seen_at": min(seen.first_seen_at, seen_at),
+                            "last_seen_at": max(seen.last_seen_at, seen_at),
+                        }
+                    )
+                    break
+            else:
+                known.append(
+                    UserAlias(
+                        group_id=group_id, alias=alias, first_seen_at=seen_at, last_seen_at=seen_at
+                    )
+                )
+            latest = max(known, key=lambda item: item.last_seen_at)
+            primary = alias if seen_at >= latest.last_seen_at else latest.alias
+            if known == profile.known_aliases and primary == profile.primary_alias:
+                return profile
+            row = await conn.fetchrow(
+                """
+                UPDATE user_global_profiles SET primary_alias = $3, known_aliases = $4::jsonb,
+                       updated_at = GREATEST(updated_at, $5), version = version + 1
+                WHERE bot_id = $1 AND user_qq = $2 RETURNING *
+                """,
+                bot_id,
+                user_qq,
+                primary,
+                json.dumps([item.model_dump(mode="json") for item in known], ensure_ascii=False),
+                seen_at,
+            )
+            return _profile_row(row)
+
+    async def load_global_profiles(
+        self, bot_id: str, user_qqs: Sequence[int]
+    ) -> list[UserGlobalProfile]:
+        if not user_qqs:
+            return []
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM user_global_profiles WHERE bot_id = $1 AND user_qq = ANY($2::bigint[]) "
+            "ORDER BY user_qq",
+            bot_id,
+            list(dict.fromkeys(user_qqs)),
+        )
+        return [_profile_row(row) for row in rows]
+
+    async def load_group_impressions(
+        self, bot_id: str, user_qq: int
+    ) -> list[ConsolidatedUserImpression]:
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM user_impressions WHERE bot_id = $1 AND user_qq = $2 ORDER BY group_id",
+            bot_id,
+            user_qq,
+        )
+        return [ConsolidatedUserImpression.model_validate(dict(row)) for row in rows]
+
+    async def load_scratchpad(self, bot_id: str, group_id: int) -> list[MemoryScratchpadItem]:
+        rows = await self._connected_pool().fetch(_SCRATCHPAD_READ, bot_id, group_id)
+        return [MemoryScratchpadItem.model_validate(dict(row)) for row in rows]
+
+    async def append_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: Sequence[MemoryScratchpadItem],
+        config: MemoryConfig,
+    ) -> list[MemoryScratchpadItem]:
+        return await self._write_scratchpad(bot_id, group_id, items, config)
+
+    async def replace_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: Sequence[MemoryScratchpadItem],
+        config: MemoryConfig,
+        *,
+        watermark: MemoryExtractionWatermark | None = None,
+        replace_ids: Sequence[int] | None = None,
+    ) -> list[MemoryScratchpadItem]:
+        return await self._write_scratchpad(
+            bot_id,
+            group_id,
+            items,
+            config,
+            replacing=True,
+            replace_ids=replace_ids,
+            watermark=watermark,
+        )
+
+    async def _write_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: Sequence[MemoryScratchpadItem],
+        config: MemoryConfig,
+        *,
+        replacing: bool = False,
+        replace_ids: Sequence[int] | None = None,
+        watermark: MemoryExtractionWatermark | None = None,
+    ) -> list[MemoryScratchpadItem]:
+        if any((item.bot_id, item.scope_group_id) != (bot_id, group_id) for item in items):
+            raise ValueError("Scratchpad items must belong to the requested bot and group")
+        if watermark is not None and (watermark.bot_id, watermark.group_id) != (bot_id, group_id):
+            raise ValueError("Extraction watermark belongs to a different group")
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            await _lock_memory(conn, bot_id, "scratchpad", group_id)
+            if watermark is not None:
+                row = await conn.fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
+                if row is not None and not _watermark_follows(watermark, dict(row)):
+                    rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id)
+                    return [MemoryScratchpadItem.model_validate(dict(row)) for row in rows]
+            now = datetime.now(UTC)
+            await conn.execute(
+                "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
+                "AND expires_at <= $3",
+                bot_id,
+                group_id,
+                now,
+            )
+            if replacing:
+                kept = [item.id for item in items if item.id is not None]
+                await conn.execute(
+                    "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
+                    "AND NOT (id = ANY($3::bigint[])) "
+                    "AND ($4::bigint[] IS NULL OR id = ANY($4::bigint[]))",
+                    bot_id,
+                    group_id,
+                    kept,
+                    list(replace_ids) if replace_ids is not None else None,
+                )
+            for item in items:
+                if not await _scratchpad_source_is_valid(conn, item):
+                    raise ValueError("Scratchpad source is outside this group's memory scope")
+                text = clip_to_tokens(item.summary_text.strip(), config.memory_snapshot_max_tokens)
+                expiry = item.expires_at
+                if item.origin == "l2_note":
+                    text = text[:40]
+                    maximum = item.created_at + timedelta(hours=config.m1_note_ttl_hours)
+                    expiry = min(expiry, maximum) if expiry is not None else maximum
+                elif item.origin == "l4c_assoc":
+                    maximum = item.created_at + timedelta(minutes=15)
+                    expiry = min(expiry, maximum) if expiry is not None else maximum
+                if not text or (expiry is not None and expiry <= now):
+                    continue
+                if item.id is not None:
+                    # Snapshot rows may have been evicted while L4-a was extracting.
+                    await conn.execute(
+                        "UPDATE memory_scratchpad SET summary_text = $4, expires_at = $5 "
+                        "WHERE bot_id = $1 AND scope_group_id = $2 AND id = $3",
+                        bot_id,
+                        group_id,
+                        item.id,
+                        text,
+                        expiry,
+                    )
+                    continue
+                await conn.execute(
+                    _SCRATCHPAD_INSERT,
+                    bot_id,
+                    group_id,
+                    item.owner_user_qq,
+                    item.origin,
+                    item.source_node_id,
+                    item.source_msg_ids,
+                    item.entity_qqs,
+                    text,
+                    item.cue_terms,
+                    item.corrected,
+                    item.created_at,
+                    item.last_accessed_at or now,
+                    expiry,
+                    item.consolidated_at,
+                )
+            rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id)
+            trimmed = bound_scratchpad(
+                [MemoryScratchpadItem.model_validate(dict(row)) for row in rows], config
+            )
+            await conn.execute(
+                "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
+                "AND NOT (id = ANY($3::bigint[]))",
+                bot_id,
+                group_id,
+                [item.id for item in trimmed],
+            )
+            if watermark is not None:
+                await conn.execute(_EXTRACTION_WATERMARK_UPSERT, *watermark.model_dump().values())
+            return trimmed
+
+    async def prune_expired_scratchpad(self, bot_id: str) -> int:
+        status = await self._connected_pool().execute(
+            "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND expires_at <= statement_timestamp()",
+            bot_id,
+        )
+        return int(status.split()[-1])
+
+    async def load_extraction_watermark(
+        self, bot_id: str, group_id: int
+    ) -> MemoryExtractionWatermark | None:
+        row = await self._connected_pool().fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
+        return MemoryExtractionWatermark.model_validate(dict(row)) if row else None
+
+    async def prepare_extraction(
+        self,
+        bot_id: str,
+        group_id: int,
+        messages: Sequence[NormalizedMessage],
+    ) -> tuple[list[NormalizedMessage], MemoryExtractionWatermark | None]:
+        scoped = [msg for msg in messages if msg.bot_id == bot_id and msg.group_id == group_id]
+        if not scoped:
+            return [], None
+        pool = self._connected_pool()
+        rows = await pool.fetch(
+            "SELECT msg_id, id FROM group_messages WHERE bot_id = $1 AND group_id = $2 "
+            "AND msg_id = ANY($3::text[])",
+            bot_id,
+            group_id,
+            [msg.last_msg_id for msg in scoped],
+        )
+        receipts = {row["msg_id"]: row["id"] for row in rows}
+        previous = await pool.fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
+        tail = []
+        for message in scoped:
+            next_marker = MemoryExtractionWatermark(
+                bot_id=bot_id,
+                group_id=group_id,
+                covered_until_msg_id=message.last_msg_id,
+                covered_until_at=message.latest_at,
+                receipt_id=receipts.get(message.last_msg_id),
+            )
+            if previous is None or _watermark_follows(next_marker, dict(previous)):
+                tail.append((message, next_marker))
+        if not tail:
+            return [], None
+        marker = max(tail, key=lambda pair: (pair[1].receipt_id or 0, pair[1].covered_until_at))[1]
+        return [msg for msg, _ in tail], marker
+
+    async def load_unextracted_messages(
+        self, bot_id: str, group_id: int, limit: int
+    ) -> list[NormalizedMessage]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT m.* FROM group_messages AS m
+            LEFT JOIN memory_extraction_watermarks AS w USING (bot_id, group_id)
+            WHERE m.bot_id = $1 AND m.group_id = $2 AND (
+                w.bot_id IS NULL OR (w.receipt_id IS NOT NULL AND m.id > w.receipt_id)
+                OR (w.receipt_id IS NULL AND m.created_at > w.covered_until_at)
+            )
+            ORDER BY m.id DESC LIMIT $3
+            """,
+            bot_id,
+            group_id,
+            limit,
+        )
+        return _restored_messages(rows)
+
+    async def list_live_memory_groups(
+        self, bot_id: str, allowed_groups: Sequence[int]
+    ) -> list[int]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT group_id FROM group_messages WHERE bot_id = $1 AND created_at >= now() - INTERVAL '2 days'
+              AND (cardinality($2::bigint[]) = 0 OR group_id = ANY($2::bigint[]))
+            UNION
+            SELECT scope_group_id AS group_id FROM memory_scratchpad
+            WHERE bot_id = $1 AND consolidated_at IS NULL
+              AND (expires_at IS NULL OR expires_at > statement_timestamp())
+              AND (cardinality($2::bigint[]) = 0 OR scope_group_id = ANY($2::bigint[]))
+            ORDER BY group_id
+            """,
+            bot_id,
+            list(allowed_groups),
+        )
+        return [row["group_id"] for row in rows]
+
+    async def save_memory_node(self, node: MemoryTreeNode) -> MemoryTreeNode:
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            await _lock_memory(conn, node.bot_id, node.scope_type, _node_scope_id(node))
+            return await _save_memory_node(conn, node)
+
+    async def save_memory_edge(self, edge: MemoryTreeEdge) -> None:
+        await _save_memory_edge(self._connected_pool(), edge)
+
+    async def load_memory_tree(
+        self, bot_id: str, scope_type: MemoryScope, scope_id: int
+    ) -> tuple[list[MemoryTreeNode], list[MemoryTreeEdge]]:
+        async with (
+            self._connected_pool().acquire() as conn,
+            conn.transaction(readonly=True, isolation="repeatable_read"),
+        ):
+            rows = await conn.fetch(
+                "SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = $2 AND "
+                "(scope_group_id = $3 OR owner_user_qq = $3) ORDER BY id",
+                bot_id,
+                scope_type,
+                scope_id,
+            )
+            ids = [row["id"] for row in rows]
+            edges = (
+                await conn.fetch(
+                    "SELECT * FROM memory_tree_edges WHERE bot_id = $1 AND parent_id = ANY($2::bigint[]) "
+                    "AND child_id = ANY($2::bigint[]) ORDER BY parent_id, child_id, edge_kind",
+                    bot_id,
+                    ids,
+                )
+                if ids
+                else []
+            )
+        return (
+            [_tree_row(row) for row in rows],
+            [MemoryTreeEdge.model_validate(dict(row)) for row in edges],
+        )
+
+    async def search_global_profiles(
+        self, bot_id: str, query: str, limit: int = 50
+    ) -> list[UserGlobalProfile]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT * FROM user_global_profiles AS p WHERE p.bot_id = $1 AND (
+                $2 = '' OR p.user_qq::text = $2 OR p.primary_alias ILIKE $3
+                OR p.global_traits_summary ILIKE $3 OR EXISTS (
+                    SELECT 1 FROM jsonb_array_elements(p.known_aliases) AS a WHERE a->>'alias' ILIKE $3
+                )
+            ) ORDER BY p.updated_at DESC, p.user_qq LIMIT $4
+            """,
+            bot_id,
+            query.strip(),
+            _search_pattern(query),
+            _query_limit(limit),
+        )
+        return [_profile_row(row) for row in rows]
+
+    async def search_memory(
+        self,
+        bot_id: str,
+        query: str,
+        *,
+        group_id: int | None = None,
+        user_qq: int | None = None,
+        status: MemoryNodeStatus | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        limit = _query_limit(limit)
+        profiles = await self.search_global_profiles(bot_id, query, limit)
+        if user_qq is not None:
+            profiles = [profile for profile in profiles if profile.user_qq == user_qq]
+        aliases = [profile.user_qq for profile in profiles] if query.strip() else []
+        pattern = _search_pattern(query)
+        pool = self._connected_pool()
+        scratchpad, nodes = await asyncio.gather(
+            pool.fetch(
+                """
+                SELECT s.* FROM memory_scratchpad AS s
+                LEFT JOIN memory_tree_nodes AS n ON n.bot_id = s.bot_id AND n.id = s.source_node_id
+                WHERE s.bot_id = $1 AND ($2::bigint IS NULL OR s.scope_group_id = $2)
+                  AND ($3::bigint IS NULL OR s.owner_user_qq = $3 OR $3 = ANY(s.entity_qqs))
+                  AND ($4::text IS NULL OR n.status = $4)
+                  AND (s.expires_at IS NULL OR s.expires_at > statement_timestamp())
+                  AND (s.summary_text ILIKE $5 OR s.owner_user_qq = ANY($6::bigint[])
+                       OR s.entity_qqs && $6::bigint[]
+                       OR EXISTS (SELECT 1 FROM unnest(s.cue_terms) AS term WHERE term ILIKE $5))
+                ORDER BY s.created_at DESC, s.id DESC LIMIT $7
+                """,
+                bot_id,
+                group_id,
+                user_qq,
+                status,
+                pattern,
+                aliases,
+                limit,
+            ),
+            pool.fetch(
+                """
+                SELECT n.* FROM memory_tree_nodes AS n WHERE n.bot_id = $1
+                  AND ($2::bigint IS NULL OR (n.scope_type = 'group' AND n.scope_group_id = $2))
+                  AND ($3::bigint IS NULL OR n.owner_user_qq = $3 OR $3 = ANY(n.entity_qqs))
+                  AND ($4::text IS NULL OR n.status = $4)
+                  AND (n.summary_text ILIKE $5 OR n.title ILIKE $5 OR n.owner_user_qq = ANY($6::bigint[])
+                       OR n.entity_qqs && $6::bigint[]
+                       OR EXISTS (SELECT 1 FROM unnest(n.cue_terms) AS term WHERE term ILIKE $5))
+                ORDER BY n.updated_at DESC, n.id DESC LIMIT $7
+                """,
+                bot_id,
+                group_id,
+                user_qq,
+                status,
+                pattern,
+                aliases,
+                limit,
+            ),
+        )
+        return {
+            "scratchpad": [
+                MemoryScratchpadItem.model_validate(dict(row)).model_dump(mode="json")
+                for row in scratchpad
+            ],
+            "nodes": [_tree_row(row).model_dump(mode="json") for row in nodes],
+            "users": [profile.model_dump(mode="json") for profile in profiles],
+        }
+
+    async def save_memory_attributions(self, records: Sequence[MemoryAttributionRecord]) -> None:
+        if not records:
+            return
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            for record in records:
+                permitted = await conn.fetchrow(
+                    _SOURCE_SCOPE, record.bot_id, record.group_id, record.source_node_id
+                )
+                if permitted is None:
+                    raise ValueError("Attribution source is outside this group's memory scope")
+                if permitted["status"] == "superseded":
+                    continue
+                await conn.execute(
+                    """
+                    INSERT INTO memory_attribution_log (
+                        bot_id, group_id, source_node_id, reply_msg_id, reply_text, created_at
+                    ) VALUES ($1, $2, $3, $4, $5, $6)
+                    ON CONFLICT (bot_id, group_id, reply_msg_id, source_node_id) DO NOTHING
+                    """,
+                    record.bot_id,
+                    record.group_id,
+                    record.source_node_id,
+                    record.reply_msg_id,
+                    record.reply_text,
+                    record.created_at,
+                )
+
+    async def load_memory_attributions(
+        self,
+        bot_id: str,
+        *,
+        group_id: int | None = None,
+        source_node_id: int | None = None,
+        verdict: MemoryAttributionVerdict | None = None,
+        limit: int = 50,
+    ) -> list[MemoryAttributionRecord]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT * FROM memory_attribution_log WHERE bot_id = $1
+              AND ($2::bigint IS NULL OR group_id = $2)
+              AND ($3::bigint IS NULL OR source_node_id = $3)
+              AND ($4::text IS NULL OR verdict = $4)
+            ORDER BY created_at DESC, id DESC LIMIT $5
+            """,
+            bot_id,
+            group_id,
+            source_node_id,
+            verdict,
+            _query_limit(limit),
+        )
+        return [MemoryAttributionRecord.model_validate(dict(row)) for row in rows]
+
+    async def load_ready_attributions(
+        self,
+        bot_id: str,
+        at: datetime,
+        allowed_groups: Sequence[int],
+        *,
+        limit: int = 30,
+    ) -> list[MemoryAttributionRecord]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT a.* FROM memory_attribution_log AS a
+            LEFT JOIN group_messages AS reply ON reply.bot_id = a.bot_id AND reply.group_id = a.group_id
+                AND reply.msg_id = a.reply_msg_id
+            WHERE a.bot_id = $1 AND a.verdict = 'pending'
+              AND (cardinality($3::bigint[]) = 0 OR a.group_id = ANY($3::bigint[]))
+              AND (a.created_at <= $2::timestamptz - INTERVAL '90 seconds' OR EXISTS (
+                   SELECT 1 FROM group_messages AS later
+                   WHERE later.bot_id = a.bot_id AND later.group_id = a.group_id AND NOT later.is_bot
+                     AND COALESCE(later.id > reply.id, later.created_at > a.created_at)
+              ))
+            ORDER BY a.created_at, a.id LIMIT $4
+            """,
+            bot_id,
+            at,
+            list(allowed_groups),
+            _query_limit(limit),
+        )
+        return [MemoryAttributionRecord.model_validate(dict(row)) for row in rows]
+
+    async def load_attribution_replies(
+        self, record: MemoryAttributionRecord
+    ) -> list[NormalizedMessage]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT * FROM group_messages
+            WHERE bot_id = $1 AND group_id = $2 AND NOT is_bot AND COALESCE(id > (
+                SELECT id FROM group_messages WHERE bot_id = $1 AND group_id = $2 AND msg_id = $3
+            ), created_at > $4)
+            ORDER BY id LIMIT 3
+            """,
+            record.bot_id,
+            record.group_id,
+            record.reply_msg_id,
+            record.created_at,
+        )
+        return list(reversed(_restored_messages(rows)))
+
+    async def load_attribution_source(self, record: MemoryAttributionRecord) -> str:
+        value = await self._connected_pool().fetchval(
+            f"""
+            SELECT summary_text FROM memory_tree_nodes AS n WHERE bot_id = $1 AND id = $3 AND (
+                (scope_type = 'group' AND scope_group_id = $2) OR
+                (scope_type = 'user' AND ({_USER_PRESENT}))
+            )
+            """,
+            record.bot_id,
+            record.group_id,
+            record.source_node_id,
+        )
+        return value or ""
+
+    async def load_memory_evidence(
+        self,
+        bot_id: str,
+        group_id: int,
+        ids: Sequence[str],
+    ) -> list[NormalizedMessage]:
+        if not ids:
+            return []
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM group_messages WHERE bot_id = $1 AND group_id = $2 AND msg_id = ANY($3::text[]) "
+            "ORDER BY id DESC",
+            bot_id,
+            group_id,
+            list(ids),
+        )
+        return _restored_messages(rows)
+
+    async def decide_memory_attribution(
+        self,
+        bot_id: str,
+        attribution_id: int,
+        verdict: MemoryAttributionVerdict,
+        reason: str,
+    ) -> bool:
+        if verdict == MemoryAttributionVerdict.PENDING:
+            raise ValueError("The attribution verdict must be final")
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            await _lock_memory(conn, bot_id, "dreaming", 0)
+            node_id = await conn.fetchval(
+                """
+                UPDATE memory_attribution_log SET verdict = $3, reason = $4, decided_at = now()
+                WHERE bot_id = $1 AND id = $2 AND verdict = 'pending' RETURNING source_node_id
+                """,
+                bot_id,
+                attribution_id,
+                verdict,
+                reason[:240],
+            )
+            if node_id is None:
+                return False
+            if verdict == MemoryAttributionVerdict.CONTRADICTED:
+                await conn.execute(
+                    "UPDATE memory_tree_nodes SET status = 'superseded', updated_at = now() "
+                    "WHERE bot_id = $1 AND id = $2",
+                    bot_id,
+                    node_id,
+                )
+                await conn.execute(
+                    "UPDATE memory_tree_edges SET edge_cost = 20, updated_at = now() "
+                    "WHERE bot_id = $1 AND child_id = $2",
+                    bot_id,
+                    node_id,
+                )
+                await conn.execute(
+                    "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND source_node_id = $2 AND NOT corrected",
+                    bot_id,
+                    node_id,
+                )
+            return True
+
+    async def save_dreaming_log(self, record: DreamingAuditRecord) -> bool:
+        return await _save_dreaming_log(self._connected_pool(), record) is not None
+
+    async def load_dreaming_logs(
+        self,
+        bot_id: str,
+        *,
+        local_date: date | None = None,
+        limit: int = 50,
+    ) -> list[DreamingAuditRecord]:
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM memory_dreaming_logs WHERE bot_id = $1 AND ($2::date IS NULL OR local_date = $2) "
+            "ORDER BY created_at DESC, id DESC LIMIT $3",
+            bot_id,
+            local_date,
+            _query_limit(limit),
+        )
+        return [DreamingAuditRecord.model_validate(_json_row(row, "changes")) for row in rows]
+
+    async def apply_dreaming(
+        self,
+        record: DreamingAuditRecord,
+        promotions: Sequence[MemoryPromotion],
+    ) -> DreamingAuditRecord | None:
+        """Commit a day's mutations and audit once, after the slow model call has completed."""
+        async with self._connected_pool().acquire() as conn, conn.transaction():
+            await _lock_memory(conn, record.bot_id, "dreaming", 0)
+            log_id = await _save_dreaming_log(conn, record)
+            if log_id is None:
+                return None
+            changes = list(record.changes)
+            changes.extend(await _age_memory_tree(conn, record))
+            for promotion in promotions:
+                change = await _promote_memory(conn, record, promotion)
+                if change is not None:
+                    changes.append(change)
+            await conn.execute(
+                "UPDATE memory_dreaming_logs SET changes = $2::jsonb WHERE id = $1",
+                log_id,
+                json.dumps(changes, ensure_ascii=False, allow_nan=False),
+            )
+            return record.model_copy(update={"id": log_id, "changes": changes})
+
     async def save_inspirations(self, items: Sequence[InspirationItem]) -> None:
         if not items:
             return
@@ -549,3 +1325,479 @@ def _restored_messages(rows: Sequence[asyncpg.Record]) -> list[NormalizedMessage
         )
         for row in reversed(rows)
     ]
+
+
+def _json_row(row: asyncpg.Record, field: str) -> dict[str, Any]:
+    data = dict(row)
+    if isinstance(data[field], str):
+        data[field] = json.loads(data[field])
+    return data
+
+
+def _profile_row(row: asyncpg.Record) -> UserGlobalProfile:
+    return UserGlobalProfile.model_validate(_json_row(row, "known_aliases"))
+
+
+def _tree_row(row: asyncpg.Record) -> MemoryTreeNode:
+    return MemoryTreeNode.model_validate(_json_row(row, "embedding_json"))
+
+
+def _query_limit(limit: int) -> int:
+    return max(0, min(limit, 250))
+
+
+def _search_pattern(query: str) -> str:
+    escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+async def _lock_memory(conn: asyncpg.Connection, bot_id: str, scope: str, scope_id: int) -> None:
+    await conn.execute(_LOCK_PROACTIVE_SHARE, f"memory/{scope}/{bot_id}", scope_id)
+
+
+def _watermark_follows(candidate: MemoryExtractionWatermark, previous: dict[str, Any]) -> bool:
+    if candidate.receipt_id is not None and previous["receipt_id"] is not None:
+        return candidate.receipt_id > previous["receipt_id"]
+    return (
+        candidate.covered_until_msg_id != previous["covered_until_msg_id"]
+        and candidate.covered_until_at >= previous["covered_until_at"]
+    )
+
+
+async def _scratchpad_source_is_valid(conn: asyncpg.Connection, item: MemoryScratchpadItem) -> bool:
+    if item.source_node_id is None:
+        return item.origin not in {"m2_recalled", "l4c_assoc"}
+    source = await conn.fetchrow(
+        _SOURCE_SCOPE, item.bot_id, item.scope_group_id, item.source_node_id
+    )
+    return (
+        source is not None
+        and (source["status"] != "superseded" or item.corrected)
+        and (source["scope_type"] == "group" or source["owner_user_qq"] == item.owner_user_qq)
+    )
+
+
+def _node_scope_id(node: MemoryTreeNode) -> int:
+    scope_id = node.scope_group_id if node.scope_type == "group" else node.owner_user_qq
+    if scope_id is None:
+        raise ValueError("Memory tree node has no scope identity")
+    return scope_id
+
+
+async def _save_memory_node(conn: asyncpg.Connection, node: MemoryTreeNode) -> MemoryTreeNode:
+    if node.scope_type == "user" and (
+        node.source_msg_ids or any(qq != node.owner_user_qq for qq in node.entity_qqs)
+    ):
+        raise ValueError("A personal memory cannot carry group message or other user identities")
+    if node.superseded_by is not None:
+        superseder = await conn.fetchval(
+            "SELECT id FROM memory_tree_nodes WHERE bot_id = $1 AND id = $2 AND scope_type = $3 "
+            "AND (scope_group_id = $4 OR owner_user_qq = $4)",
+            node.bot_id,
+            node.superseded_by,
+            node.scope_type,
+            _node_scope_id(node),
+        )
+        if superseder is None or superseder == node.id:
+            raise ValueError("Replacement node must belong to the same memory tree")
+    if node.id is None and node.node_type == "root":
+        root = await conn.fetchrow(
+            "SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = $2 "
+            "AND node_type = 'root' AND (scope_group_id = $3 OR owner_user_qq = $3)",
+            node.bot_id,
+            node.scope_type,
+            _node_scope_id(node),
+        )
+        if root is not None:
+            return _tree_row(root)
+    fields = (
+        node.bot_id,
+        node.scope_type,
+        node.scope_group_id,
+        node.owner_user_qq,
+        node.node_type,
+        node.status,
+        node.title,
+        node.summary_text,
+        node.cue_terms,
+        node.entity_qqs,
+        node.source_msg_ids,
+        node.utility_score,
+        json.dumps(node.embedding_json, allow_nan=False)
+        if node.embedding_json is not None
+        else None,
+        node.superseded_by,
+        node.last_used_at,
+        node.created_at,
+        node.updated_at,
+    )
+    if node.id is None:
+        row = await conn.fetchrow(_TREE_INSERT, *fields)
+    else:
+        row = await conn.fetchrow(_TREE_UPDATE, *fields, node.id)
+    if row is None:
+        raise ValueError("Memory tree node is outside the requested scope")
+    return _tree_row(row)
+
+
+async def _save_memory_edge(conn: asyncpg.Pool | asyncpg.Connection, edge: MemoryTreeEdge) -> None:
+    child_id = await conn.fetchval(
+        _TREE_EDGE_UPSERT,
+        edge.bot_id,
+        edge.parent_id,
+        edge.child_id,
+        edge.edge_cost,
+        edge.edge_kind,
+        edge.updated_at,
+    )
+    if child_id is None:
+        raise ValueError("Memory tree edges must connect nodes in the same scope")
+
+
+async def _save_dreaming_log(
+    conn: asyncpg.Pool | asyncpg.Connection, record: DreamingAuditRecord
+) -> int | None:
+    return await conn.fetchval(
+        """
+        INSERT INTO memory_dreaming_logs (bot_id, local_date, mode, changes, created_at)
+        VALUES ($1, $2, $3, $4::jsonb, $5)
+        ON CONFLICT (bot_id, local_date, mode) DO NOTHING RETURNING id
+        """,
+        record.bot_id,
+        record.local_date,
+        record.mode,
+        json.dumps(record.changes, ensure_ascii=False, allow_nan=False),
+        record.created_at,
+    )
+
+
+async def _age_memory_tree(
+    conn: asyncpg.Connection, record: DreamingAuditRecord
+) -> list[dict[str, Any]]:
+    bot_id, now = record.bot_id, record.created_at
+    rows = await conn.fetch(
+        """
+        SELECT e.parent_id, e.child_id, e.edge_cost, n.status, n.created_at, n.last_used_at, root.id AS root_id,
+               EXISTS (SELECT 1 FROM memory_tree_edges AS shortcut
+                       WHERE shortcut.bot_id = e.bot_id AND shortcut.child_id = e.child_id
+                         AND shortcut.edge_kind = 'shortcut') AS has_shortcut
+        FROM memory_tree_edges AS e
+        JOIN memory_tree_nodes AS n ON n.bot_id = e.bot_id AND n.id = e.child_id
+        JOIN memory_tree_nodes AS root ON root.bot_id = n.bot_id AND root.node_type = 'root'
+          AND root.scope_type = n.scope_type AND root.scope_group_id IS NOT DISTINCT FROM n.scope_group_id
+          AND root.owner_user_qq IS NOT DISTINCT FROM n.owner_user_qq
+        WHERE e.bot_id = $1 AND e.edge_kind = 'hierarchy' AND n.node_type = 'leaf' AND n.status <> 'superseded'
+        """,
+        bot_id,
+    )
+    cutoff = now - timedelta(days=30)
+    ledger = await conn.fetch(
+        """
+        SELECT id, source_node_id, verdict, decided_at, applied_at FROM memory_attribution_log
+        WHERE bot_id = $1 AND verdict <> 'pending' AND decided_at <= $2
+          AND (decided_at >= $3 OR applied_at IS NULL) ORDER BY decided_at, id
+        """,
+        bot_id,
+        now,
+        cutoff,
+    )
+    events: dict[int, list[asyncpg.Record]] = {}
+    for event in ledger:
+        events.setdefault(event["source_node_id"], []).append(event)
+    changes = []
+    for row in rows:
+        use_events = events.get(row["child_id"], [])
+        cost = float(row["edge_cost"])
+        last_used = row["last_used_at"]
+        previous = None
+        for event in use_events:
+            verdict = event["verdict"]
+            if event["applied_at"] is None:
+                if verdict == MemoryAttributionVerdict.USED_POSITIVE:
+                    cost = max(0.4, cost * 0.78)
+                    last_used = max(last_used or event["decided_at"], event["decided_at"])
+                elif verdict == MemoryAttributionVerdict.IGNORED and previous == verdict:
+                    cost = min(18.0, cost + 0.6)
+            previous = verdict
+        idle_days = (now - (last_used or row["created_at"])).days
+        if idle_days >= 7:
+            cost = min(18.0, cost + 0.4)
+        recent = [event["verdict"] for event in use_events if event["decided_at"] >= cutoff]
+        hot = (
+            recent.count(MemoryAttributionVerdict.USED_POSITIVE) >= 3
+            and MemoryAttributionVerdict.CONTRADICTED not in recent
+        )
+        status = (
+            "hot_shortcut"
+            if hot
+            else "folded_archive"
+            if cost >= 9.5 and idle_days >= 14
+            else "active"
+        )
+        if (
+            round(float(row["edge_cost"]), 5),
+            row["status"],
+            row["last_used_at"],
+            row["has_shortcut"],
+        ) == (round(cost, 5), status, last_used, hot):
+            continue
+        changes.append(
+            {
+                "action": "adjust_edge",
+                "node_id": row["child_id"],
+                "from_cost": row["edge_cost"],
+                "edge_cost": round(cost, 5),
+                "status": status,
+                "hot_shortcut": hot,
+            }
+        )
+        if record.mode == "dry_run":
+            continue
+        await conn.execute(
+            "UPDATE memory_tree_edges SET edge_cost = $4, updated_at = $5 "
+            "WHERE bot_id = $1 AND parent_id = $2 AND child_id = $3 AND edge_kind = 'hierarchy'",
+            bot_id,
+            row["parent_id"],
+            row["child_id"],
+            cost,
+            now,
+        )
+        await conn.execute(
+            "UPDATE memory_tree_nodes SET status = $3, last_used_at = $4, updated_at = $5 "
+            "WHERE bot_id = $1 AND id = $2",
+            bot_id,
+            row["child_id"],
+            status,
+            last_used,
+            now,
+        )
+        if hot:
+            await _save_memory_edge(
+                conn,
+                MemoryTreeEdge(
+                    bot_id=bot_id,
+                    parent_id=row["root_id"],
+                    child_id=row["child_id"],
+                    edge_cost=0.8,
+                    edge_kind="shortcut",
+                    updated_at=now,
+                ),
+            )
+        elif row["has_shortcut"]:
+            await conn.execute(
+                "DELETE FROM memory_tree_edges WHERE bot_id = $1 AND child_id = $2 AND edge_kind = 'shortcut'",
+                bot_id,
+                row["child_id"],
+            )
+    if record.mode == "active":
+        await conn.execute(
+            "UPDATE memory_attribution_log SET applied_at = $2 WHERE bot_id = $1 "
+            "AND decided_at <= $2 AND verdict <> 'pending' AND applied_at IS NULL",
+            bot_id,
+            now,
+        )
+    return changes
+
+
+async def _promote_memory(
+    conn: asyncpg.Connection,
+    record: DreamingAuditRecord,
+    promotion: MemoryPromotion,
+) -> dict[str, Any] | None:
+    node = promotion.node
+    bot_id, now = record.bot_id, record.created_at
+    if node.bot_id != bot_id or (
+        node.scope_type == "group" and node.scope_group_id != promotion.origin_group_id
+    ):
+        raise ValueError("Dreaming attempted to move group memory outside its original scope")
+    await _lock_memory(conn, bot_id, "scratchpad", promotion.origin_group_id)
+    source = await conn.fetchrow(
+        "SELECT * FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 AND id = $3 "
+        "AND consolidated_at IS NULL AND (expires_at IS NULL OR expires_at > $4) FOR UPDATE",
+        bot_id,
+        promotion.origin_group_id,
+        promotion.item_id,
+        now,
+    )
+    if source is None or (
+        not source["corrected"] and source["origin"] not in {"l4a_fact", "l2_note"}
+    ):
+        return None
+    if node.scope_type == "user" and (
+        node.owner_user_qq not in source["entity_qqs"] or source["origin"] == "l2_note"
+    ):
+        raise ValueError("Personal memory requires evidence of its owner")
+    change = {
+        "action": "promote",
+        "scratchpad_id": promotion.item_id,
+        "scope_type": node.scope_type,
+        "scope_id": _node_scope_id(node),
+        "title": node.title,
+    }
+    if record.mode == "dry_run":
+        return change
+    await _lock_memory(conn, bot_id, node.scope_type, _node_scope_id(node))
+    root = await _save_memory_node(
+        conn,
+        node.model_copy(
+            update={
+                "id": None,
+                "node_type": "root",
+                "title": "群记忆" if node.scope_type == "group" else "个人记忆",
+                "summary_text": "",
+                "cue_terms": [],
+                "source_msg_ids": [],
+                "entity_qqs": [],
+            }
+        ),
+    )
+    branch = await conn.fetchrow(
+        "SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = $2 "
+        "AND (scope_group_id = $3 OR owner_user_qq = $3) AND node_type = 'topic' AND title = $4 "
+        "AND status <> 'superseded' ORDER BY id LIMIT 1",
+        bot_id,
+        node.scope_type,
+        _node_scope_id(node),
+        promotion.topic,
+    )
+    topic = (
+        _tree_row(branch)
+        if branch is not None
+        else await _save_memory_node(
+            conn,
+            node.model_copy(
+                update={
+                    "id": None,
+                    "node_type": "topic",
+                    "title": promotion.topic,
+                    "summary_text": "",
+                    "cue_terms": [],
+                    "source_msg_ids": [],
+                    "entity_qqs": [],
+                }
+            ),
+        )
+    )
+    related = await conn.fetchrow(
+        """
+        SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = $2
+          AND (scope_group_id = $3 OR owner_user_qq = $3) AND node_type = 'leaf'
+          AND (id = $4 OR (summary_text = $5 AND status <> 'superseded'))
+        ORDER BY (id = $4) DESC NULLS LAST, id LIMIT 1
+        """,
+        bot_id,
+        node.scope_type,
+        _node_scope_id(node),
+        promotion.related_node_id,
+        node.summary_text,
+    )
+    intended_correction = bool(
+        source["corrected"] and related is not None and related["id"] == source["source_node_id"]
+    )
+    if related is None or intended_correction:
+        leaf = await _save_memory_node(conn, node)
+    else:
+        leaf = await _save_memory_node(
+            conn,
+            _tree_row(related).model_copy(
+                update={
+                    "summary_text": node.summary_text,
+                    "cue_terms": list(dict.fromkeys([*related["cue_terms"], *node.cue_terms]))[:24],
+                    "source_msg_ids": list(
+                        dict.fromkeys([*related["source_msg_ids"], *node.source_msg_ids])
+                    )[-40:],
+                    "updated_at": now,
+                }
+            ),
+        )
+    assert root.id is not None and topic.id is not None and leaf.id is not None
+    for parent_id, child_id in [(root.id, topic.id), (topic.id, leaf.id)]:
+        await conn.execute(
+            "INSERT INTO memory_tree_edges (bot_id,parent_id,child_id) VALUES ($1,$2,$3) "
+            "ON CONFLICT DO NOTHING",
+            bot_id,
+            parent_id,
+            child_id,
+        )
+    if intended_correction:
+        await conn.execute(
+            "UPDATE memory_tree_nodes SET status = 'superseded', superseded_by = $3, updated_at = $4 "
+            "WHERE bot_id = $1 AND id = $2",
+            bot_id,
+            related["id"],
+            leaf.id,
+            now,
+        )
+        await conn.execute(
+            "UPDATE memory_tree_edges SET edge_cost = 20, updated_at = $3 WHERE bot_id = $1 AND child_id = $2",
+            bot_id,
+            related["id"],
+            now,
+        )
+    await conn.execute(
+        "UPDATE memory_scratchpad SET consolidated_at = $2 WHERE id = $1",
+        promotion.item_id,
+        now,
+    )
+    await _fuse_impressions(conn, node, promotion.origin_group_id, now)
+    return {
+        **change,
+        "node_id": leaf.id,
+        "superseded_node_id": related["id"] if intended_correction else None,
+    }
+
+
+async def _fuse_impressions(
+    conn: asyncpg.Connection,
+    node: MemoryTreeNode,
+    group_id: int,
+    now: datetime,
+) -> None:
+    if node.scope_type == "user":
+        await conn.execute(
+            """
+            INSERT INTO user_global_profiles (bot_id,user_qq,global_traits_summary,evidence_count,updated_at)
+            VALUES ($1,$2,$3,1,$4)
+            ON CONFLICT (bot_id,user_qq) DO UPDATE
+            SET global_traits_summary = CASE WHEN strpos(user_global_profiles.global_traits_summary, $3) > 0
+                THEN user_global_profiles.global_traits_summary
+                ELSE right(concat_ws('；', nullif(user_global_profiles.global_traits_summary, ''), $3), 240) END,
+                evidence_count = user_global_profiles.evidence_count + 1,
+                version = user_global_profiles.version + 1, updated_at = GREATEST(user_global_profiles.updated_at, $4)
+            """,
+            node.bot_id,
+            node.owner_user_qq,
+            node.summary_text,
+            now,
+        )
+    for qq in node.entity_qqs:
+        nickname = await conn.fetchval(
+            "SELECT sender_alias FROM group_messages WHERE bot_id = $1 AND group_id = $2 "
+            "AND sender_qq = $3 AND NOT is_bot ORDER BY id DESC LIMIT 1",
+            node.bot_id,
+            group_id,
+            qq,
+        )
+        if not nickname:
+            continue
+        await conn.execute(
+            """
+            INSERT INTO user_impressions (
+                bot_id,group_id,user_qq,nickname,impression_summary,evidence_count,last_consolidated_at,updated_at
+            ) VALUES ($1,$2,$3,$4,$5,1,$6,$6)
+            ON CONFLICT (bot_id,group_id,user_qq) DO UPDATE
+            SET nickname = EXCLUDED.nickname,
+                impression_summary = CASE WHEN strpos(user_impressions.impression_summary, $5) > 0
+                    THEN user_impressions.impression_summary
+                    ELSE right(concat_ws('；', nullif(user_impressions.impression_summary, ''), $5), 160) END,
+                evidence_count = user_impressions.evidence_count + 1,
+                version = user_impressions.version + 1, last_consolidated_at = $6,
+                updated_at = GREATEST(user_impressions.updated_at, $6)
+            """,
+            node.bot_id,
+            group_id,
+            qq,
+            nickname.split(":", 1)[-1],
+            node.summary_text,
+            now,
+        )

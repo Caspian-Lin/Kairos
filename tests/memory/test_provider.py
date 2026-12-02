@@ -1,10 +1,26 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
-from kairos.memory.provider import PgMemoryProvider, extract_keywords
-from kairos.models import ContextSummary, MemoryNote, NormalizedMessage, UserImpression, WarmMemory
-from kairos.protocols import MemoryStore, SummaryStore
+from kairos.config import MemoryConfig
+from kairos.memory.provider import (
+    PgMemoryProvider,
+    bound_scratchpad,
+    extract_keywords,
+    render_scratchpad,
+)
+from kairos.models import (
+    ContextSummary,
+    MemoryNote,
+    MemoryScratchpadItem,
+    MemoryTreeEdge,
+    MemoryTreeNode,
+    NormalizedMessage,
+    UserGlobalProfile,
+    UserImpression,
+    WarmMemory,
+)
+from kairos.protocols import AdaptiveMemoryStore, MemoryStore, SummaryStore
 
 _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
@@ -126,3 +142,67 @@ async def test_disabled_limits_avoid_unnecessary_queries() -> None:
     provider = PgMemoryProvider(store, None, max_impressions_recalled=0, max_notes_recalled=0)
     assert await provider.recall("bot", 200, [10], [_message("显卡")]) == WarmMemory()
     assert store.mock_calls == []
+
+
+async def test_adaptive_best_first_uses_budget_and_never_traverses_foreign_scope() -> None:
+    store = AsyncMock(spec=AdaptiveMemoryStore)
+    root = MemoryTreeNode(
+        id=1, bot_id="bot", scope_type="group", scope_group_id=200, node_type="root", title="根"
+    )
+    leaf = root.model_copy(update={"id": 2, "node_type": "leaf", "summary_text": "旧显卡"})
+    foreign = leaf.model_copy(update={"id": 3, "scope_group_id": 201, "summary_text": "显卡秘密"})
+    shortcut = MemoryTreeEdge(
+        bot_id="bot", parent_id=1, child_id=3, edge_cost=0.8, edge_kind="shortcut"
+    )
+    cold = MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=2, edge_cost=12)
+    store.load_memory_tree.return_value = ([root, leaf, foreign], [shortcut, cold])
+    provider = PgMemoryProvider(store, None, adaptive_store=store)
+    msg = _message("昨天说的显卡")
+    assert not await provider.recall_memory_tree("bot", 200, [], [msg])
+    (deep,) = await provider.recall_memory_tree("bot", 200, [], [msg], deep_recall=True)
+    assert deep.node == leaf and deep.path_cost == 12
+    store.append_scratchpad.assert_not_called()
+    store.save_memory_edge.assert_not_called()
+
+
+async def test_adaptive_impressions_use_requested_groups_name_even_with_mixed_history() -> None:
+    store = AsyncMock(spec=AdaptiveMemoryStore)
+    store.load_user_impressions.return_value = []
+    store.load_scratchpad.return_value = []
+    store.load_memory_tree.return_value = ([], [])
+    store.load_global_profiles.return_value = [
+        UserGlobalProfile(
+            bot_id="bot",
+            user_qq=10,
+            primary_alias="外群昵称",
+            global_traits_summary="喜欢显卡",
+        )
+    ]
+    provider = PgMemoryProvider(store, None, adaptive_store=store)
+    msg = _message("显卡")
+    foreign = msg.model_copy(update={"group_id": 201, "sender_alias": "外群昵称"})
+    memory = await provider.recall("bot", 200, [10], [msg, foreign])
+    assert memory.impressions[0].nickname == "小明"
+    assert memory.impressions[0].impression_summary == "喜欢显卡"
+
+
+def test_scratchpad_budget_expiry_and_current_group_rendering() -> None:
+    now = datetime.now(UTC)
+    note = MemoryScratchpadItem(
+        bot_id="bot", scope_group_id=200, origin="l2_note", summary_text="跟进"
+    )
+    recalled = note.model_copy(
+        update={"origin": "m2_recalled", "summary_text": "喜欢显卡", "owner_user_qq": 10}
+    )
+    expired = note.model_copy(
+        update={"expires_at": now - timedelta(seconds=1), "summary_text": "过期"}
+    )
+    big = recalled.model_copy(update={"owner_user_qq": None, "summary_text": "甲" * 601})
+    active = note.model_copy(
+        update={"origin": "l4a_fact", "source_msg_ids": ["1"], "summary_text": "留在 M0"}
+    )
+    config = MemoryConfig()
+    assert big not in bound_scratchpad([note, recalled, big], config)
+    rendered = render_scratchpad([note, recalled, expired, active], [_message("显卡")], config)
+    assert [item.summary_text for item in rendered] == ["跟进", "U1:小明：喜欢显卡"]
+    assert recalled.summary_text == "喜欢显卡"
