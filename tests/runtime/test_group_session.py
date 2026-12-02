@@ -6,12 +6,18 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from kairos.config import BotProfile, DebounceConfig
+from kairos.config import BotProfile, CoalesceConfig, DebounceConfig
 from kairos.harness.compactor import DefaultContextCompactor
-from kairos.models import BotFsmState, ContextSummary, NormalizedMessage, RawGroupEvent
+from kairos.models import (
+    BotFsmState,
+    CoalesceTier,
+    ContextSummary,
+    NormalizedMessage,
+    RawGroupEvent,
+)
 from kairos.protocols import LLMClient
 from kairos.runtime import group_session
-from kairos.runtime.group_session import GroupSession
+from kairos.runtime.group_session import DynamicCoalescer, GroupSession
 
 _NOW = datetime(2026, 10, 1, tzinfo=UTC)
 _GROUP = 2468
@@ -60,6 +66,101 @@ def _ingest(
     result, _ = session.ingest_event(_event(msg_id, text, sender), _HOSTED)
     assert result is not None
     return result
+
+
+def test_adaptive_window_preserves_the_first_arrival_and_folds_noise(
+    session: GroupSession,
+) -> None:
+    window = DynamicCoalescer(CoalesceConfig(calm_rate_max=24, calm_max_batch=20))
+    normal = _ingest(session, 1, "先来聊一件事")
+    assert window.add_message(normal, now=0) == (2, True)
+    for msg_id, text in enumerate(
+        ("[CQ:face,id=13]", "[CQ:image,file=example]", normal.content, "+1", "嗯嗯"), 2
+    ):
+        assert window.add_message(_ingest(session, msg_id, text), now=msg_id / 4) == (2, False)
+    assert window.add_message(_ingest(session, 7, "再讲个相关的事"), now=1.75) == (3.75, True)
+    assert window.add_message(_ingest(session, 8, "这里还有新细节"), now=3.5) == (5, True)
+    assert window.add_message(_ingest(session, 9, "最终结果是这样"), now=4.9) == (5, True)
+
+
+def test_adaptive_window_releases_a_full_batch_without_counting_noise(
+    session: GroupSession,
+) -> None:
+    window = DynamicCoalescer(CoalesceConfig())
+    for index, text in enumerate(("开始测试", "讲一件事", "再说一个细节"), 1):
+        deadline, _ = window.add_message(_ingest(session, index, text), now=index / 10)
+        assert deadline == pytest.approx(index / 10 + 2)
+    assert window.add_message(_ingest(session, 4, "哈哈"), now=0.4) == (2.3, False)
+    assert window.add_message(_ingest(session, 5, "第四件有用的事"), now=0.5) == (0.5, True)
+    window.finish_batch()
+    assert window.add_message(_ingest(session, 6, "下一批新内容"), now=0.6) == (2.6, True)
+
+
+def test_adaptive_rate_uses_sliding_minute_and_continuous_hysteresis(
+    session: GroupSession,
+) -> None:
+    window = DynamicCoalescer(CoalesceConfig())
+    for index in range(25):
+        window.add_message(_ingest(session, index, f"第 {index} 条消息"), now=index)
+    assert window.status(now=24).tier is CoalesceTier.BURST
+    assert window.status(now=24).inbound_rate_per_min == 25
+    assert window.status(now=60).inbound_rate_per_min == 24
+    assert window.status(now=119.99).tier is CoalesceTier.BURST
+    assert window.status(now=120).tier is CoalesceTier.ACTIVE
+    assert window.status(now=136.99).tier is CoalesceTier.ACTIVE
+    assert window.status(now=137).tier is CoalesceTier.CALM
+
+
+def test_rpm_guard_promotes_ambient_batches_and_defers_model_gated_quotes(
+    session: GroupSession,
+) -> None:
+    profile = session.profile
+    profile.gate.enabled = True
+    adaptive = GroupSession(profile, _GROUP, adaptive=True)
+    ordinary = _ingest(adaptive, 1, "群友分享了一条消息")
+    assert adaptive.coalescer.add_message(ordinary, now=0, slot_utilization=0.7) == (4, True)
+    assert adaptive.coalescer.status(now=0, slot_utilization=0.7).tier is CoalesceTier.ACTIVE
+
+    adaptive.record_bot_message("-50", "这是一条回复", _NOW)
+    quote = _ingest(adaptive, 2, "[CQ:reply,id=-50]给刚才补点信息")
+    assert quote.is_reply_to_bot and not quote.is_direct_trigger
+    assert adaptive.coalescer.add_message(quote, now=0.1, slot_utilization=0.9) == (0.6, True)
+    status = adaptive.coalescer.status(now=0.2, slot_utilization=0.9)
+    assert status.tier is CoalesceTier.FAST and status.gate_deferred
+    assert adaptive.evaluate_l1a_gate(quote, 0.6, slot_utilization=0.9) == (
+        False,
+        "provider_rpm_limit",
+    )
+    direct = _ingest(adaptive, 3, f"[CQ:at,qq={_SELF}]请看这里")
+    assert adaptive.evaluate_l1a_gate(direct, 0.6, slot_utilization=0.99) == (True, "pass")
+    adaptive.close()
+
+
+async def test_adaptive_fast_lane_preserves_direct_trigger_and_raw_epoch(
+    session: GroupSession,
+) -> None:
+    profile = session.profile
+    profile.compaction.enabled = True
+    profile.coalesce = CoalesceConfig(fast_quiet_seconds=0)
+    adaptive = GroupSession(profile, _GROUP, adaptive=True)
+    try:
+        normal = _ingest(adaptive, 1, "这里有个问题")
+        direct = _ingest(adaptive, 2, f"[CQ:at,qq={_SELF}]")
+        continuation = _ingest(adaptive, 3, "这是要给你看的详情")
+        assert list(adaptive.buffer) == [normal, direct, continuation]
+        assert adaptive.buffer.maxlen is not None
+        assert adaptive.buffer.maxlen > profile.compaction.epoch_trigger_messages
+
+        seen = asyncio.Queue()
+        callback = AsyncMock(side_effect=seen.put)
+        adaptive.schedule_trigger(normal, callback)
+        adaptive.schedule_trigger(direct, callback)
+        adaptive.schedule_trigger(continuation, callback)
+        assert await asyncio.wait_for(seen.get(), timeout=1) == direct
+        callback.assert_awaited_once_with(direct)
+    finally:
+        adaptive.close()
+        await adaptive.wait_closed()
 
 
 def test_ingest_coalesces_buffer_but_returns_individual_row(session: GroupSession) -> None:

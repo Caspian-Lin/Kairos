@@ -4,8 +4,13 @@ import logging
 import random
 import time
 from asyncio import Semaphore, sleep
+from collections import deque
+from dataclasses import dataclass, field
+from hashlib import sha256
+from time import monotonic
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -16,6 +21,39 @@ from kairos.models import ChatMessage, LLMResult
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 _WIRE_LOGGERS = ("hpack.hpack", "httpcore.http11", "httpcore.http2")
+_RPM_WINDOW_SECONDS = 60.0
+
+
+@dataclass(slots=True, weakref_slot=True)
+class _RequestWindow:
+    attempts: deque[float] = field(default_factory=deque)
+
+    def count(self, now: float) -> int:
+        while self.attempts and self.attempts[0] <= now - _RPM_WINDOW_SECONDS:
+            self.attempts.popleft()
+        return len(self.attempts)
+
+    def record(self, now: float) -> None:
+        self.count(now)
+        self.attempts.append(now)
+
+
+_REQUEST_WINDOWS: WeakValueDictionary[tuple[str, str, str, bytes], _RequestWindow] = (
+    WeakValueDictionary()
+)
+
+
+def _request_window(config: LLMModelConfig) -> _RequestWindow:
+    model = config.model
+    if config.provider == "google_ai_studio":
+        model = model.removeprefix("models/")
+    key = (
+        config.provider,
+        config.endpoint_base_url.rstrip("/"),
+        model,
+        sha256(config.api_key.encode()).digest(),
+    )
+    return _REQUEST_WINDOWS.setdefault(key, _RequestWindow())
 
 
 def _hide_debug_wire_logs(record: logging.LogRecord) -> bool:
@@ -60,6 +98,7 @@ class LLMRouter:
             logging.getLogger(name).addFilter(_hide_debug_wire_logs)
         self._models = models.copy()
         self._slots = {key: Semaphore(cfg.max_concurrency) for key, cfg in self._models.items()}
+        self._request_windows = {key: _request_window(cfg) for key, cfg in self._models.items()}
         self._image_slots = _image_slots if _image_slots is not None else Semaphore(2)
         self._go_sessions = {
             key: f"ses_{uuid4().hex}"
@@ -86,6 +125,13 @@ class LLMRouter:
         if self._owns_client:
             await self._client.aclose()
 
+    def slot_utilization(self, model_key: str) -> float:
+        """Return the share of the slot's RPM budget used by live requests and retries."""
+        cfg = self._models.get(model_key)
+        if cfg is None or cfg.rpm_limit is None:
+            return 0.0
+        return self._request_windows[model_key].count(monotonic()) / cfg.rpm_limit
+
     async def chat_completion(
         self,
         model_key: str,
@@ -110,7 +156,9 @@ class LLMRouter:
                 )
             except ValueError as exc:
                 raise LLMConfigError(str(exc)) from None
-            response = await self._request_completion(cfg, request)
+            response = await self._request_completion(
+                cfg, request, self._request_windows[model_key]
+            )
         latency_ms = int((time.perf_counter() - started) * 1000)
         try:
             body = response.json()
@@ -122,7 +170,7 @@ class LLMRouter:
             raise LLMResponseError(str(exc)) from None
 
     async def _request_completion(
-        self, cfg: LLMModelConfig, request: CompletionRequest
+        self, cfg: LLMModelConfig, request: CompletionRequest, window: _RequestWindow
     ) -> httpx.Response:
         timeout = httpx.Timeout(cfg.timeout_read, connect=cfg.timeout_connect)
         retries_remaining = cfg.max_retries
@@ -132,6 +180,7 @@ class LLMRouter:
             status_code = None
             retryable = True
             try:
+                window.record(monotonic())
                 response = await self._client.post(
                     request.url, json=request.body, headers=request.headers, timeout=timeout
                 )

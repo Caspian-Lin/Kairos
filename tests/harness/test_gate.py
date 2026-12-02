@@ -1,20 +1,29 @@
 import asyncio
 import json
-from datetime import UTC, datetime
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
 
-from kairos.config import BotProfile, GateConfig
+from kairos.config import BotProfile, EmojiCatalogConfig, GateConfig
+from kairos.harness.emoji_catalog import EmojiCatalogManager, load_emoji_index, parse_emoji_index
 from kairos.harness.gate import ModelGate
 from kairos.models import (
+    ChatMessage,
+    EmojiCatalogEntry,
+    EmojiLikeNoticeEvent,
     GateAction,
+    GateReactIntent,
     GateReactionReceipt,
     LLMResult,
+    MessageImage,
     NormalizedMessage,
     ThreadSummary,
 )
-from kairos.protocols import LLMClient
+from kairos.protocols import EmojiCatalogStore, LLMClient
 
 _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
@@ -56,6 +65,251 @@ def _llm(content: str) -> AsyncMock:
         content=content, model="gate", latency_ms=1, prompt_tokens=None, completion_tokens=None
     )
     return llm
+
+
+async def test_prepared_gate_keeps_shared_context_and_routes_the_quote_in_one_request() -> None:
+    profile = _profile()
+    profile.gate.temperature = 0.45
+    quoted = _message(-123, "对，就是这条", is_reply_to_bot=True)
+    other = _message(124, "这是另一则消息")
+    prefix = [
+        ChatMessage(role="system", content="Zone A\nZone B"),
+        ChatMessage(
+            role="user", content="Zone C", images=(MessageImage("-123", "https://img.test/1"),)
+        ),
+    ]
+    tail = ChatMessage(role="user", content='Zone D-1 M1工作台\nZone D-2 {"is_reply_to_bot":true}')
+    prepared = [*prefix, tail]
+    client = _llm(
+        '{"speak":true,"react_intents":[{"target_msg_id":"m-123","mood":"笑哭"},'
+        '{"target_msg_id":"m124","mood":"点赞"}],"reason":"继续讨论"}'
+    )
+    gate = ModelGate(client)
+    plan = await gate.evaluate(
+        profile, [other, quoted], latest_msg=quoted, prepared_context=prepared, session_id="shared"
+    )
+    assert plan.speak and plan.action is GateAction.PASS
+    assert [(intent.target_msg_id, intent.mood) for intent in plan.react_intents] == [
+        ("-123", "笑哭"),
+        ("124", "点赞"),
+    ]
+    client.chat_completion.assert_awaited_once_with(
+        "gate",
+        prepared,
+        session_id="shared",
+        response_format={"type": "json_object"},
+        temperature=0.45,
+    )
+    passed = client.chat_completion.await_args.args[1]
+    assert all(actual is expected for actual, expected in zip(passed, prepared, strict=True))
+
+
+async def test_prepared_gate_filters_out_of_group_targets_without_changing_speak() -> None:
+    quoted = _message(-123, "继续", is_reply_to_bot=True)
+    other_group = _message(555, "另一群消息").model_copy(update={"group_id": 7})
+    client = _llm(
+        '{"speak":false,"react_intents":[{"target_msg_id":"m555","mood":"赞"},'
+        '{"target_msg_id":"m-123","mood":"笑哭"}],"reason":"简短回应"}'
+    )
+    plan = await ModelGate(client).evaluate(
+        _profile(),
+        [other_group, quoted],
+        latest_msg=quoted,
+        prepared_context=[ChatMessage(role="user", content="共享上下文")],
+    )
+    assert not plan.speak and plan.action is GateAction.REACT
+    assert [intent.target_msg_id for intent in plan.react_intents] == ["-123"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    (
+        '{"speak":"false","react_intents":[],"reason":"类型错误"}',
+        '{"speak":false,"speak":true,"react_intents":[],"reason":"重复字段"}',
+        (
+            '{"speak":false,"react_intents":[{"target_msg_id":"1","mood":"赞"},'
+            '{"target_msg_id":"2","mood":"赞"},{"target_msg_id":"3","mood":"赞"}],"reason":"意图过多"}'
+        ),
+    ),
+)
+async def test_prepared_gate_rejects_invalid_json_plans(response: str) -> None:
+    plan = await ModelGate(_llm(response)).evaluate(
+        _profile(fail_open=True),
+        [_message(1, "你好")],
+        prepared_context=[ChatMessage(role="user", content="共享上下文")],
+    )
+    assert plan.speak and not plan.react_intents
+    assert plan.reason == "gate_fallback_open" and plan.error_type == "invalid_json"
+
+
+async def test_reaction_plan_maps_both_approved_targets_in_a_single_call() -> None:
+    intents = [
+        GateReactIntent(target_msg_id="-123", mood="笑哭"),
+        GateReactIntent(target_msg_id="124", mood="赞"),
+    ]
+    catalog = [
+        EmojiCatalogEntry(emoji_id="128514", emoji_type="2", name="😂 笑哭", verified=True),
+        EmojiCatalogEntry(emoji_id="76", name="👍 赞", verified=True),
+    ]
+    client = _llm(
+        '{"reactions":[{"target_msg_id":"m-123","emoji_id":"128514","emoji_type":"2"},'
+        '{"target_msg_id":"m124","emoji_id":"76","emoji_type":"1"}]}'
+    )
+    selected = await ModelGate(client).select_reactions(
+        _profile(), intents, {"-123", "124", "125"}, catalog
+    )
+    assert [
+        (choice.target_msg_id, choice.emoji_id, choice.emoji_type, choice.preview)
+        for choice in selected
+    ] == [("-123", "128514", "2", "😂 笑哭"), ("124", "76", "1", "👍 赞")]
+    client.chat_completion.assert_awaited_once()
+    sent = json.loads(client.chat_completion.await_args.args[1][-1].content)
+    assert [item["target_msg_id"] for item in sent["react_intents"]] == ["m-123", "m124"]
+    assert {item["emoji_id"] for item in sent["candidate_emojis"]} == {"128514", "76"}
+
+    client = _llm(
+        '{"reactions":[{"target_msg_id":"m125","emoji_id":"76","emoji_type":"1"},'
+        '{"target_msg_id":"m124","emoji_id":"76","emoji_type":"2"}]}'
+    )
+    assert not await ModelGate(client).select_reactions(
+        _profile(), intents, {"-123", "124", "125"}, catalog
+    )
+    client.chat_completion.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mapped", [False, True])
+async def test_catalog_excludes_removed_faces_and_learns_verified_notices(
+    tmp_path: Path, mapped: bool
+) -> None:
+    removed = {"emojiId": "76", "describe": "/赞", "removed": True}
+    usable = {"emojiId": "402", "describe": "/新表情", "emojiType": 0}
+    unicode_face = {"emojiId": "〽", "qcid": 12349, "describe": "/股票", "emojiType": 0}
+    payload = {
+        "emojis": (
+            {"76": removed, "402": usable, "〽": unicode_face}
+            if mapped
+            else [removed, usable, unicode_face]
+        )
+    }
+    indexed = parse_emoji_index(payload)
+    assert [(entry.emoji_id, entry.emoji_type, entry.name) for entry in indexed.entries] == [
+        ("402", "1", "新表情"),
+        ("12349", "2", "股票"),
+    ]
+    path = tmp_path / "qface.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    config = EmojiCatalogConfig(qface_index_path=str(path))
+    store = AsyncMock(spec=EmojiCatalogStore)
+    store.load_emoji_catalog.return_value = [
+        EmojiCatalogEntry(emoji_id="76", name="历史点赞", verified=True)
+    ]
+    catalog = EmojiCatalogManager("bot", config, store)
+    await catalog.initialize()
+
+    def available(when: datetime = _AT) -> dict[str, EmojiCatalogEntry]:
+        return {entry.emoji_id: entry for entry in catalog.candidates(now=when)}
+
+    cold = available()
+    assert len(cold) == config.inject_limit
+    assert len({entry.mood for entry in cold.values()}) >= 5
+    assert "76" not in cold and "402" not in cold
+    notice = EmojiLikeNoticeEvent(
+        self_id=100,
+        group_id=1,
+        message_id="-123",
+        user_qq=101,
+        emoji_id="402",
+        is_add=True,
+    )
+    await catalog.observe(notice.model_copy(update={"user_qq": 100}), now=_AT)
+    await catalog.observe(notice.model_copy(update={"is_add": False}), now=_AT)
+    await catalog.observe(notice.model_copy(update={"emoji_id": "76"}), now=_AT)
+    store.save_emoji_catalog_entry.assert_not_awaited()
+    await catalog.observe(notice, now=_AT)
+    assert available()["402"].verified and available()["402"].name == "新表情"
+
+    order = tuple(available())
+    await catalog.record_result("402", "1", success=True, now=_AT + timedelta(minutes=1))
+    assert tuple(available(_AT + timedelta(minutes=1))) == order
+    await catalog.record_result("402", "1", success=False, now=_AT + timedelta(minutes=2))
+    assert available(_AT + timedelta(minutes=2))["402"].consecutive_failures == 1
+    rejected_at = _AT + timedelta(minutes=3)
+    await catalog.record_result("402", "1", success=False, now=rejected_at)
+    assert "402" not in available(rejected_at)
+
+    stored = store.save_emoji_catalog_entry.await_args.args[1]
+    assert stored.cooldown_until == rejected_at + timedelta(days=7)
+    store.load_emoji_catalog.return_value = [stored]
+    catalog = EmojiCatalogManager("bot", config, store)
+    await catalog.initialize()
+    assert "402" not in available(stored.cooldown_until - timedelta(seconds=1))
+    assert "402" in available(stored.cooldown_until)
+
+
+def test_sync_catalog_merges_local_faces_without_restoring_removed_qface_ids(
+    tmp_path: Path,
+) -> None:
+    script = Path(__file__).resolve().parents[2] / "scripts/sync_qq_emojis.py"
+    qface, napcat, output = (
+        tmp_path / "qface.json",
+        tmp_path / "face_config.json",
+        tmp_path / "catalog.json",
+    )
+    qface.write_text(
+        json.dumps(
+            {
+                "emojis": [
+                    {"emojiId": "76", "removed": True},
+                    {"emojiId": "400", "describe": "/上游表情"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    napcat.write_text(
+        json.dumps(
+            {"sysface": [{"QSid": "76", "QDes": "旧表情"}, {"QSid": "401", "QDes": "本机表情"}]}
+        ),
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--output",
+            str(output),
+            "--qface-index",
+            str(qface),
+            "--napcat",
+            str(napcat),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    napcat.write_text(
+        json.dumps({"sysface": [{"QSid": "402", "QDes": "新增本机表情"}]}), encoding="utf-8"
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--output",
+            str(output),
+            "--offline",
+            "--napcat",
+            str(napcat),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    cached = load_emoji_index(output)
+    assert [(entry.emoji_id, entry.source) for entry in cached.entries] == [
+        ("400", "qface"),
+        ("401", "napcat"),
+        ("402", "napcat"),
+    ]
+    assert cached.removed == {("76", "1")}
 
 
 @pytest.mark.parametrize(

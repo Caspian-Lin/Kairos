@@ -63,6 +63,40 @@ def backoffs(monkeypatch: pytest.MonkeyPatch) -> list[float]:
     return delays
 
 
+async def test_rpm_counts_wire_attempts_across_slots_and_routers_and_expires(
+    make_router: RouterFactory, backoffs: list[float], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(router, "monotonic", lambda: now)
+    attempts = 0
+
+    def handle(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429) if attempts == 1 else _completion()
+
+    shared = _CHAT.model_copy(update={"model": "shared-rpm-model", "rpm_limit": 10})
+    different_key = shared.model_copy(update={"api_key": "separate-test-account"})
+    foreground = make_router(handle, {"main": shared, "isolated": different_key})
+    renamed = foreground.for_models({"gate": shared})
+    independent = make_router(handle, {"worker": shared})
+    assert foreground.slot_utilization("main") == 0
+
+    await renamed.chat_completion("gate", _MESSAGES)
+    assert len(backoffs) == 1
+    assert independent.slot_utilization("worker") == 0.2
+    assert foreground.slot_utilization("main") == 0.2
+    assert foreground.slot_utilization("isolated") == 0
+
+    now = 130
+    await independent.chat_completion("worker", _MESSAGES)
+    assert renamed.slot_utilization("gate") == 0.3
+    now = 160
+    assert foreground.slot_utilization("main") == 0.1
+    now = 190
+    assert renamed.slot_utilization("gate") == 0
+
+
 def test_wire_debug_logs_are_filtered(
     make_router: RouterFactory, caplog: pytest.LogCaptureFixture
 ) -> None:

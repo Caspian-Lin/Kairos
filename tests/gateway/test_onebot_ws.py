@@ -12,7 +12,7 @@ from structlog.testing import capture_logs
 
 from kairos.config import OneBotWSConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError, OneBotWSGateway
-from kairos.models import MessageSegment, RawGroupEvent
+from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
 
 _PNG_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
@@ -446,6 +446,67 @@ async def test_emoji_like_sends_action_and_accepts_receipt(set_like: bool) -> No
         assert request["echo"] in gateway.pending_echoes
         await peer.send_json({"status": "ok", "echo": request["echo"]})
         assert await asyncio.wait_for(reaction, timeout=1) is None
+        assert not gateway.pending_echoes
+
+
+async def test_emoji_like_notice_delivers_valid_likes_and_preserves_signed_ids() -> None:
+    notices: asyncio.Queue[EmojiLikeNoticeEvent] = asyncio.Queue()
+    async with _gateway() as (gateway, client, url):
+        gateway.on_emoji_like_notice = notices.put
+        async with client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer:
+            event = {
+                "self_id": 101,
+                "post_type": "notice",
+                "notice_type": "group_msg_emoji_like",
+                "group_id": 300,
+                "user_id": 201,
+                "message_id": -1024,
+                "is_add": True,
+                "likes": [
+                    {"emoji_id": "76", "count": 1},
+                    {},
+                    {"emoji_id": 128514, "emoji_type": 2},
+                ],
+            }
+            await peer.send_json({**event, "is_add": "false"})
+            await peer.send_json(event)
+            first = await asyncio.wait_for(notices.get(), timeout=1)
+            second = await asyncio.wait_for(notices.get(), timeout=1)
+            assert (first.self_id, first.group_id, first.message_id, first.user_qq) == (
+                101,
+                300,
+                "-1024",
+                201,
+            )
+            assert first.is_add and first.emoji_id == "76" and first.emoji_type is None
+            assert second.is_add and second.emoji_id == "128514" and second.emoji_type == "2"
+            await peer.send_json({**event, "is_add": False, "likes": [{"emoji_id": "76"}]})
+            removed = await asyncio.wait_for(notices.get(), timeout=1)
+            assert not removed.is_add and removed.emoji_id == "76"
+            assert notices.empty()
+
+
+async def test_typed_emoji_like_treats_false_action_result_as_failure() -> None:
+    async with (
+        _gateway() as (gateway, client, url),
+        client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
+        asyncio.TaskGroup() as tasks,
+    ):
+
+        async def react() -> None:
+            with pytest.raises(OneBotSendError, match="rejected"):
+                await gateway.set_msg_emoji_like(101, "-505", "128514", emoji_type="2")
+
+        reaction = tasks.create_task(react())
+        request = await peer.receive_json(timeout=1)
+        assert request["params"] == {
+            "message_id": "-505",
+            "emoji_id": "128514",
+            "emoji_type": "2",
+            "set": True,
+        }
+        await peer.send_json({"status": "ok", "echo": request["echo"], "data": {"result": False}})
+        await asyncio.wait_for(reaction, timeout=1)
         assert not gateway.pending_echoes
 
 

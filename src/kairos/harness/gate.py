@@ -4,7 +4,7 @@ import asyncio
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from time import perf_counter
 from typing import Any, Literal
 
@@ -14,14 +14,17 @@ from pydantic import BaseModel, ConfigDict, Field
 from kairos.config import BotProfile
 from kairos.models import (
     ChatMessage,
+    EmojiCatalogEntry,
     GateAction,
     GateDecision,
+    GateReactIntent,
     GateReactionChoice,
     GateReactionReceipt,
     NormalizedMessage,
     ThreadSummary,
+    ToolDefinition,
 )
-from kairos.protocols import GateHook, LLMClient
+from kairos.protocols import LLMClient, PreparedGateHook
 
 _log = structlog.get_logger()
 _TARGET_ID = re.compile(r"m?(-?[0-9]+)")
@@ -59,6 +62,27 @@ class _ReactionOutput(_ModelOutput):
     emoji_id: str = Field(min_length=1, max_length=4)
 
 
+class _IntentOutput(_ModelOutput):
+    target_msg_id: str = Field(min_length=1, max_length=64)
+    mood: str = Field(min_length=1, max_length=80)
+
+
+class _GatePlanOutput(_ModelOutput):
+    speak: bool
+    react_intents: list[_IntentOutput] = Field(max_length=2)
+    reason: str = Field(min_length=1, max_length=120)
+
+
+class _MappedReaction(_ModelOutput):
+    target_msg_id: str = Field(min_length=1, max_length=64)
+    emoji_id: str = Field(min_length=1, max_length=12)
+    emoji_type: Literal["1", "2"]
+
+
+class _ReactionBatchOutput(_ModelOutput):
+    reactions: list[_MappedReaction] = Field(max_length=2)
+
+
 def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     output: dict[str, Any] = {}
     for name, value in pairs:
@@ -72,6 +96,13 @@ def _parse_output[Output: BaseModel](content: str, schema: type[Output]) -> Outp
     if len(content) > 4096:
         raise ValueError("JSON reply exceeds the gate response limit")
     return schema.model_validate(json.loads(content, object_pairs_hook=_unique_keys))
+
+
+def _target_id(target: str, allowed: Collection[str]) -> str | None:
+    if target in allowed:
+        return target
+    raw = target.removeprefix("m")
+    return raw if raw in allowed else None
 
 
 def _message_data(message: NormalizedMessage) -> dict[str, object]:
@@ -205,7 +236,7 @@ def _parse_decision(content: str, *, allow_tools: bool) -> GateDecision:
     raise ValueError("Invalid gate JSON")
 
 
-class ModelGate(GateHook):
+class ModelGate(PreparedGateHook):
     def __init__(self, llm: LLMClient) -> None:
         self._llm = llm
         self._counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -228,17 +259,25 @@ class ModelGate(GateHook):
         messages: list[ChatMessage],
         session_id: str | None,
         schema: type[_ModelOutput],
+        *,
+        temperature: float | None = None,
+        tools: Sequence[ToolDefinition] = (),
     ) -> str:
         response_format: dict[str, Any] = {"type": "json_object"}
         model = profile.llm.get(model_key)
         if model is not None and model.provider == "google_ai_studio":
             response_format["schema"] = schema.model_json_schema()
+        overrides: dict[str, Any] = {"response_format": response_format}
+        if temperature is not None:
+            overrides["temperature"] = temperature
+        if tools:
+            overrides.update(tools=tools, tool_choice="none")
         async with asyncio.timeout(profile.gate.timeout_seconds):
             reply = await self._llm.chat_completion(
                 model_key,
                 messages,
                 session_id=session_id,
-                response_format=response_format,
+                **overrides,
             )
         return reply.content
 
@@ -376,7 +415,20 @@ class ModelGate(GateHook):
         *,
         latest_msg: NormalizedMessage | None = None,
         tool_catalog: str = "",
+        prepared_context: Sequence[ChatMessage] | None = None,
+        session_id: str | None = None,
+        tools: Sequence[ToolDefinition] = (),
     ) -> GateDecision:
+        if prepared_context is not None:
+            return await self._evaluate_plan(
+                profile,
+                messages,
+                latest_msg or (messages[-1] if messages else None),
+                prepared_context,
+                session_id,
+                tools,
+            )
+
         model_key = profile.gate_model_key
         if not profile.gate.enabled or model_key is None:
             return GateDecision(action=GateAction.PASS, reason="gate_disabled")
@@ -423,3 +475,158 @@ class ModelGate(GateHook):
         decision.latency_ms = int((perf_counter() - started) * 1000)
         self._record(profile.bot_id, decision, fallback=fallback)
         return decision
+
+    async def _evaluate_plan(
+        self,
+        profile: BotProfile,
+        messages: Sequence[NormalizedMessage],
+        latest: NormalizedMessage | None,
+        context: Sequence[ChatMessage],
+        session_id: str | None,
+        tools: Sequence[ToolDefinition],
+    ) -> GateDecision:
+        if not profile.gate.enabled:
+            return GateDecision(speak=True, reason="gate_disabled")
+        if latest is not None and latest.is_direct_trigger:
+            decision = GateDecision(
+                speak=True, candidate_target=latest.last_msg_id, reason="direct_address"
+            )
+            self._record(profile.bot_id, decision)
+            return decision
+
+        started = perf_counter()
+        try:
+            content = await self._complete_json(
+                profile,
+                profile.gate_model_key or profile.chat_model_key,
+                list(context),
+                session_id,
+                _GatePlanOutput,
+                temperature=profile.gate.temperature,
+                tools=tools,
+            )
+        except TimeoutError:
+            error_type = "timeout"
+        except Exception:  # noqa: BLE001 - Provider failures use the configured gate fallback.
+            error_type = "provider_error"
+        else:
+            try:
+                plan = _parse_output(content, _GatePlanOutput)
+            except (ValueError, RecursionError):
+                error_type = "invalid_json"
+            else:
+                allowed = {
+                    target
+                    for message in messages
+                    if not message.is_bot
+                    and message.bot_id == profile.bot_id
+                    and (latest is None or message.group_id == latest.group_id)
+                    for target in (message.msg_id, message.last_msg_id)
+                }
+                intents = [
+                    GateReactIntent(target_msg_id=target, mood=intent.mood)
+                    for intent in plan.react_intents
+                    if (target := _target_id(intent.target_msg_id, allowed)) is not None
+                ]
+                decision = GateDecision(
+                    speak=plan.speak,
+                    react_intents=intents,
+                    reason=plan.reason,
+                    latency_ms=int((perf_counter() - started) * 1000),
+                )
+                self._record(profile.bot_id, decision)
+                return decision
+
+        _log.warning("model_gate_failed", bot_id=profile.bot_id, error_type=error_type)
+        decision = GateDecision(
+            speak=profile.gate.fail_open,
+            reason="gate_fallback_open" if profile.gate.fail_open else "gate_fallback_closed",
+            latency_ms=int((perf_counter() - started) * 1000),
+            error_type=error_type,
+        )
+        self._record(profile.bot_id, decision, fallback=True)
+        return decision
+
+    async def select_reactions(
+        self,
+        profile: BotProfile,
+        intents: Sequence[GateReactIntent],
+        targets: Collection[str],
+        catalog: Sequence[EmojiCatalogEntry],
+        *,
+        session_id: str | None = None,
+    ) -> list[GateReactionChoice]:
+        """Map the plan's approved messages to available emojis in a single call."""
+        planned = [
+            GateReactIntent(target_msg_id=target, mood=intent.mood)
+            for intent in intents[:2]
+            if (target := _target_id(intent.target_msg_id, targets)) is not None
+        ]
+        entries = {(entry.emoji_id, entry.emoji_type): entry for entry in catalog}
+        if not planned or not entries:
+            return []
+        prompt = [
+            ChatMessage(
+                role="system",
+                content=(
+                    "你在 L1-c 为已批准的反应意图匹配 QQ 表情。"
+                    "只使用候选表情的 emoji_id 与 emoji_type，保持原目标消息，每条意图最多匹配一次。"
+                    '输出 JSON，如 {"reactions":[{"target_msg_id":"m108",'
+                    '"emoji_id":"76","emoji_type":"1"}]}。没有匹配时返回空数组。'
+                ),
+            ),
+            ChatMessage(
+                role="user",
+                content=json.dumps(
+                    {
+                        "react_intents": [
+                            {"target_msg_id": f"m{intent.target_msg_id}", "mood": intent.mood}
+                            for intent in planned
+                        ],
+                        "candidate_emojis": [
+                            entry.model_dump(include={"emoji_id", "emoji_type", "name", "mood"})
+                            for entry in entries.values()
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        ]
+        model_key = profile.reaction_model_key or profile.gate_model_key or profile.chat_model_key
+        try:
+            content = await self._complete_json(
+                profile, model_key, prompt, session_id, _ReactionBatchOutput
+            )
+        except TimeoutError:
+            error_type = "timeout"
+        except Exception:  # noqa: BLE001 - Keep reply dispatch independent of reactions.
+            error_type = "provider_error"
+        else:
+            try:
+                output = _parse_output(content, _ReactionBatchOutput)
+            except (ValueError, RecursionError):
+                error_type = "invalid_json"
+            else:
+                remaining = Counter(intent.target_msg_id for intent in planned)
+                choices = []
+                seen = set()
+                for row in output.reactions:
+                    target = _target_id(row.target_msg_id, remaining)
+                    key = (row.emoji_id, row.emoji_type)
+                    combo = (target, key)
+                    entry = entries.get(key)
+                    if target is None or not remaining[target] or combo in seen or entry is None:
+                        continue
+                    remaining[target] -= 1
+                    seen.add(combo)
+                    choices.append(
+                        GateReactionChoice(
+                            target_msg_id=target,
+                            emoji_id=entry.emoji_id,
+                            emoji_type=entry.emoji_type,
+                            preview=entry.name,
+                        )
+                    )
+                return choices
+        _log.warning("reaction_model_failed", bot_id=profile.bot_id, error_type=error_type)
+        return []
