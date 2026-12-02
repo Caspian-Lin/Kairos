@@ -37,16 +37,14 @@ def _utc(timestamp: datetime) -> datetime:
     return timestamp.replace(tzinfo=UTC) if timestamp.tzinfo is None else timestamp
 
 
-def _merge_context(
-    summaries: Sequence[ContextSummary], messages: Sequence[NormalizedMessage], limit: int
-) -> tuple[list[ContextSummary], list[NormalizedMessage]]:
+def _unique_summaries(summaries: Sequence[ContextSummary]) -> list[ContextSummary]:
     unique_summaries: dict[tuple[datetime, str], ContextSummary] = {}
     for summary in sorted(summaries, key=lambda item: _utc(item.created_at)):
         unique_summaries[(_utc(summary.covered_until_at), summary.covered_until_msg_id)] = summary
-    ordered_summaries = sorted(
-        unique_summaries.values(), key=lambda item: _utc(item.covered_until_at)
-    )[-limit:]
+    return list(unique_summaries.values())
 
+
+def _unique_messages(messages: Sequence[NormalizedMessage]) -> list[NormalizedMessage]:
     by_id: dict[str, NormalizedMessage] = {}
     for message in messages:
         previous = by_id.get(message.msg_id)
@@ -55,31 +53,55 @@ def _merge_context(
     burst_tails = {
         message.last_msg_id for message in by_id.values() if message.last_msg_id != message.msg_id
     }
-    ordered_messages = sorted(
-        (message for message in by_id.values() if message.msg_id not in burst_tails),
-        key=lambda item: _utc(item.created_at),
-    )
-    if not ordered_summaries:
-        return [], ordered_messages
+    return [message for message in by_id.values() if message.msg_id not in burst_tails]
 
-    latest = ordered_summaries[-1]
+
+def _merge_context(
+    summaries: Sequence[ContextSummary], messages: Sequence[NormalizedMessage], limit: int
+) -> tuple[list[ContextSummary], list[NormalizedMessage]]:
+    ordered_summaries = sorted(
+        _unique_summaries(summaries), key=lambda item: _utc(item.covered_until_at)
+    )[-limit:]
+    ordered_messages = sorted(_unique_messages(messages), key=lambda item: _utc(item.created_at))
+    return _after_watermark(ordered_summaries, ordered_messages)
+
+
+def _merge_epoch_context(
+    summaries: Sequence[ContextSummary], messages: Sequence[NormalizedMessage], limit: int
+) -> tuple[list[ContextSummary], list[NormalizedMessage]]:
+    # A late group event can have a source timestamp older than the preceding
+    # epoch. Receipt order, rather than timestamps, defines the in-memory cut.
+    ordered = sorted(
+        _unique_summaries(summaries),
+        key=lambda item: (_utc(item.created_at), _utc(item.covered_until_at)),
+    )[-limit:]
+    return _after_watermark(ordered, _unique_messages(messages))
+
+
+def _after_watermark(
+    summaries: list[ContextSummary], messages: list[NormalizedMessage]
+) -> tuple[list[ContextSummary], list[NormalizedMessage]]:
+    if not summaries:
+        return [], messages
+    latest = summaries[-1]
     watermark = _utc(latest.covered_until_at)
-    # Store order settles timestamp ties when the raw watermark message is still present.
     anchor = next(
         (
             index
-            for index, message in enumerate(ordered_messages)
+            for index, message in enumerate(messages)
             if latest.covered_until_msg_id in (message.msg_id, message.last_msg_id)
         ),
         None,
     )
-    uncovered = [
+    if latest.uses_receipt_order and anchor is not None:
+        return summaries, messages[anchor + 1 :]
+    # Fallback for old timestamp watermarks and windows without the anchor.
+    return summaries, [
         message
-        for index, message in enumerate(ordered_messages)
+        for index, message in enumerate(messages)
         if _utc(message.latest_at) > watermark
         or (anchor is not None and index > anchor and _utc(message.latest_at) == watermark)
     ]
-    return ordered_summaries, uncovered
 
 
 def _uses_legacy_budget(settings: CompactionConfig) -> bool:
@@ -87,6 +109,56 @@ def _uses_legacy_budget(settings: CompactionConfig) -> bool:
     return bool(fields & {"input_token_budget", "trigger_ratio", "summary_max_tokens"}) and not (
         fields & {"trigger_tokens", "target_summary_tokens", "max_retries"}
     )
+
+
+def _epoch_trigger_budget(settings: CompactionConfig) -> int:
+    return min(settings.trigger_tokens, int(settings.input_token_budget * settings.trigger_ratio))
+
+
+def _message_cost(message: NormalizedMessage) -> int:
+    return 10 + estimate_tokens(f"{message.sender_alias} {message.content}")
+
+
+def _epoch_chunk(
+    profile: BotProfile,
+    summaries: Sequence[ContextSummary],
+    messages: list[NormalizedMessage],
+    *,
+    force: bool,
+) -> list[NormalizedMessage]:
+    settings = profile.compaction
+    if len(messages) < 2 or not (settings.enabled or force):
+        return []
+    costs = [_message_cost(message) for message in messages]
+    total = sum(costs)
+    trigger = _epoch_trigger_budget(settings)
+    head = estimate_tokens(profile.persona_prompt)
+    summary_cost = estimate_tokens(summaries[-1].summary_text) if summaries else 0
+    if (
+        not force
+        and len(messages) < settings.epoch_trigger_messages
+        and head + summary_cost + total < trigger
+    ):
+        return []
+
+    cut = max(0, len(messages) - settings.epoch_soft_messages)
+    if force and cut == 0:
+        cut = len(messages) // 2
+    summary_reserve = min(settings.target_summary_tokens, trigger // 3)
+    remaining = total - sum(costs[:cut])
+    while cut < len(messages) - 1 and head + summary_reserve + remaining >= trigger:
+        remaining -= costs[cut]
+        cut += 1
+    if not cut:
+        return []
+    # Avoid starting the next epoch with a partial assistant turn. If the
+    # remaining window is all assistant replies, retain its preceding user.
+    boundary = next(
+        (index for index in range(cut, len(messages)) if not messages[index].is_bot), None
+    )
+    if boundary is None:
+        boundary = next((index for index in range(cut - 1, 0, -1) if not messages[index].is_bot), 0)
+    return messages[:boundary]
 
 
 class DefaultContextCompactor(ContextCompactor):
@@ -114,10 +186,7 @@ class DefaultContextCompactor(ContextCompactor):
         estimated = estimate_tokens(profile.persona_prompt) + sum(
             estimate_tokens(summary.summary_text) for summary in ordered
         )
-        estimated += sum(
-            10 + estimate_tokens(f"{message.sender_alias} {message.content}")
-            for message in uncovered
-        )
+        estimated += sum(map(_message_cost, uncovered))
         if len(uncovered) >= profile.ring_buffer_size:
             return True
         if _uses_legacy_budget(settings):
@@ -148,6 +217,56 @@ class DefaultContextCompactor(ContextCompactor):
             existing_summaries, messages, settings.max_persisted_summaries
         )
         to_summarize = uncovered[: -settings.keep_recent_messages]
+        return await self._summarize(profile, group_id, summaries, to_summarize, epoch=False)
+
+    def should_compact_epoch(
+        self,
+        profile: BotProfile,
+        messages: Sequence[NormalizedMessage],
+        summaries: Sequence[ContextSummary] = (),
+    ) -> bool:
+        ordered, uncovered = _merge_epoch_context(
+            summaries, messages, profile.compaction.max_persisted_summaries
+        )
+        return bool(_epoch_chunk(profile, ordered, uncovered, force=False))
+
+    async def compact_epoch(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        messages: Sequence[NormalizedMessage],
+        existing_summaries: Sequence[ContextSummary] = (),
+        *,
+        force: bool = False,
+    ) -> CompactionOutcome:
+        """Summarize one M0 prefix and expose the exact evicted block on success."""
+        summaries, uncovered = _merge_epoch_context(
+            [
+                summary
+                for summary in existing_summaries
+                if summary.bot_id == profile.bot_id and summary.group_id == group_id
+            ],
+            [
+                message
+                for message in messages
+                if message.bot_id == profile.bot_id
+                and message.group_id == group_id
+                and not message.is_kairos_notice
+            ],
+            profile.compaction.max_persisted_summaries,
+        )
+        chunk = _epoch_chunk(profile, summaries, uncovered, force=force)
+        return await self._summarize(profile, group_id, summaries[-1:], chunk, epoch=True)
+
+    async def _summarize(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        summaries: Sequence[ContextSummary],
+        to_summarize: list[NormalizedMessage],
+        *,
+        epoch: bool,
+    ) -> CompactionOutcome:
         if not to_summarize:
             return CompactionOutcome(status="skipped", reason="no_old_context")
         model_key = profile.worker_model_key
@@ -155,7 +274,8 @@ class DefaultContextCompactor(ContextCompactor):
             _log.warning("context_summary_model_missing", bot_id=profile.bot_id, group_id=group_id)
             return CompactionOutcome(status="skipped", reason="worker_model_missing")
 
-        legacy_budget = _uses_legacy_budget(settings)
+        settings = profile.compaction
+        legacy_budget = not epoch and _uses_legacy_budget(settings)
         max_attempts = 1 if legacy_budget else settings.max_retries
         target = settings.summary_max_tokens if legacy_budget else settings.target_summary_tokens
         history = "\n".join(
@@ -210,11 +330,21 @@ class DefaultContextCompactor(ContextCompactor):
                 group_id=group_id,
                 summary_text=text,
                 covered_until_msg_id=tail.last_msg_id,
-                covered_until_at=tail.latest_at,
+                covered_until_at=(
+                    max(_utc(message.latest_at) for message in to_summarize)
+                    if epoch
+                    else tail.latest_at
+                ),
                 token_estimate=tokens,
                 created_at=datetime.now(UTC),
+                uses_receipt_order=epoch,
             )
-            return CompactionOutcome(status="succeeded", summary=summary, attempts=attempt)
+            return CompactionOutcome(
+                status="succeeded",
+                summary=summary,
+                evicted_messages=to_summarize if epoch else [],
+                attempts=attempt,
+            )
 
         return CompactionOutcome(
             status="skipped" if legacy_budget else "reset_required",
@@ -225,4 +355,6 @@ class DefaultContextCompactor(ContextCompactor):
     def merge_restored_context(
         self, summaries: Sequence[ContextSummary], messages: Sequence[NormalizedMessage]
     ) -> tuple[list[ContextSummary], list[NormalizedMessage]]:
+        if any(summary.uses_receipt_order for summary in summaries):
+            return _merge_epoch_context(summaries, messages, self._max_persisted_summaries)
         return _merge_context(summaries, messages, self._max_persisted_summaries)

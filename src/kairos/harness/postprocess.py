@@ -11,6 +11,7 @@ from kairos.models import ActionType, BotAction
 SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:m?(-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
+_MEMORY_ACTION = re.compile(r"<\|act:(think|note)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL)
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
 _EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
 _MAX_REPLY_BUBBLES = 3
@@ -24,11 +25,32 @@ class PostProcessResult:
     max_similarity: float = 0.0
     action: BotAction = field(default_factory=lambda: BotAction(action=ActionType.SILENT))
 
+    @property
+    def think_hint(self) -> str | None:
+        return self.action.think_hint
+
+    @property
+    def note_text(self) -> str | None:
+        return self.action.note_text
+
 
 def _character_grams(text: str) -> set[str]:
     if len(text) < 2:
         return set(text)
     return {text[index : index + 2] for index in range(len(text) - 1)}
+
+
+def _strip_memory_actions(text: str) -> tuple[str, str | None, str | None]:
+    actions: dict[str, str] = {}
+
+    def capture(match: re.Match[str]) -> str:
+        kind, payload, closing = match.groups()
+        if closing == "|>" and payload.startswith(":") and (body := " ".join(payload[1:].split())):
+            actions.setdefault(kind, body[: 40 if kind == "note" else 256].rstrip())
+        return ""
+
+    content = _MEMORY_ACTION.sub(capture, text).strip()
+    return content, actions.get("think"), actions.get("note")
 
 
 def process_llm_output(
@@ -41,10 +63,19 @@ def process_llm_output(
     split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
-    text = raw_text.strip()
+    text, think_hint, note_text = _strip_memory_actions(raw_text)
     if text == SILENT_ACTION:
         return PostProcessResult(content="", vetoed=True)
     if not text:
+        if think_hint or note_text:
+            return PostProcessResult(
+                content="",
+                action=BotAction(
+                    action=ActionType.THINK if think_hint else ActionType.NOTE,
+                    think_hint=think_hint,
+                    note_text=note_text,
+                ),
+            )
         return PostProcessResult(content="")
     if enable_react:
         if reaction := REACT_ACTION.fullmatch(text):
@@ -77,7 +108,12 @@ def process_llm_output(
     return PostProcessResult(
         content=text,
         max_similarity=round(max_similarity, 3),
-        action=BotAction(action=ActionType.REPLY, content=text),
+        action=BotAction(
+            action=ActionType.REPLY,
+            content=text,
+            think_hint=think_hint,
+            note_text=note_text,
+        ),
     )
 
 
