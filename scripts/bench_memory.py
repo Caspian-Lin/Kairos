@@ -21,7 +21,6 @@ from kairos.config import (
     BotProfile,
     CompactionConfig,
     DebounceConfig,
-    GateConfig,
     MemoryConfig,
     RateLimitConfig,
     ScheduleConfig,
@@ -332,7 +331,7 @@ async def _exercise(workspace_root: str) -> Benchmark:
             enabled_tools=["current_time"],
             schedule=ScheduleConfig(enabled=True, sleep_hours=(0, 0)),
             workspace=WorkspaceConfig(enabled=True, root_dir=workspace_root),
-            gate=GateConfig(enabled=True, energy_max=1_000, energy_recover_per_min=0),
+            gate={"enabled": True, "energy_max": 1_000, "energy_recover_per_min": 0},
             compaction=CompactionConfig(
                 enabled=True,
                 input_token_budget=65536,
