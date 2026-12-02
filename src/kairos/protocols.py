@@ -1,26 +1,39 @@
 """Interfaces shared across independently implemented modules."""
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from kairos.config import BotProfile, ImageGenConfig
+from kairos.config import BotProfile, ImageGenConfig, MemoryConfig
 from kairos.models import (
     AuditRecord,
     ChatMessage,
     CompactionOutcome,
+    ConsolidatedUserImpression,
     ContextSummary,
+    DreamingAuditRecord,
+    EmojiCatalogEntry,
     GateDecision,
     InspirationItem,
     InspirationStatus,
     LLMResult,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
+    MemoryExtractionWatermark,
+    MemoryNodeStatus,
     MemoryNote,
+    MemoryRecallHit,
+    MemoryScope,
+    MemoryScratchpadItem,
+    MemoryTreeEdge,
+    MemoryTreeNode,
     NormalizedMessage,
     ThreadSummary,
     ToolCall,
     ToolDefinition,
     ToolExecutionResult,
+    UserGlobalProfile,
     UserImpression,
     WarmMemory,
     WorkspaceFileEntry,
@@ -167,6 +180,99 @@ class MemoryStore(Protocol):
     ) -> list[MemoryNote]: ...
 
 
+class AdaptiveMemoryStore(MemoryStore, Protocol):
+    async def record_user_alias(
+        self, bot_id: str, group_id: int, user_qq: int, alias: str, seen_at: datetime
+    ) -> UserGlobalProfile: ...
+
+    async def load_global_profiles(
+        self, bot_id: str, user_qqs: Sequence[int]
+    ) -> list[UserGlobalProfile]: ...
+
+    async def load_group_impressions(
+        self, bot_id: str, user_qq: int
+    ) -> list[ConsolidatedUserImpression]: ...
+
+    async def load_scratchpad(self, bot_id: str, group_id: int) -> list[MemoryScratchpadItem]: ...
+
+    async def append_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: Sequence[MemoryScratchpadItem],
+        config: MemoryConfig,
+    ) -> list[MemoryScratchpadItem]: ...
+
+    async def replace_scratchpad(
+        self,
+        bot_id: str,
+        group_id: int,
+        items: Sequence[MemoryScratchpadItem],
+        config: MemoryConfig,
+        *,
+        watermark: MemoryExtractionWatermark | None = None,
+    ) -> list[MemoryScratchpadItem]: ...
+
+    async def prune_expired_scratchpad(self, bot_id: str) -> int: ...
+
+    async def load_extraction_watermark(
+        self, bot_id: str, group_id: int
+    ) -> MemoryExtractionWatermark | None: ...
+
+    async def save_memory_node(self, node: MemoryTreeNode) -> MemoryTreeNode: ...
+
+    async def save_memory_edge(self, edge: MemoryTreeEdge) -> None: ...
+
+    async def load_memory_tree(
+        self, bot_id: str, scope_type: MemoryScope, scope_id: int
+    ) -> tuple[list[MemoryTreeNode], list[MemoryTreeEdge]]: ...
+
+    async def search_memory(
+        self,
+        bot_id: str,
+        query: str,
+        *,
+        group_id: int | None = None,
+        user_qq: int | None = None,
+        status: MemoryNodeStatus | None = None,
+        limit: int = 50,
+    ) -> dict[str, Any]: ...
+
+    async def search_global_profiles(
+        self, bot_id: str, query: str, limit: int = 50
+    ) -> list[UserGlobalProfile]: ...
+
+    async def save_memory_attributions(
+        self, records: Sequence[MemoryAttributionRecord]
+    ) -> None: ...
+
+    async def load_memory_attributions(
+        self,
+        bot_id: str,
+        *,
+        group_id: int | None = None,
+        source_node_id: int | None = None,
+        verdict: MemoryAttributionVerdict | None = None,
+        limit: int = 50,
+    ) -> list[MemoryAttributionRecord]: ...
+
+    async def decide_memory_attribution(
+        self, bot_id: str, attribution_id: int, verdict: MemoryAttributionVerdict, reason: str
+    ) -> bool: ...
+
+    async def save_dreaming_log(self, record: DreamingAuditRecord) -> bool: ...
+
+    async def load_dreaming_logs(
+        self, bot_id: str, *, local_date: date | None = None, limit: int = 50
+    ) -> list[DreamingAuditRecord]: ...
+
+
+class EmojiCatalogStore(Protocol):
+    async def load_emoji_catalog(self, bot_id: str) -> list[EmojiCatalogEntry]: ...
+
+    async def save_emoji_catalog_entry(self, bot_id: str, entry: EmojiCatalogEntry) -> None: ...
+
+
 class LLMClient(Protocol):
     async def chat_completion(
         self,
@@ -190,6 +296,19 @@ class GateHook(Protocol):
     ) -> GateDecision: ...
 
 
+class PreparedGateHook(GateHook, Protocol):
+    async def evaluate(
+        self,
+        profile: BotProfile,
+        messages: Sequence[NormalizedMessage],
+        threads: Sequence[ThreadSummary] = (),
+        *,
+        latest_msg: NormalizedMessage | None = None,
+        prepared_context: Sequence[ChatMessage] | None = None,
+        session_id: str | None = None,
+    ) -> GateDecision: ...
+
+
 class MemoryProvider(Protocol):
     async def recall(
         self,
@@ -198,6 +317,19 @@ class MemoryProvider(Protocol):
         active_user_qqs: Sequence[int],
         recent_messages: Sequence[NormalizedMessage],
     ) -> WarmMemory: ...
+
+
+class AdaptiveMemoryProvider(MemoryProvider, Protocol):
+    async def recall_memory_tree(
+        self,
+        bot_id: str,
+        group_id: int,
+        active_user_qqs: Sequence[int],
+        recent_messages: Sequence[NormalizedMessage],
+        *,
+        deep_recall: bool = False,
+        query: str | None = None,
+    ) -> list[MemoryRecallHit]: ...
 
 
 class ContextCompactor(Protocol):

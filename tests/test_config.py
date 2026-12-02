@@ -6,9 +6,12 @@ import yaml
 from kairos.config import (
     CompactionConfig,
     ConfigSyntaxError,
+    GateConfig,
+    GlobalConfig,
     load_bot_profile,
     load_global_config,
 )
+from kairos.models import GateAction, GateDecision, GateReactIntent
 
 
 def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) -> None:
@@ -53,10 +56,9 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "recent_messages_limit": 12,
         "timeout_seconds": 6.0,
         "fail_open": False,
-        "energy_max": 100.0,
-        "energy_recover_per_min": 5.0,
-        "energy_cost_reply": 25.0,
-        "energy_cost_react": 5.0,
+        "temperature": 0.3,
+        "pass_reason_to_main": True,
+        "memory_snapshot_enabled": True,
     }
     assert profile.compaction.model_dump() == {
         "enabled": False,
@@ -68,6 +70,8 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "keep_recent_messages": 16,
         "summary_max_tokens": 300,
         "max_persisted_summaries": 3,
+        "epoch_soft_messages": 30,
+        "epoch_trigger_messages": 65,
     }
     assert profile.memory.model_dump() == {
         "enabled": False,
@@ -75,6 +79,42 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "max_notes_recalled": 5,
         "max_impressions_recalled": 10,
         "note_extract_interval_messages": 12,
+        "m1_max_items": 12,
+        "m1_max_notes": 3,
+        "m1_note_ttl_hours": 4.0,
+        "memory_snapshot_max_tokens": 600,
+        "normal_budget": 10.0,
+        "deep_budget": 30.0,
+        "associative_auto_enabled": False,
+        "associative_cooldown_seconds": 60.0,
+        "associative_timeout_seconds": 6.0,
+        "dreaming_mode": "dry_run",
+        "dreaming_hour_local": 4,
+    }
+    assert profile.coalesce.model_dump() == {
+        "calm_rate_max": 8,
+        "active_rate_max": 25,
+        "calm_quiet_seconds": 2.0,
+        "calm_max_seconds": 5.0,
+        "calm_max_batch": 4,
+        "active_quiet_seconds": 4.0,
+        "active_max_seconds": 12.0,
+        "active_max_batch": 8,
+        "burst_quiet_seconds": 8.0,
+        "burst_max_seconds": 25.0,
+        "burst_max_batch": 15,
+        "fast_quiet_seconds": 0.5,
+        "fast_max_seconds": 1.5,
+        "hysteresis_down_seconds": 60.0,
+        "rpm_soft_ratio": 0.70,
+        "rpm_hard_ratio": 0.90,
+    }
+    assert profile.emoji_catalog.model_dump() == {
+        "qface_index_path": "data/emoji/qface_index_v2.json",
+        "refresh_interval_hours": 6,
+        "inject_limit": 20,
+        "fail_cooldown_days": 7,
+        "debug_probe_enabled": False,
     }
 
 
@@ -155,6 +195,7 @@ def test_invalid_bot_ids_name_their_env_variables(
     ("field", "value"),
     (
         ("preset", "unknown"),
+        ("preset", None),
         ("self_id", 0),
         ("self_id", 2**63),
         ("allowed_groups", [-1]),
@@ -208,24 +249,52 @@ def test_unknown_model_slot(config_tree: Path, field: str) -> None:
         load_bot_profile(load_global_config(config_tree))
 
 
-def test_preset_uses_gate_slot_without_legacy_toggle_and_freezes_background(
-    config_tree: Path,
-) -> None:
+@pytest.mark.parametrize("preset", ("anya", "strict"))
+def test_preset_preserves_yaml_subsystem_settings(config_tree: Path, preset: str) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
     behavior = {
         "gate": {"enabled": False, "persona_card": "爱聊烹饪", "decision_prompt": "只聊做饭"},
         "schedule": {"enabled": True},
         "memory": {"enabled": True},
+        "activity": {"enabled": True},
+        "image_gen": {"enabled": True},
         "enabled_tools": ["current_time"],
     }
-    settings["bot"]["anya"] = behavior
+    settings["bot"].update(preset=preset, **{preset: behavior})
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     profile = load_bot_profile(load_global_config(config_tree))
     assert profile.gate.enabled and profile.gate_model_key == profile.reaction_model_key == "gate"
     assert profile.gate.persona_card == "爱聊烹饪"
     assert profile.gate.decision_prompt == "只聊做饭"
-    assert not (profile.schedule.enabled or profile.memory.enabled or profile.enabled_tools)
+    assert profile.schedule.enabled and profile.memory.enabled
+    assert profile.activity.enabled and profile.image_gen.enabled
+    assert profile.enabled_tools == ["current_time"]
+
+
+def test_retired_energy_settings_are_absent_from_the_gate_contract() -> None:
+    assert not any(field.startswith("energy_") for field in GateConfig.model_fields)
+    assert "energy_" not in str(GlobalConfig.model_json_schema())
+    with pytest.raises(ValueError, match="energy_max"):
+        GateConfig.model_validate({"energy_max": 40})
+
+
+def test_gate_plan_can_speak_and_react_in_the_same_turn() -> None:
+    intent = GateReactIntent(target_msg_id="108", mood="笑哭")
+    plan = GateDecision(action=GateAction.REACT, speak=True, react_intents=[intent])
+    assert plan.action is GateAction.PASS
+    assert GateDecision.model_validate_json(plan.model_dump_json()) == plan
+    assert GateDecision(speak=False, react_intents=[intent]).action is GateAction.REACT
+    assert GateDecision(speak=False, action=GateAction.REACT).action is GateAction.SILENT
+    with pytest.raises(ValueError, match="react_intents"):
+        GateDecision(speak=True, react_intents=[intent] * 3)
+
+
+@pytest.mark.parametrize(("target", "emoji"), [(None, None), ("42", "76")])
+def test_legacy_gate_reaction_survives_round_trip(target: str | None, emoji: str | None) -> None:
+    decision = GateDecision(action=GateAction.REACT, candidate_target=target, emoji_id=emoji)
+    assert GateDecision.model_validate(decision.model_dump()) == decision
+    assert GateDecision.model_validate_json(decision.model_dump_json()) == decision
 
 
 @pytest.mark.parametrize(
@@ -234,10 +303,13 @@ def test_preset_uses_gate_slot_without_legacy_toggle_and_freezes_background(
         ("gate", "persona_card", "a" * 201),
         ("gate", "recent_messages_limit", 0),
         ("gate", "timeout_seconds", 0),
-        ("gate", "energy_max", 0),
-        ("gate", "energy_recover_per_min", -1),
-        ("gate", "energy_cost_reply", -1),
-        ("gate", "energy_cost_react", -1),
+        ("gate", "temperature", 2.1),
+        ("coalesce", "calm_max_batch", 0),
+        ("coalesce", "burst_quiet_seconds", -1),
+        ("coalesce", "rpm_hard_ratio", 1.1),
+        ("emoji_catalog", "inject_limit", 26),
+        ("emoji_catalog", "refresh_interval_hours", 0),
+        ("emoji_catalog", "fail_cooldown_days", 0),
         ("compaction", "input_token_budget", 511),
         ("compaction", "trigger_tokens", 511),
         ("compaction", "target_summary_tokens", 127),
@@ -248,13 +320,19 @@ def test_preset_uses_gate_slot_without_legacy_toggle_and_freezes_background(
         ("compaction", "keep_recent_messages", 0),
         ("compaction", "summary_max_tokens", 0),
         ("compaction", "max_persisted_summaries", 0),
+        ("compaction", "epoch_soft_messages", 0),
         ("memory", "warm_trigger_messages", 0),
         ("memory", "max_notes_recalled", -1),
         ("memory", "max_impressions_recalled", -1),
         ("memory", "note_extract_interval_messages", 0),
+        ("memory", "m1_max_items", 13),
+        ("memory", "m1_max_notes", 4),
+        ("memory", "memory_snapshot_max_tokens", 601),
+        ("memory", "dreaming_hour_local", 24),
+        ("memory", "dreaming_mode", "on"),
     ),
 )
-def test_m2_config_rejects_invalid_ranges(
+def test_config_rejects_invalid_ranges(
     config_tree: Path, section: str, field: str, value: str | float
 ) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
@@ -262,6 +340,28 @@ def test_m2_config_rejects_invalid_ranges(
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     with pytest.raises(ValueError, match=rf"bot\.anya\.{section}\.{field}"):
+        load_global_config(config_tree)
+
+
+@pytest.mark.parametrize(
+    ("section", "invalid", "message"),
+    (
+        ("coalesce", {"calm_rate_max": 25}, "calm_rate_max must be less"),
+        ("coalesce", {"rpm_soft_ratio": 0.95}, "rpm_soft_ratio must be less"),
+        ("coalesce", {"fast_quiet_seconds": 2.0}, "fast_quiet_seconds must be less"),
+        ("compaction", {"epoch_trigger_messages": 30}, "epoch_soft_messages must be less"),
+        ("memory", {"m1_max_items": 2}, "m1_max_notes must be less"),
+        ("memory", {"normal_budget": 31}, "normal_budget must be less"),
+    ),
+)
+def test_config_rejects_inconsistent_limits(
+    config_tree: Path, section: str, invalid: dict, message: str
+) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    settings["bot"]["anya"] = {section: invalid}
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
         load_global_config(config_tree)
 
 

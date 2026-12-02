@@ -1,11 +1,18 @@
 """Data exchanged by the gateway, harness, runtime, and persistence layers."""
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, date, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 GROUP_SILENCE_NOTICE = "这条触发成功但是模型选择沉默"
 GROUP_ERROR_PREFIX = "【Kairos 错误】"
@@ -112,6 +119,8 @@ class ActionType(StrEnum):
     REPLY = "reply"
     SILENT = "silent"
     REACT = "react"
+    THINK = "think"
+    NOTE = "note"
 
 
 class BotAction(BaseModel):
@@ -119,6 +128,8 @@ class BotAction(BaseModel):
     content: str = ""
     target_msg_id: str | None = None
     emoji_id: str | None = None
+    think_hint: str | None = None
+    note_text: str | None = Field(default=None, max_length=40)
 
 
 class GateAction(StrEnum):
@@ -127,8 +138,17 @@ class GateAction(StrEnum):
     REACT = "react"
 
 
+class GateReactIntent(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    target_msg_id: str = Field(min_length=1, max_length=64)
+    mood: str = Field(min_length=1, max_length=80)
+
+
 class GateDecision(BaseModel):
-    action: GateAction
+    speak: bool = False
+    react_intents: list[GateReactIntent] = Field(default_factory=list, max_length=2)
+    action: GateAction = GateAction.SILENT
     candidate_target: str | None = None
     emoji_id: str | None = None
     reason: str = ""
@@ -136,11 +156,34 @@ class GateDecision(BaseModel):
     need_tools: list[str] = Field(default_factory=list)
     error_type: str | None = None
 
+    @model_validator(mode="after")
+    def derive_action(self) -> Self:
+        if self.model_fields_set.intersection({"speak", "react_intents"}):
+            if self.speak:
+                self.action = GateAction.PASS
+            else:
+                self.action = GateAction.REACT if self.react_intents else GateAction.SILENT
+        else:
+            object.__setattr__(self, "speak", self.action is GateAction.PASS)
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_legacy_reaction(self, serialize: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        payload = serialize(self)
+        if self.action is GateAction.REACT and self.model_fields_set.isdisjoint(
+            {"speak", "react_intents"}
+        ):
+            # Keep absent plan fields absent so an old reaction is read as an action again.
+            payload.pop("speak", None)
+            payload.pop("react_intents", None)
+        return payload
+
 
 class GateReactionChoice(BaseModel):
     target_msg_id: str
     emoji_id: str
     preview: str
+    emoji_type: str | None = None
 
 
 class GateReactionReceipt(BaseModel):
@@ -148,9 +191,39 @@ class GateReactionReceipt(BaseModel):
     status: Literal["sent", "failed", "invalid", "duplicate"]
     target_msg_id: str | None = None
     emoji_id: str | None = None
+    emoji_type: str | None = None
     preview: str | None = None
     summary: str
     latency_ms: int = 0
+
+
+class CoalesceTier(StrEnum):
+    CALM = "calm"
+    ACTIVE = "active"
+    BURST = "burst"
+    FAST = "fast"
+
+
+class EmojiCatalogEntry(BaseModel):
+    emoji_id: str
+    emoji_type: str = "1"
+    name: str
+    mood: str = ""
+    source: Literal["qface", "napcat", "unicode", "observed"] = "qface"
+    verified: bool = False
+    consecutive_failures: int = Field(default=0, ge=0)
+    cooldown_until: datetime | None = None
+    last_seen_at: datetime | None = None
+
+
+class EmojiLikeNoticeEvent(BaseModel):
+    self_id: int | None = None
+    group_id: int
+    message_id: str
+    user_qq: int
+    emoji_id: str
+    emoji_type: str | None = None
+    is_add: bool
 
 
 class PipelineStep(BaseModel):
@@ -198,6 +271,7 @@ class ContextSummary(BaseModel):
 class CompactionOutcome(BaseModel):
     status: Literal["skipped", "succeeded", "reset_required"]
     summary: ContextSummary | None = None
+    evicted_messages: list[NormalizedMessage] = Field(default_factory=list)
     attempts: int = 0
     reason: str = ""
 
@@ -276,6 +350,31 @@ class UserImpression(BaseModel):
     updated_at: datetime
 
 
+class ConsolidatedUserImpression(UserImpression):
+    evidence_count: int = Field(default=0, ge=0)
+    version: int = Field(default=1, ge=1)
+    last_consolidated_at: datetime | None = None
+
+
+class UserAlias(BaseModel):
+    group_id: int
+    alias: str
+    first_seen_at: datetime
+    last_seen_at: datetime
+
+
+class UserGlobalProfile(BaseModel):
+    bot_id: str
+    user_qq: int
+    primary_alias: str = ""
+    known_aliases: list[UserAlias] = Field(default_factory=list)
+    global_traits_summary: str = ""
+    affinity_score: float = 0.0
+    evidence_count: int = Field(default=0, ge=0)
+    version: int = Field(default=1, ge=1)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
 class MemoryNote(BaseModel):
     bot_id: str
     scope_group_id: int
@@ -287,7 +386,115 @@ class MemoryNote(BaseModel):
     created_at: datetime
 
 
+type MemoryScratchpadOrigin = Literal["l4a_fact", "m2_recalled", "l4c_assoc", "l2_note"]
+type MemoryScope = Literal["group", "user"]
+type MemoryNodeStatus = Literal["active", "hot_shortcut", "folded_archive", "superseded"]
+
+
+class MemoryScratchpadItem(BaseModel):
+    id: int | None = None
+    bot_id: str
+    scope_group_id: int
+    owner_user_qq: int | None = None
+    origin: MemoryScratchpadOrigin
+    source_node_id: int | None = None
+    source_msg_ids: list[str] = Field(default_factory=list)
+    entity_qqs: list[int] = Field(default_factory=list)
+    summary_text: str
+    cue_terms: list[str] = Field(default_factory=list)
+    corrected: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    last_accessed_at: datetime | None = None
+    expires_at: datetime | None = None
+    consolidated_at: datetime | None = None
+
+
+class MemoryTreeNode(BaseModel):
+    id: int | None = None
+    bot_id: str
+    scope_type: MemoryScope
+    scope_group_id: int | None = None
+    owner_user_qq: int | None = None
+    node_type: Literal["root", "topic", "leaf"]
+    status: MemoryNodeStatus = "active"
+    title: str
+    summary_text: str = ""
+    cue_terms: list[str] = Field(default_factory=list)
+    entity_qqs: list[int] = Field(default_factory=list)
+    source_msg_ids: list[str] = Field(default_factory=list)
+    utility_score: float = 0.0
+    embedding_json: list[float] | None = None
+    superseded_by: int | None = None
+    last_used_at: datetime | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> Self:
+        if self.scope_type == "group":
+            if self.scope_group_id is None or self.owner_user_qq is not None:
+                raise ValueError("group memory requires scope_group_id and omits owner_user_qq")
+        elif self.owner_user_qq is None or self.scope_group_id is not None:
+            raise ValueError("user memory requires owner_user_qq and omits scope_group_id")
+        return self
+
+
+class MemoryTreeEdge(BaseModel):
+    bot_id: str
+    parent_id: int
+    child_id: int
+    edge_cost: float = Field(default=2.0, ge=0.4, le=20.0)
+    edge_kind: Literal["hierarchy", "shortcut"] = "hierarchy"
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class MemoryRecallHit(BaseModel):
+    node: MemoryTreeNode
+    path_cost: float = Field(ge=0)
+    display_name: str | None = None
+
+
+class MemoryAttributionVerdict(StrEnum):
+    PENDING = "pending"
+    USED_POSITIVE = "used_positive"
+    IGNORED = "ignored"
+    CONTRADICTED = "contradicted"
+
+
+class MemoryAttributionRecord(BaseModel):
+    id: int | None = None
+    bot_id: str
+    group_id: int
+    source_node_id: int
+    reply_msg_id: str
+    reply_text: str
+    verdict: MemoryAttributionVerdict = MemoryAttributionVerdict.PENDING
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    decided_at: datetime | None = None
+    applied_at: datetime | None = None
+    reason: str = ""
+
+
+class DreamingAuditRecord(BaseModel):
+    id: int | None = None
+    bot_id: str
+    local_date: date
+    mode: Literal["dry_run", "active"]
+    changes: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class MemoryExtractionWatermark(BaseModel):
+    bot_id: str
+    group_id: int
+    covered_until_msg_id: str
+    covered_until_at: datetime
+    receipt_id: int | None = None
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
 class WarmMemory(BaseModel):
+    scratchpad: list[MemoryScratchpadItem] = Field(default_factory=list)
     summaries: list[ContextSummary] = Field(default_factory=list)
     impressions: list[UserImpression] = Field(default_factory=list)
     notes: list[MemoryNote] = Field(default_factory=list)
