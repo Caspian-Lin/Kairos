@@ -325,12 +325,7 @@ class MultiBotManager:
             for profile in checked:
                 if profile.llm and any(
                     key is not None and key not in profile.llm
-                    for key in (
-                        profile.chat_model_key,
-                        profile.gate_model_key,
-                        profile.reaction_model_key,
-                        profile.worker_model_key,
-                    )
+                    for key in profile.model_slots().values()
                 ):
                     raise ValueError("Unknown model slot in Bot profile")
             replacement = self._build_runtimes(checked, bot_llm_clients, slow_llm_clients or {})

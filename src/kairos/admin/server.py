@@ -14,12 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from aiohttp import web
 
 from kairos.admin.config_editor import MAX_YAML_BYTES, ConfigConflict, YamlConfigFile
-from kairos.config import (
-    GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
-    AdminUIConfig,
-    ConfigError,
-    ConfigSyntaxError,
-)
+from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
 from kairos.memory.provider import memory_path_costs
 from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
@@ -415,27 +410,32 @@ class AdminServer:
             "nickname": profile.nickname,
             "prompt_style": profile.prompt_style,
             "persona_prompt": profile.persona_prompt,
-            "instruction_reminder": profile.instruction_reminder,
-            "system_reminders": profile.system_reminders.model_dump(),
+            "system_reminders": profile.system_reminders.model_dump(include={"l1c", "l2"}),
             "trigger_names": profile.trigger_names,
-            "trigger_mode": profile.trigger_mode or "mention_only",
+            "trigger_mode": profile.trigger_mode,
             "allowed_group_ids": [str(group_id) for group_id in profile.allowed_groups],
             "gate": {
                 "enabled": profile.gate.enabled,
-                "persona_card": profile.gate.persona_card,
                 "decision_prompt": profile.gate.decision_prompt,
-                "recent_messages_limit": profile.gate.recent_messages_limit,
                 "timeout_seconds": profile.gate.timeout_seconds,
                 "response_headers_retries": profile.gate.response_headers_retries,
-                "first_text_timeout_seconds": GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
+                "first_text_timeout_seconds": profile.gate.first_text_timeout_seconds,
                 "fail_open": profile.gate.fail_open,
                 "pass_reason_to_main": profile.gate.pass_reason_to_main,
+            },
+            "reaction": {
+                "recent_messages_limit": profile.gate.recent_messages_limit,
+                "timeout_seconds": profile.reaction_timeout_seconds,
             },
             "model_roles": {
                 "chat": profile.chat_model_key,
                 "gate": profile.gate_model_key,
                 "reaction": profile.reaction_model_key,
-                "worker": profile.worker_model_key,
+                "l4a": profile.worker_model_key,
+                "l4b": profile.attribution_model_key,
+                "l4c": profile.association_model_key,
+                "l4d": profile.dreaming_model_key,
+                "activity": profile.activity_model_key,
             },
             "model_slots": [
                 {

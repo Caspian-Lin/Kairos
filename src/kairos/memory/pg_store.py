@@ -758,7 +758,7 @@ class PgStore:
                 text = clip_to_tokens(item.summary_text.strip(), config.memory_snapshot_max_tokens)
                 expiry = item.expires_at
                 if item.origin == "l2_note":
-                    text = text[:40]
+                    text = text[: config.note_max_chars]
                     maximum = item.created_at + timedelta(hours=config.m1_note_ttl_hours)
                     expiry = min(expiry, maximum) if expiry is not None else maximum
                 elif item.origin == "l4c_assoc":

@@ -251,26 +251,33 @@ export interface ConfigYaml {
 export interface ActiveBotConfig {
   source: string;
   bot_id: string;
-  preset: "anya" | "strict" | null;
+  preset: "anya" | "strict";
   nickname: string;
   trigger_mode: "mention_only" | "all_with_veto";
   trigger_names: string[];
   prompt_style: "companion" | "strict";
   persona_prompt: string;
-  instruction_reminder: string;
-  system_reminders?: { l1b: string | null; l1c: string | null; l2: string | null };
+  system_reminders?: { l1c: string; l2: string };
   allowed_group_ids: string[];
   gate: {
     enabled: boolean;
-    persona_card: string;
     decision_prompt: string;
-    recent_messages_limit: number;
     timeout_seconds: number;
     response_headers_retries?: number;
     first_text_timeout_seconds?: number;
     fail_open: boolean;
   };
-  model_roles: { chat: string; gate: string | null; reaction: string | null; worker: string | null };
+  reaction?: { recent_messages_limit: number; timeout_seconds: number };
+  model_roles: {
+    chat: string;
+    gate: string | null;
+    reaction: string | null;
+    l4a?: string | null;
+    l4b?: string | null;
+    l4c?: string | null;
+    l4d?: string | null;
+    activity?: string | null;
+  };
   model_slots: { slot: string; provider: string; format: string; model: string }[];
 }
 

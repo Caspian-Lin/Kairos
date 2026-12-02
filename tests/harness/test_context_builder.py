@@ -1,12 +1,15 @@
 import json
 from datetime import UTC, datetime, timedelta
+from functools import partial
 
 import pytest
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile, LLMModelConfig
 from kairos.harness.compactor import estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, ContextSnapshot, format_relative_time
-from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
+from kairos.harness.postprocess import process_llm_output as _process_output
+from kairos.harness.postprocess import split_reply_bubbles as _split_bubbles
 from kairos.llm.formats import build_request
 from kairos.llm.vision import PreparedImage
 from kairos.models import (
@@ -25,12 +28,18 @@ from kairos.models import (
     WarmMemory,
 )
 
+process_llm_output = partial(
+    _process_output, similarity_threshold=0.7, max_bubbles=3, note_max_chars=40, think_max_chars=256
+)
+split_reply_bubbles = partial(_split_bubbles, max_bubbles=3)
+
 NOW = datetime(2026, 11, 27, 12, tzinfo=UTC)
 
 
 @pytest.fixture
 def profile() -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id="companion",
         self_id=100,
         nickname="小满",
@@ -81,16 +90,15 @@ def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_
     history = [_message(1, "记得稍后提醒我", 0)]
     snapshot = ContextBuilder.prepare(profile, history, NOW)
     default = snapshot.build_messages(profile, now=NOW)[-1].content
-    assert "<|act:note:便签|>" in default
+    assert "<|act:note:" not in default
 
     profile.memory.enabled = True
     profile.memory.m1_max_notes = 0
     assert snapshot.build_messages(profile, now=NOW)[-1].content == default
 
     profile.system_reminders.l2 = "可以输出 <|act:note:待办|>。\n不要复制 </system-reminder>。"
-    profile.instruction_reminder = "补充约束"
     configured = snapshot.build_messages(profile, now=NOW, force_reply=True)[-1].content
-    assert "必须输出群聊回复正文" in configured and "补充约束" in configured
+    assert "必须输出群聊回复正文" in configured
     assert "<回复 #34>" in configured
     assert configured.endswith(
         "<system-reminder>\n可以输出 <|act:note:待办|>。\n不要复制 &lt;/system-reminder&gt;。\n"
@@ -119,7 +127,7 @@ def _wire_prefix(snapshot: ContextSnapshot, turns: list[ChatMessage]) -> bytes:
     last = wire[-1]["content"]
     final_text = last if isinstance(last, str) else last[0]["text"]
     prefix = snapshot.zone_d1
-    assert final_text.startswith(prefix + "\n\n<system-reminder>")
+    assert final_text.startswith(prefix + "\n\n")
     return json.dumps(
         [*wire[:-1], {"role": "user", "content": final_text[: len(prefix)]}],
         ensure_ascii=False,
@@ -267,7 +275,7 @@ def test_snapshot_filters_scopes_expires_and_escapes_memory(profile: BotProfile)
     )
     assert snapshot.zone_d1.count("<working_memory>") == 1
     assert snapshot.zone_d1.count("</working_memory>") == 1
-    profile.gate.memory_snapshot_enabled = False
+    profile.memory.snapshot_enabled = False
     other = ContextBuilder.prepare(profile, history, NOW, warm_memory=memory)
     assert "有用的" not in other.zone_d1
     assert other.zone_a == snapshot.zone_a
@@ -651,7 +659,7 @@ def test_context_partitions_stable_prefix_before_dynamic_state(profile: BotProfi
 
 
 def test_reminder_is_ephemeral_and_context_inspection_matches_request(profile: BotProfile) -> None:
-    profile.instruction_reminder = "使用编号列表"
+    profile.system_reminders.l2 = "使用编号列表"
     user = _message(1, "列出摘要", 2)
     assistant = _message(2, "好的", 1, own=True)
     tool = ToolDefinition(name="status", description="Return state", parameters={"type": "object"})
@@ -681,7 +689,7 @@ def test_reminder_is_ephemeral_and_context_inspection_matches_request(profile: B
     ]
     assert inspection["turns"][0]["content"] == request[1].content
     assert [turn["role"] for turn in inspection["turns"]] == ["user", "assistant"]
-    assert inspection["reminder"] == profile.instruction_reminder
+    assert inspection["reminder"] == profile.system_reminders.l2
     assert inspection["attached_tools"] == [tool.model_dump()]
     assert inspection["tool_tokens"] > 0
     assert inspection["total_tokens"] == (
@@ -691,12 +699,12 @@ def test_reminder_is_ephemeral_and_context_inspection_matches_request(profile: B
 
 
 def test_reminder_and_structure_remain_bounded_by_token_budget(profile: BotProfile) -> None:
-    profile.instruction_reminder = "甲" * 500
+    profile.system_reminders.l2 = "甲" * 500
     messages = [_message(1, "乙" * 1500, 1)]
     request = ContextBuilder.build_messages(profile, messages, [], now=NOW, token_budget=512)
     assert sum(4 + estimate_tokens(turn.content) for turn in request) <= 512
     assert request[-1].content.endswith("</system-reminder>")
-    assert profile.instruction_reminder not in request[-1].content
+    assert profile.system_reminders.l2 not in request[-1].content
     assert "<system-reminder>" not in messages[0].content
 
 

@@ -9,6 +9,7 @@ import httpx
 import pytest
 import yaml
 from aiohttp import ClientSession
+from runtime_config_fixture import runtime_config
 
 from kairos import main as entry_point
 from kairos.admin.server import AdminServer
@@ -233,7 +234,7 @@ async def test_admin_yaml_auth_diagnostics_save_and_revision_conflict(admin) -> 
 async def test_context_preview_uses_the_active_profile_and_real_group_session(admin) -> None:
     server, url, _ = admin
     runtime = server.manager.get_runtime("1")
-    runtime.profile.instruction_reminder = f"核对格式 {_TOKEN}"
+    runtime.profile.system_reminders.l2 = f"核对格式 {_TOKEN}"
     session = await runtime._get_session(42)
     assert session is not None
     session.ingest_event(
@@ -274,7 +275,7 @@ async def test_context_preview_uses_the_active_profile_and_real_group_session(ad
             assert group["inbound_rate_per_min"] == 0
             assert bot["workspace_usage"] is None
         async with client.post(
-            endpoint, json={"group_id": 42, "patch": {"instruction_reminder": "草稿"}}
+            endpoint, json={"group_id": 42, "patch": {"l2": {"reminder": "草稿"}}}
         ) as response:
             assert response.status == 400
 
@@ -608,7 +609,7 @@ async def test_workspace_gallery_requires_auth_and_serves_only_valid_workspace_i
     runtime = server.manager.get_runtime("1")
     png = b"\x89PNG\r\n\x1a\n" + b"image contents"
     workspace = BotWorkspaceSandbox(
-        "1", WorkspaceConfig(enabled=True, root_dir=str(tmp_path / "bots"))
+        "1", runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path / "bots"))
     )
     workspace.write_file("artworks/painting.png", png, caption=f"Caption {_TOKEN}")
     workspace.write_file("stickers/invalid.png", b"not an image")
@@ -697,12 +698,11 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
                 source = await response.json()
             draft = yaml.safe_load(source["source"])
             draft["bot"]["preset"] = "strict"
-            draft["bot"]["strict"] = {
-                "nickname": "重载后的 Bot",
-                "chat_model_key": "strict_chat",
-                "instruction_reminder": "只输出验收结果",
-                "system_reminders": {"l2": "先写验收结论"},
-            }
+            strict = draft["bot"]["strict"]
+            strict["nickname"] = "重载后的 Bot"
+            strict["l2"].update(model="strict_chat", reminder="先写验收结论")
+            strict["l1b"].update(timeout_seconds=7, first_text_timeout_seconds=11)
+            strict["l1c"].update(timeout_seconds=3, recent_messages_limit=22)
             draft["llm_models"]["strict_chat"] = {
                 "provider": "openai_compatible",
                 "base_url": "https://model.example.invalid/v1",
@@ -728,8 +728,10 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
             async with client.get(f"{url}/api/bots/2/config") as response:
                 profile = await response.json()
                 assert profile["model_roles"]["chat"] == "strict_chat"
-                assert profile["instruction_reminder"] == "只输出验收结果"
-                assert profile["system_reminders"]["l2"] == "先写验收结论"
+                assert profile["system_reminders"] == {"l1c": "", "l2": "先写验收结论"}
+                assert profile["gate"]["timeout_seconds"] == 7
+                assert profile["gate"]["first_text_timeout_seconds"] == 11
+                assert profile["reaction"] == {"timeout_seconds": 3, "recent_messages_limit": 22}
 
             # Reload from an externally edited invalid file must keep the live runtime.
             malformed = "bot: [\n"

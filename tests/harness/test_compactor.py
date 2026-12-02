@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+from runtime_config_fixture import runtime_config
+
 from kairos.config import BotProfile, CompactionConfig
 from kairos.harness.compactor import DefaultContextCompactor, estimate_tokens
 from kairos.models import ContextSummary, LLMResult, NormalizedMessage
@@ -10,14 +12,22 @@ _START = datetime(2026, 11, 27, tzinfo=UTC)
 
 
 def _profile(*, ring_buffer_size: int = 40) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id="bot",
         self_id=100,
         nickname="小满",
         persona_prompt="喜欢群聊",
         worker_model_key="worker",
         ring_buffer_size=ring_buffer_size,
-        compaction=CompactionConfig(enabled=True, input_token_budget=512, keep_recent_messages=2),
+        compaction=runtime_config(
+            CompactionConfig,
+            enabled=True,
+            input_token_budget=512,
+            trigger_tokens=384,
+            target_summary_tokens=120,
+            keep_recent_messages=2,
+        ),
     )
 
 
@@ -97,7 +107,7 @@ async def test_compaction_preserves_recent_messages_and_burst_watermark() -> Non
     assert result.token_estimate == estimate_tokens(result.summary_text)
     model, messages = llm.chat_completion.await_args.args
     assert model == "worker"
-    assert llm.chat_completion.await_args.kwargs["max_tokens"] == 300
+    assert llm.chat_completion.await_args.kwargs["max_tokens"] == 120
     assert "摘要 1" in messages[1].content and "约饭" in messages[1].content
     assert "[m4]" not in messages[1].content and "[m5]" not in messages[1].content
 
@@ -109,10 +119,10 @@ async def test_compaction_fails_open_on_missing_model_or_request_error() -> None
     compactor = DefaultContextCompactor(llm)
     messages = [_message(str(index), index) for index in range(4)]
     assert await compactor.compact(profile, 1, messages) is None
-    llm.chat_completion.assert_awaited_once()
+    assert llm.chat_completion.await_count == profile.compaction.max_retries
     profile.worker_model_key = None
     assert await compactor.compact(profile, 1, messages) is None
-    llm.chat_completion.assert_awaited_once()
+    assert llm.chat_completion.await_count == profile.compaction.max_retries
 
 
 def test_restore_sorts_and_deduplicates_summaries_and_messages() -> None:
@@ -140,7 +150,9 @@ def test_restore_same_timestamp_uses_the_watermark_message_in_store_order() -> N
 
 def _m21_profile() -> BotProfile:
     profile = _profile()
-    profile.compaction = CompactionConfig(enabled=True, keep_recent_messages=2)
+    profile.compaction = runtime_config(
+        CompactionConfig, enabled=True, trigger_tokens=65536, keep_recent_messages=2
+    )
     return profile
 
 
@@ -275,6 +287,8 @@ async def test_epoch_budget_can_trigger_below_message_threshold() -> None:
     llm.chat_completion.return_value = _completion("大段历史已压缩。")
     profile = _m21_profile()
     profile.compaction.input_token_budget = 512
+    profile.compaction.trigger_tokens = 384
+    profile.compaction.target_summary_tokens = 120
     messages = [_message("1", 1, "大段记录" * 130), _message("2", 2, "刚开始的新话题")]
     compactor = DefaultContextCompactor(llm)
 

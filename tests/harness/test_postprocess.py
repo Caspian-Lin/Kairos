@@ -1,5 +1,16 @@
-from kairos.harness.postprocess import SILENT_ACTION, process_llm_output
+from functools import partial
+
+from kairos.harness.postprocess import SILENT_ACTION, split_reply_bubbles
+from kairos.harness.postprocess import process_llm_output as _process_llm_output
 from kairos.models import ActionType
+
+process_llm_output = partial(
+    _process_llm_output,
+    similarity_threshold=0.70,
+    max_bubbles=3,
+    note_max_chars=40,
+    think_max_chars=256,
+)
 
 
 def test_reply_extracts_target_and_removes_echoed_history_metadata() -> None:
@@ -22,6 +33,20 @@ def test_reply_carries_hidden_thought_and_bounded_optional_note() -> None:
     assert result.content == result.action.content == "我看见了。"
     assert result.think_hint == result.action.think_hint == "比较上次画稿"
     assert result.note_text == result.action.note_text == "画" * 40
+
+
+def test_reply_uses_configured_limits() -> None:
+    result = process_llm_output(
+        "好。\n\n可以。<|act:think:比较上次画稿|><|act:note:" + "画" * 50 + "|>",
+        ["好。", "可以。"],
+        max_bubbles=2,
+        similarity_threshold=1.0,
+        note_max_chars=48,
+        think_max_chars=3,
+    )
+    assert result.action.note_text == "画" * 48
+    assert result.action.think_hint == "比较上"
+    assert split_reply_bubbles("甲\n乙\n丙", split_lines=True, max_bubbles=1) == ["甲\n乙\n丙"]
 
 
 def test_standalone_thought_does_not_veto_or_send_text() -> None:

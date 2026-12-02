@@ -1,4 +1,5 @@
 import pytest
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile
 from kairos.harness.tool_registry import ToolRegistry
@@ -22,7 +23,9 @@ def test_registry_filters_by_profile_and_selected_tools() -> None:
     reserved = _spec("reserved", ("utility_assistant",))
     notes = _spec("notes")
     registry = ToolRegistry([status, reserved, notes])
-    profile = BotProfile(bot_id="1", self_id=1, nickname="Test", persona_prompt="Test")
+    profile = runtime_config(
+        BotProfile, bot_id="1", self_id=1, nickname="Test", persona_prompt="Test"
+    )
 
     assert registry.catalog_prompt(profile) == ""
     assert registry.resolve_definitions(profile, ["status"]) == []

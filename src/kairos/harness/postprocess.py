@@ -21,7 +21,6 @@ _CHAT_QUOTE = re.compile(r"<回复[ \t]+#[1-9]\d*[：:][^<>]*>|<引用较早消�
 _REPLY_TARGET = re.compile(r"^<回复[ \t]+(#[1-9]\d*)>\s*")
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
 _EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
-_MAX_REPLY_BUBBLES = 3
 
 
 @dataclass(slots=True)
@@ -47,13 +46,17 @@ def _character_grams(text: str) -> set[str]:
     return {text[index : index + 2] for index in range(len(text) - 1)}
 
 
-def _strip_memory_actions(text: str) -> tuple[str, str | None, str | None]:
+def _strip_memory_actions(
+    text: str, note_max_chars: int, think_max_chars: int
+) -> tuple[str, str | None, str | None]:
     actions: dict[str, str] = {}
 
     def capture(match: re.Match[str]) -> str:
         kind, payload, closing = match.groups()
-        if closing == "|>" and payload.startswith(":") and (body := " ".join(payload[1:].split())):
-            actions.setdefault(kind, body[: 40 if kind == "note" else 256].rstrip())
+        if closing == "|>" and payload.startswith(":"):
+            limit = note_max_chars if kind == "note" else think_max_chars
+            if body := " ".join(payload[1:].split())[:limit].rstrip():
+                actions.setdefault(kind, body)
         return ""
 
     content = _MEMORY_ACTION.sub(capture, text).strip()
@@ -85,14 +88,17 @@ def split_reply_target(text: str) -> tuple[str | None, str]:
 def process_llm_output(
     raw_text: str,
     recent_bot_replies: Sequence[str],
-    similarity_threshold: float = 0.70,
     *,
+    similarity_threshold: float,
+    max_bubbles: int,
+    note_max_chars: int,
+    think_max_chars: int,
     enable_react: bool = True,
     strict: bool = False,
     split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
-    text, think_hint, note_text = _strip_memory_actions(raw_text)
+    text, think_hint, note_text = _strip_memory_actions(raw_text, note_max_chars, think_max_chars)
     if not strict:
         text = strip_chat_prefixes(text)
     reply_target, text = split_reply_target(text)
@@ -122,8 +128,14 @@ def process_llm_output(
         if _INVALID_REACT_ACTION.fullmatch(text):
             return PostProcessResult(content="")
 
-    bubbles = split_reply_bubbles(text, strict=strict, split_lines=split_lines)
-    if len(bubbles) > 1 and bubbles == list(recent_bot_replies[-len(bubbles) :]):
+    bubbles = split_reply_bubbles(
+        text, max_bubbles=max_bubbles, strict=strict, split_lines=split_lines
+    )
+    if (
+        similarity_threshold < 1.0
+        and len(bubbles) > 1
+        and bubbles == list(recent_bot_replies[-len(bubbles) :])
+    ):
         return PostProcessResult(content="", repeated_dropped=True, max_similarity=1.0)
 
     generated_grams = _character_grams(text)
@@ -152,7 +164,9 @@ def process_llm_output(
     )
 
 
-def split_reply_bubbles(text: str, *, strict: bool = False, split_lines: bool = False) -> list[str]:
+def split_reply_bubbles(
+    text: str, *, max_bubbles: int, strict: bool = False, split_lines: bool = False
+) -> list[str]:
     """Split a reply into bounded short bubbles without discarding text."""
     stripped = text.strip()
     if not stripped:
@@ -168,6 +182,6 @@ def split_reply_bubbles(text: str, *, strict: bool = False, split_lines: bool = 
     chunks = [part.strip() for part in raw_parts if part.strip()]
     if not chunks:
         return [stripped]
-    if len(chunks) > _MAX_REPLY_BUBBLES:
-        return [*chunks[: _MAX_REPLY_BUBBLES - 1], "\n".join(chunks[_MAX_REPLY_BUBBLES - 1 :])]
+    if len(chunks) > max_bubbles:
+        return [*chunks[: max_bubbles - 1], "\n".join(chunks[max_bubbles - 1 :])]
     return chunks

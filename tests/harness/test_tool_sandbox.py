@@ -3,6 +3,7 @@ from datetime import datetime
 from typing import Any
 
 import pytest
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile
 from kairos.harness.tool_registry import ToolRegistry
@@ -11,8 +12,13 @@ from kairos.models import ToolCall, ToolDefinition, ToolSpec
 
 
 def _profile(*tools: str) -> BotProfile:
-    return BotProfile(
-        bot_id="1", self_id=101, nickname="安雅", persona_prompt="群友", enabled_tools=list(tools)
+    return runtime_config(
+        BotProfile,
+        bot_id="1",
+        self_id=101,
+        nickname="安雅",
+        persona_prompt="群友",
+        enabled_tools=list(tools),
     )
 
 
