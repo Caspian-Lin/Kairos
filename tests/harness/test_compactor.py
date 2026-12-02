@@ -216,3 +216,80 @@ async def test_m21_compaction_respects_configured_maximum_attempts() -> None:
 
     assert outcome.status == "reset_required" and outcome.attempts == 2
     assert outcome.reason == "empty_summary"
+
+
+async def test_epoch_compacts_only_at_threshold_and_returns_one_whole_block() -> None:
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.return_value = _completion("本纪元讨论过烹饪。")
+    profile = _m21_profile()
+    compactor = DefaultContextCompactor(llm)
+    messages = [_message(str(i), i) for i in range(65)]
+
+    assert not compactor.should_compact_epoch(profile, messages[:64])
+    skipped = await compactor.compact_epoch(profile, 1, messages[:64])
+    assert skipped.status == "skipped" and skipped.evicted_messages == []
+    llm.chat_completion.assert_not_awaited()
+
+    assert compactor.should_compact_epoch(profile, messages)
+    outcome = await compactor.compact_epoch(profile, 1, messages)
+    assert outcome.status == "succeeded" and outcome.evicted_messages == messages[:35]
+    assert outcome.summary is not None
+    assert outcome.summary.covered_until_msg_id == "34"
+    assert outcome.summary.uses_receipt_order
+    assert compactor.merge_restored_context([outcome.summary], messages)[1] == messages[35:]
+    assert not compactor.should_compact_epoch(profile, messages, [outcome.summary])
+    llm.chat_completion.assert_awaited_once()
+    prompt = llm.chat_completion.await_args.args[1][-1].content
+    assert "[m34]" in prompt and "[m35]" not in prompt
+
+
+async def test_epoch_cut_preserves_user_start_and_a_late_retained_arrival() -> None:
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.return_value = _completion("本纪元的纪要。")
+    profile = _m21_profile()
+    profile.compaction.epoch_trigger_messages = 6
+    profile.compaction.epoch_soft_messages = 3
+    compactor = DefaultContextCompactor(llm)
+    messages = [
+        _message("0", 0),
+        _message("1", 1),
+        _message("2", 2),
+        _message("3", 3).model_copy(update={"is_bot": True}),
+        _message("4", 1, "延迟到达的群消息"),
+        _message("5", 5),
+    ]
+    outcome = await compactor.compact_epoch(profile, 1, messages)
+    assert outcome.summary is not None and outcome.summary.covered_until_msg_id == "3"
+    assert outcome.evicted_messages == messages[:4]
+    assert compactor.merge_restored_context([outcome.summary], messages)[1] == messages[4:]
+    assert (
+        compactor.merge_restored_context([outcome.summary], [messages[3], *messages[4:]])[1][
+            0
+        ].msg_id
+        == "4"
+    )
+
+
+async def test_epoch_budget_can_trigger_below_message_threshold() -> None:
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.return_value = _completion("大段历史已压缩。")
+    profile = _m21_profile()
+    profile.compaction.input_token_budget = 512
+    messages = [_message("1", 1, "大段记录" * 130), _message("2", 2, "刚开始的新话题")]
+    compactor = DefaultContextCompactor(llm)
+
+    assert compactor.should_compact_epoch(profile, messages)
+    outcome = await compactor.compact_epoch(profile, 1, messages)
+    assert outcome.status == "succeeded" and outcome.evicted_messages == [messages[0]]
+
+
+async def test_epoch_never_evicts_history_on_a_failed_summary() -> None:
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.side_effect = TimeoutError
+    profile = _m21_profile()
+    profile.compaction.max_retries = 2
+    messages = [_message("1", 1), _message("2", 2)]
+    outcome = await DefaultContextCompactor(llm).compact_epoch(profile, 1, messages, force=True)
+    assert outcome.status == "reset_required"
+    assert outcome.summary is None and outcome.evicted_messages == []
+    assert llm.chat_completion.await_count == 2
