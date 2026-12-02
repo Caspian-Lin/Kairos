@@ -271,6 +271,11 @@ pre,
 .sidebar {
   background: var(--sidebar);
   border-right: 1px solid var(--line);
+  position: sticky;
+  top: var(--header-height);
+  align-self: start;
+  height: calc(100dvh - var(--header-height));
+  overflow-y: auto;
   padding: 0.55rem 0.5rem;
   display: flex;
   flex-direction: column;
@@ -1676,10 +1681,15 @@ details.section-box summary {
 @media (max-width: 760px) {
   .shell {
     grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
   }
   .sidebar {
+    position: static;
+    height: auto;
     flex-direction: row;
+    align-items: center;
     overflow-x: auto;
+    overflow-y: hidden;
     border-right: 0;
     border-bottom: 1px solid var(--line);
     padding: 0.5rem 0.75rem;
