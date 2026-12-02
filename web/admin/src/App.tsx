@@ -155,7 +155,7 @@ export function App() {
           ))}
         </nav>}
 
-        <main className="main-area">
+        <main className="main-area" data-view={view}>
           {connState === "auth" && (
             <form className="auth-bar" onSubmit={handleAuthSubmit}>
               <label className="field">

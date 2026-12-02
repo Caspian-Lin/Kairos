@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import { Activity, Power, RefreshCw, SlidersHorizontal } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextActions } from "../components/ContextActions";
-import type { GateStats, StatusPayload } from "../types";
+import { GroupRuntimeStatus } from "../components/GroupRuntimeStatus";
+import type { GateStats } from "../types";
+import { useLiveStatus } from "../useLiveStatus";
 import { exactGroupId, formatBytes } from "../utils";
-
-const COALESCE_TIERS = { calm: "Calm", active: "Active", burst: "Burst", fast: "Fast" };
 
 function GateSummary({ stats }: { stats: GateStats }) {
   const total = stats.pass_count + stats.silent_count + stats.react_count;
@@ -41,39 +41,22 @@ export function ControlView({
   onJumpTraces,
   onError,
 }: ControlViewProps) {
-  const [status, setStatus] = useState<StatusPayload | null>(null);
+  const [revision, setRevision] = useState(0);
+  const status = useLiveStatus(api, authNonce, revision, onError);
   const [reloading, setReloading] = useState(false);
   const [feedback, setFeedback] = useState<{ text: string; tone: "ok" | "error" | "" }>({
     text: "",
     tone: "",
   });
 
-  const refresh = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const data = await api.getStatus(signal);
-        if (!signal?.aborted) setStatus(data);
-      } catch (err) {
-        if ((err as Error).name !== "AbortError") {
-          onError((err as Error).message || "获取服务状态失败。");
-        }
-      }
-    },
-    [api, onError]
-  );
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    return () => controller.abort();
-  }, [refresh, authNonce]);
+  const refresh = () => setRevision((value) => value + 1);
 
   const handleReload = async () => {
     setReloading(true);
     setFeedback({ text: "", tone: "" });
     try {
       await api.reloadProfiles();
-      await refresh();
+      refresh();
       setFeedback({ text: "YAML 中的 Bot 预设和模型配置已生效。", tone: "ok" });
     } catch (err) {
       setFeedback({ text: (err as Error).message || "热重载失败。", tone: "error" });
@@ -99,7 +82,7 @@ export function ControlView({
           <h1>运行控制</h1>
           <p>查看当前 Bot 的 OneBot 连接、群上下文和运行特性。</p>
         </div>
-        <button type="button" onClick={() => void refresh()}>
+        <button type="button" onClick={refresh}>
           <RefreshCw size={14} />
           刷新状态
         </button>
@@ -148,16 +131,10 @@ export function ControlView({
                           return (
                             <div key={groupId ?? `missing:${index}`} className="group-controls-item">
                               <div className="mono">
-                                {groupId ? `群 ${groupId}` : "群号无法精确读取"} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
+                                {groupId ? `群 ${groupId}` : "群号无法精确读取"}
                               </div>
-                              {g.coalesce_tier && typeof g.inbound_rate_per_min === "number" && (
-                                <div className="chips-row">
-                                  <span className="badge accent">{COALESCE_TIERS[g.coalesce_tier]}</span>
-                                  <span>R = {g.inbound_rate_per_min.toLocaleString()} 条/分钟</span>
-                                  {g.gate_deferred && <span className="badge filtered">RPM 暂缓门控</span>}
-                                </div>
-                              )}
-                              {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={() => void refresh()} />}
+                              <GroupRuntimeStatus group={g} />
+                              {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={refresh} />}
                             </div>
                           );
                         })}

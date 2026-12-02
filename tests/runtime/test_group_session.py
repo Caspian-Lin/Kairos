@@ -120,6 +120,9 @@ def test_rpm_guard_promotes_ambient_batches_and_defers_model_gated_quotes(
     ordinary = _ingest(adaptive, 1, "群友分享了一条消息")
     assert adaptive.coalescer.add_message(ordinary, now=0, slot_utilization=0.7) == (4, True)
     assert adaptive.coalescer.status(now=0, slot_utilization=0.7).tier is CoalesceTier.ACTIVE
+    scheduled = adaptive.coalescer.status(now=0, scheduled=True)
+    assert scheduled.tier is CoalesceTier.ACTIVE and scheduled.pending
+    assert (scheduled.quiet_wait_seconds, scheduled.max_wait_seconds) == (4, 12)
 
     adaptive.record_bot_message("-50", "这是一条回复", _NOW)
     quote = _ingest(adaptive, 2, "[CQ:reply,id=-50]给刚才补点信息")
@@ -127,6 +130,7 @@ def test_rpm_guard_promotes_ambient_batches_and_defers_model_gated_quotes(
     assert adaptive.coalescer.add_message(quote, now=0.1, slot_utilization=0.9) == (0.6, True)
     status = adaptive.coalescer.status(now=0.2, slot_utilization=0.9)
     assert status.tier is CoalesceTier.FAST and status.gate_deferred
+    assert (status.quiet_wait_seconds, status.max_wait_seconds) == (0.5, 1.5)
     assert adaptive.evaluate_l1a_gate(quote, 0.6, slot_utilization=0.9) == (
         False,
         "provider_rpm_limit",
@@ -377,11 +381,14 @@ async def test_active_callback_coalesces_waiters_into_one_latest_trigger(
 
     session.schedule_trigger(msg, first)
     await asyncio.wait_for(started.wait(), timeout=1)
+    assert session.running_window is not None
+    first_window = session.running_window
     for _ in range(10):
         session.schedule_trigger(msg, superseded)
         await asyncio.sleep(0)
     session.schedule_trigger(_ingest(session, 2, "最新的有效消息"), latest)
     assert calls == ["first"]
+    assert session.running_window is first_window
 
     release.set()
     await asyncio.wait_for(next_run.wait(), timeout=1)

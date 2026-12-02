@@ -605,13 +605,19 @@ class BotRuntime:
         rate = self._slot_utilization()
         rows: list[dict[str, int | float | str | bool]] = []
         for session in self.sessions.values():
-            status = session.coalescer.status(slot_utilization=rate)
+            status = session.coalescer.status(slot_utilization=rate, scheduled=True)
             rows.append(
                 {
                     "group_id": session.group_id,
                     "buffered_messages": len(session.buffer),
                     "estimated_tokens": self._context_size(session),
+                    "estimated_input_tokens": self.preview_context(session.group_id)[
+                        "total_tokens"
+                    ],
                     "coalesce_tier": status.tier,
+                    "coalesce_pending": status.pending,
+                    "quiet_wait_seconds": status.quiet_wait_seconds,
+                    "max_wait_seconds": status.max_wait_seconds,
                     "inbound_rate_per_min": status.inbound_rate_per_min,
                     "rpm_utilization": status.rpm_utilization,
                     "gate_deferred": status.gate_deferred,
@@ -1104,13 +1110,17 @@ class BotRuntime:
             async with session.pipeline_lock:
                 trace.fsm_state = self.fsm.current_state()
                 wait_ms = max(0, int((coalesced_at - received_at) * 1000))
-                coalesce = session.coalescer.status(slot_utilization=self._slot_utilization())
+                coalesce = session.running_window or session.coalescer.status(
+                    slot_utilization=self._slot_utilization()
+                )
                 trace.start("L0_coalesce")
                 trace.end(
                     latency_ms=max(0, wait_ms - trace.ingested_ms),
                     offset_ms=trace.ingested_ms,
                     tier=coalesce.tier,
                     inbound_rate_per_min=coalesce.inbound_rate_per_min,
+                    quiet_wait_seconds=coalesce.quiet_wait_seconds,
+                    max_wait_seconds=coalesce.max_wait_seconds,
                     lock_wait_ms=max(0, int((monotonic() - coalesced_at) * 1000)),
                 )
                 trace.set_step_detail("L0_ingest", debounce_wait_ms=wait_ms)

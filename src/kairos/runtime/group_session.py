@@ -41,6 +41,9 @@ class CoalesceStatus:
     inbound_rate_per_min: int
     rpm_utilization: float
     gate_deferred: bool
+    quiet_wait_seconds: float
+    max_wait_seconds: float
+    pending: bool
 
 
 @dataclass(slots=True)
@@ -50,6 +53,7 @@ class _CoalesceBatch:
     deadline: float
     priority: int
     meaningful: int
+    tier: CoalesceTier = CoalesceTier.CALM
 
 
 class DynamicCoalescer:
@@ -117,18 +121,26 @@ class DynamicCoalescer:
         elif cooled(CoalesceTier.ACTIVE):
             self._rate_tier = CoalesceTier.CALM
 
-    def status(self, *, now: float | None = None, slot_utilization: float = 0.0) -> CoalesceStatus:
+    def status(
+        self, *, now: float | None = None, slot_utilization: float = 0.0, scheduled: bool = False
+    ) -> CoalesceStatus:
         self._refresh_rate(monotonic() if now is None else now)
         tier = self._rate_tier
-        if self._batch is not None and self._batch.priority:
+        if scheduled and self._batch is not None:
+            tier = self._batch.tier
+        elif self._batch is not None and self._batch.priority:
             tier = CoalesceTier.FAST
         elif slot_utilization >= self._config.rpm_soft_ratio:
             tier = CoalesceTier.ACTIVE if tier == CoalesceTier.CALM else CoalesceTier.BURST
+        quiet, maximum, _ = self._settings[tier]
         return CoalesceStatus(
-            tier,
-            len(self._arrivals),
-            slot_utilization,
-            slot_utilization >= self._config.rpm_hard_ratio,
+            tier=tier,
+            inbound_rate_per_min=len(self._arrivals),
+            rpm_utilization=slot_utilization,
+            gate_deferred=slot_utilization >= self._config.rpm_hard_ratio,
+            quiet_wait_seconds=quiet,
+            max_wait_seconds=maximum,
+            pending=self._batch is not None,
         )
 
     def add_message(
@@ -153,11 +165,14 @@ class DynamicCoalescer:
         status = self.status(now=now, slot_utilization=slot_utilization)
         if not meaningful and not replace:
             return batch.deadline, False
-        quiet, maximum, max_batch = self._settings[status.tier]
+        batch.tier = status.tier
+        _, _, max_batch = self._settings[batch.tier]
         if (max_batch is not None and batch.meaningful >= max_batch) or batch.deadline <= now:
             batch.deadline = now
         else:
-            batch.deadline = min(batch.quiet_at + quiet, batch.first_at + maximum)
+            batch.deadline = min(
+                batch.quiet_at + status.quiet_wait_seconds, batch.first_at + status.max_wait_seconds
+            )
         return batch.deadline, replace
 
     def finish_batch(self) -> None:
@@ -227,6 +242,7 @@ class GroupSession:
         self._pending: _PendingTrigger | None = None
         self._timer: TimerHandle | None = None
         self._trigger_task: Task[None] | None = None
+        self.running_window: CoalesceStatus | None = None
         self._closed = False
 
     def warmup(
@@ -546,6 +562,7 @@ class GroupSession:
         if pending is None:
             return
         self._pending = None
+        self.running_window = self.coalescer.status(scheduled=True)
         self.coalescer.finish_batch()
         task = create_task(self._run_trigger(pending))
         self._trigger_task = task
@@ -556,6 +573,7 @@ class GroupSession:
 
     def _trigger_done(self, task: Task[None]) -> None:
         self._trigger_task = None
+        self.running_window = None
         if not task.cancelled() and (error := task.exception()) is not None:
             _log.error(
                 "group_trigger_failed",
