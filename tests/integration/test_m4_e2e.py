@@ -83,6 +83,15 @@ class MemoryReplayStore(MemoryStore, PgStore):
         self.dreams: list[DreamingAuditRecord] = []
         self.attributions: list[Any] = []
 
+    async def load_recent_messages_after_reset(self, bot_id, group_id, watermark=None, limit=40):
+        rows = await self.load_recent_messages(bot_id, group_id, limit)
+        return [
+            row for row in rows if watermark is None or row.created_at > watermark.covered_until_at
+        ]
+
+    async def resolve_reset_watermark(self, watermark):
+        return watermark
+
     async def load_scratchpad(self, bot_id, group_id):
         return list(self.scratch[bot_id, group_id])
 
@@ -391,7 +400,7 @@ class Models:
                         ("l4a", "离开当前纪元"),
                         ("l4c", "联想线索"),
                         ("l4b", "verdicts"),
-                        ("l4d", "长期记忆"),
+                        ("l4d", "把有证据"),
                     )
                     if text in first
                 ),
