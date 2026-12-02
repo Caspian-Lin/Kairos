@@ -5,6 +5,7 @@ import {
   FolderOpen,
   Network,
   GitBranch,
+  History,
   ScrollText,
   Server,
   SlidersHorizontal,
@@ -15,6 +16,7 @@ import { ContextPreviewView } from "./views/ContextPreviewView";
 import { ControlView } from "./views/ControlView";
 import { MemoryView } from "./views/MemoryView";
 import { LogsView } from "./views/LogsView";
+import { HistoryView } from "./views/HistoryView";
 import { TracesView } from "./views/TracesView";
 import { WorkspaceView } from "./views/WorkspaceView";
 
@@ -91,6 +93,7 @@ export function App() {
     { key: "logs", label: "实时日志", icon: <ScrollText size={15} /> },
     { key: "config", label: "Bot 配置", icon: <SlidersHorizontal size={15} /> },
     { key: "context", label: "Context 预览", icon: <Eye size={15} /> },
+    { key: "history", label: "群消息历史", icon: <History size={15} /> },
     { key: "memory", label: "记忆图谱", icon: <Network size={15} /> },
     { key: "workspace", label: "沙箱工作区", icon: <FolderOpen size={15} /> },
     { key: "control", label: "运行控制", icon: <Server size={15} /> },
@@ -228,6 +231,11 @@ export function App() {
           {!localLoginPending && view === "memory" && (
             <MemoryView api={api} authNonce={authNonce} selectedBot={selectedBot}
               onSelectBot={setSelectedBot} onError={handleError} />
+          )}
+
+          {!localLoginPending && view === "history" && (
+            <HistoryView api={api} authNonce={authNonce} selectedBot={selectedBot}
+              onSelectBot={setSelectedBot} />
           )}
 
           {!localLoginPending && view === "workspace" && (

@@ -260,7 +260,7 @@ async def test_context_preview_uses_the_active_profile_and_real_group_session(ad
             assert "核对格式 [REDACTED]" in zones["D2"]
             assert preview["has_session"] and "已有群消息" in zones["C"]
             assert preview["total_tokens"] > 0
-            assert {"system_rules", "persona", "context_summary"} <= {
+            assert {"system_rules", "persona"} == {
                 part["name"] for part in preview["system_sections"]
             }
             assert _TOKEN not in json.dumps(preview)

@@ -79,6 +79,8 @@ export function YamlFieldReference() {
             <dd>填写服务商模型 ID 和密钥引用。<code>openai_compatible</code> 还需填写 API 基础地址。</dd>
             <dt><code>thinking_level</code></dt>
             <dd>仅供 <code>gemini_generate_content</code> 使用。<code>minimal</code> 最少，<code>low</code> 低，<code>medium</code> 中，<code>high</code> 高。</dd>
+            <dt><code>stream</code></dt>
+            <dd>流式模型请求，可测量首段文本到达和生成耗时。Google AI Studio 默认开启，其他服务默认关闭。</dd>
           </dl>
         </section>
 

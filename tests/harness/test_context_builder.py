@@ -15,7 +15,6 @@ from kairos.models import (
     ContextSummary,
     GateAction,
     GateDecision,
-    GateReactionReceipt,
     MemoryNote,
     MemoryScratchpadItem,
     MessageImage,
@@ -166,10 +165,7 @@ def test_shared_stage_prefix_with_bot_tail_and_rotating_images(profile: BotProfi
     )
     gate = snapshot.build_messages(profile, stage="gate", is_reply_to_bot=True, now=NOW)
     decision = GateDecision(speak=True, reason="引用了 Bot")
-    receipt = GateReactionReceipt(round=1, status="sent", summary="已贴表情")
-    main = snapshot.build_messages(
-        profile, stage="main", gate_decision=decision, reactions=[receipt], now=NOW
-    )
+    main = snapshot.build_messages(profile, stage="main", gate_decision=decision, now=NOW)
 
     assert _wire_prefix(snapshot, gate) == _wire_prefix(snapshot, main)
     assert gate[-2].role == main[-2].role == "assistant"
@@ -182,7 +178,7 @@ def test_shared_stage_prefix_with_bot_tail_and_rotating_images(profile: BotProfi
     assert "is_reply_to_bot=true" in gate[-1].content
     assert "react_intents" in gate[-1].content
     assert "L1-b gate_reason：引用了 Bot" in main[-1].content
-    assert "已贴表情" in main[-1].content
+    assert "表情回执" not in main[-1].content
 
     view = ContextBuilder.inspect_context(
         profile, snapshot=snapshot, request_messages=main, gate_decision=decision

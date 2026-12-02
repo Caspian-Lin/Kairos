@@ -416,6 +416,7 @@ class ModelGate(PreparedGateHook):
         latest_msg: NormalizedMessage | None = None,
         tool_catalog: str = "",
         prepared_context: Sequence[ChatMessage] | None = None,
+        message_refs: dict[str, str] | None = None,
         session_id: str | None = None,
         tools: Sequence[ToolDefinition] = (),
     ) -> GateDecision:
@@ -427,6 +428,7 @@ class ModelGate(PreparedGateHook):
                 prepared_context,
                 session_id,
                 tools,
+                message_refs,
             )
 
         model_key = profile.gate_model_key
@@ -484,6 +486,7 @@ class ModelGate(PreparedGateHook):
         context: Sequence[ChatMessage],
         session_id: str | None,
         tools: Sequence[ToolDefinition],
+        message_refs: dict[str, str] | None,
     ) -> GateDecision:
         if not profile.gate.enabled:
             return GateDecision(speak=True, reason="gate_disabled")
@@ -515,18 +518,28 @@ class ModelGate(PreparedGateHook):
             except (ValueError, RecursionError):
                 error_type = "invalid_json"
             else:
-                allowed = {
-                    target
-                    for message in messages
-                    if not message.is_bot
-                    and message.bot_id == profile.bot_id
-                    and (latest is None or message.group_id == latest.group_id)
-                    for target in (message.msg_id, message.last_msg_id)
-                }
+                allowed = (
+                    {
+                        target
+                        for message in messages
+                        if not message.is_bot
+                        and message.bot_id == profile.bot_id
+                        and (latest is None or message.group_id == latest.group_id)
+                        for target in (message.msg_id, message.last_msg_id)
+                    }
+                    if message_refs is None
+                    else set()
+                )
+
+                def resolve(reference: str) -> str | None:
+                    if message_refs is not None:
+                        return message_refs.get(reference)
+                    return _target_id(reference, allowed)
+
                 intents = [
                     GateReactIntent(target_msg_id=target, mood=intent.mood)
                     for intent in plan.react_intents
-                    if (target := _target_id(intent.target_msg_id, allowed)) is not None
+                    if (target := resolve(intent.target_msg_id)) is not None
                 ]
                 decision = GateDecision(
                     speak=plan.speak,
@@ -555,6 +568,7 @@ class ModelGate(PreparedGateHook):
         catalog: Sequence[EmojiCatalogEntry],
         *,
         session_id: str | None = None,
+        message_refs: dict[str, str] | None = None,
     ) -> list[GateReactionChoice]:
         """Map the plan's approved messages to available emojis in a single call."""
         planned = [
@@ -565,13 +579,22 @@ class ModelGate(PreparedGateHook):
         entries = {(entry.emoji_id, entry.emoji_type): entry for entry in catalog}
         if not planned or not entries:
             return []
+        target_labels = (
+            {target: ref for ref, target in message_refs.items()}
+            if message_refs is not None
+            else {intent.target_msg_id: f"m{intent.target_msg_id}" for intent in planned}
+        )
+        planned = [intent for intent in planned if intent.target_msg_id in target_labels]
+        if not planned:
+            return []
+        example_target = target_labels[planned[0].target_msg_id]
         prompt = [
             ChatMessage(
                 role="system",
                 content=(
                     "你在 L1-c 为已批准的反应意图匹配 QQ 表情。"
                     "只使用候选表情的 emoji_id 与 emoji_type，保持原目标消息，每条意图最多匹配一次。"
-                    '输出 JSON，如 {"reactions":[{"target_msg_id":"m108",'
+                    '输出 JSON，如 {"reactions":[{"target_msg_id":"' + example_target + '",'
                     '"emoji_id":"76","emoji_type":"1"}]}。没有匹配时返回空数组。'
                 ),
             ),
@@ -580,7 +603,10 @@ class ModelGate(PreparedGateHook):
                 content=json.dumps(
                     {
                         "react_intents": [
-                            {"target_msg_id": f"m{intent.target_msg_id}", "mood": intent.mood}
+                            {
+                                "target_msg_id": target_labels[intent.target_msg_id],
+                                "mood": intent.mood,
+                            }
                             for intent in planned
                         ],
                         "candidate_emojis": [
@@ -611,7 +637,11 @@ class ModelGate(PreparedGateHook):
                 choices = []
                 seen = set()
                 for row in output.reactions:
-                    target = _target_id(row.target_msg_id, remaining)
+                    target = (
+                        message_refs.get(row.target_msg_id)
+                        if message_refs is not None
+                        else _target_id(row.target_msg_id, remaining)
+                    )
                     key = (row.emoji_id, row.emoji_type)
                     combo = (target, key)
                     entry = entries.get(key)

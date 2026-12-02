@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from kairos.models import ActionType, BotAction
 
 SILENT_ACTION = "<|act:silent|>"
-REACT_ACTION = re.compile(r"<\|act:react:m?(-?[0-9]+):([0-9]+)\|>")
+REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
 _MEMORY_ACTION = re.compile(r"<\|act:(think|note)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL)
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
@@ -82,7 +82,9 @@ def process_llm_output(
             return PostProcessResult(
                 content="",
                 action=BotAction(
-                    action=ActionType.REACT, target_msg_id=reaction[1], emoji_id=reaction[2]
+                    action=ActionType.REACT,
+                    target_msg_id=reaction[1].removeprefix("m"),
+                    emoji_id=reaction[2],
                 ),
             )
         if _INVALID_REACT_ACTION.fullmatch(text):

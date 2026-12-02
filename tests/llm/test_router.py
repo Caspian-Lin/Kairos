@@ -11,6 +11,7 @@ from hpack import Encoder
 from kairos.config import LLMAPIFormat, LLMModelConfig, LLMProvider
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError, LLMRouter, router
 from kairos.models import ChatMessage, ToolCall, ToolDefinition
+from kairos.telemetry.operations import capture_operations, set_operation_stage
 
 _API_KEY = "dummy-test-secret"
 _MESSAGES = [
@@ -303,7 +304,7 @@ async def test_gemini_preset_maps_history_and_excludes_thought_parts(
 ) -> None:
     def handle(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == (
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"
         )
         assert request.headers["x-goog-api-key"] == _API_KEY
         payload = json.loads(request.content)
@@ -344,6 +345,117 @@ async def test_gemini_preset_maps_history_and_excludes_thought_parts(
     result = await make_router(handle, {"chat": model}).chat_completion("chat", history)
     assert result.content == "在呢"
     assert (result.prompt_tokens, result.completion_tokens) == (9, 2)
+
+
+@pytest.mark.parametrize(
+    ("provider", "api_format", "prefix", "text_events", "suffix"),
+    [
+        (
+            "google_ai_studio",
+            "gemini_generate_content",
+            [{"candidates": [{"content": {"parts": [{"text": "思考", "thought": True}]}}]}],
+            [{"candidates": [{"content": {"parts": [{"text": value}]}}]} for value in ("收", "到")],
+            [
+                {
+                    "candidates": [{"finishReason": "STOP"}],
+                    "usageMetadata": {"candidatesTokenCount": 2},
+                }
+            ],
+        ),
+        (
+            "openai",
+            "openai_chat_completions",
+            [],
+            [{"choices": [{"delta": {"content": value}}]} for value in ("收", "到")],
+            [{"choices": [{"finish_reason": "stop"}]}, {"usage": {"completion_tokens": 2}}],
+        ),
+        (
+            "openai",
+            "openai_responses",
+            [],
+            [{"type": "response.output_text.delta", "delta": value} for value in ("收", "到")],
+            [
+                {
+                    "type": "response.completed",
+                    "response": {
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [{"type": "output_text", "text": "收到"}],
+                            }
+                        ],
+                        "usage": {"output_tokens": 2},
+                    },
+                }
+            ],
+        ),
+        (
+            "anthropic",
+            "anthropic_messages",
+            [
+                {"type": "message_start", "message": {"usage": {"input_tokens": 4}}},
+                {
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            ],
+            [
+                {
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": value},
+                }
+                for value in ("收", "到")
+            ],
+            [{"type": "message_delta", "usage": {"output_tokens": 2}}, {"type": "message_stop"}],
+        ),
+    ],
+)
+async def test_stream_tracks_first_and_last_visible_text_and_usage(
+    make_router: RouterFactory,
+    provider: LLMProvider,
+    api_format: LLMAPIFormat,
+    prefix: list[dict],
+    text_events: list[dict],
+    suffix: list[dict],
+) -> None:
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for event in prefix + text_events + suffix:
+                await asyncio.sleep(0.002)
+                yield ("data: " + json.dumps(event) + "\n\n").encode()
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if api_format == "gemini_generate_content":
+            assert request.url.path.endswith(":streamGenerateContent")
+            assert request.url.params["alt"] == "sse"
+        else:
+            assert json.loads(request.content)["stream"] is True
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+    config = LLMModelConfig(
+        provider=provider, api_format=api_format, model="test", api_key=_API_KEY, stream=True
+    )
+    client = make_router(handle, {"chat": config})
+    operations = []
+    with capture_operations(operations):
+        set_operation_stage("main_llm")
+        result = await client.chat_completion("chat", _MESSAGES)
+
+    assert result.content == "收到" and result.completion_tokens == 2
+    [operation] = operations
+    [attempt] = operation["attempts"]
+    marks = attempt["marks"]
+    assert attempt["text_chunks"] == 2
+    assert (
+        marks["request_dispatched"]
+        <= marks["response_headers"]
+        < marks["first_text"]
+        < marks["last_text"]
+        <= marks["response_complete"]
+    )
+    assert operation["stage"] == "main_llm" and operation["output"] == "收到"
 
 
 @pytest.mark.parametrize(

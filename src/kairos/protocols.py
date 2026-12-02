@@ -151,6 +151,17 @@ class MessageStore(Protocol):
 
 
 @runtime_checkable
+class GroupHistoryStore(Protocol):
+    async def list_history_groups(
+        self, bot_id: str, allowed_groups: Sequence[int], limit: int | None = None
+    ) -> list[int]: ...
+
+    async def load_group_history(
+        self, bot_id: str, group_id: int, *, before: int | None, limit: int
+    ) -> list[tuple[int, NormalizedMessage]]: ...
+
+
+@runtime_checkable
 class ResetHistoryStore(Protocol):
     async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary: ...
 

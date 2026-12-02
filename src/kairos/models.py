@@ -23,6 +23,7 @@ MAX_CHAT_IMAGES = 4
 class MessageImage:
     msg_id: str
     url: str = field(repr=False)
+    reference: str | None = None
 
 
 class MessageSegment(BaseModel):
@@ -63,6 +64,7 @@ class NormalizedMessage(BaseModel):
     is_peer_bot: bool
     created_at: datetime
     latest_at: datetime
+    event_kind: Literal["message", "reaction"] = "message"
     images: tuple[MessageImage, ...] = Field(default=(), exclude=True, repr=False)
 
     @property
@@ -230,7 +232,11 @@ class PipelineStep(BaseModel):
     stage: str
     status: Literal["ok", "skipped", "filtered", "error"]
     latency_ms: int = 0
+    offset_ms: int | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
+
+
+type PipelineEventType = Literal["message", "epoch", "reset", "l4a", "l4b", "l4c", "l4d", "note"]
 
 
 class PipelineTrace(BaseModel):
@@ -241,10 +247,12 @@ class PipelineTrace(BaseModel):
     sender_alias: str
     input_preview: str
     started_at: datetime
+    event_type: PipelineEventType = "message"
     total_latency_ms: int = 0
     outcome: str = ""
     steps: list[PipelineStep] = Field(default_factory=list)
     request_context: dict[str, Any] | None = None
+    operations: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ThreadSummary(BaseModel):

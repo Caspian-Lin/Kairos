@@ -8,6 +8,14 @@ import {
 } from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
 
+const emojiSources: Record<string, string> = {
+  built_in_qq: "内置 QQ 常用表情",
+  qface: "本地 QFace 索引",
+  napcat: "NapCat / QQNT 表情索引",
+  unicode: "内置 Unicode 表情",
+  observed: "群内 OneBot 表情通知",
+};
+
 interface StageDetailPanelProps {
   step: PipelineStep;
   api: ApiClient;
@@ -162,9 +170,31 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
 
       case "L1c_reaction": {
         const reactions = asRecords(d.reactions);
+        const candidates = asRecords(d.candidate_emojis);
         if (step.status === "skipped") return <div className="note">本轮未触发表情反馈。</div>;
         if (reactions.length === 0) return <div className="note">暂无表情反馈结果。</div>;
         return (
+          <>
+          {candidates.length > 0 && (
+            <details className="section-box">
+              <summary>候选表情与来源 ({candidates.length})</summary>
+              <div className="table-wrap reaction-candidates" tabIndex={0} aria-label="候选表情与来源">
+                <table>
+                  <thead><tr><th>表情</th><th>ID / 类型</th><th>情绪</th><th>来源</th></tr></thead>
+                  <tbody>
+                    {candidates.map((item) => (
+                      <tr key={`${item.emoji_id}-${item.emoji_type}`}>
+                        <td>{asString(item.name)}</td>
+                        <td className="mono">{asString(item.emoji_id)} / {asString(item.emoji_type)}</td>
+                        <td>{asString(item.mood)}</td>
+                        <td>{emojiSources[asString(item.source)] ?? asString(item.source)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
           <div className="table-wrap panel" tabIndex={0} aria-label="批量表情派发结果">
             <table>
               <caption>批量表情派发结果{d.model_slot ? ` · 模型槽 ${String(d.model_slot)}` : ""}</caption>
@@ -198,6 +228,7 @@ export function StageDetailPanel({ step, api, botId }: StageDetailPanelProps) {
               </tbody>
             </table>
           </div>
+          </>
         );
       }
 

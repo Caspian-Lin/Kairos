@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pause, Play, RefreshCw } from "lucide-react";
+import { Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
+import { OperationDetails, operationStageName } from "../components/OperationDetails";
 import { StageDetailPanel } from "../components/StageDetailPanel";
 import type { PipelineStep, PipelineTrace, StatusPayload } from "../types";
-import { OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
+import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
 
 interface TracesViewProps {
   api: ApiClient;
@@ -29,6 +30,11 @@ const OUTCOME_OPTIONS = [
   "DROP_STALE",
   "FILTERED",
   "ERROR",
+  "COMPACTED",
+  "COMPACTION_SKIPPED",
+  "BACKGROUND_COMPLETED",
+  "BACKGROUND_SKIPPED",
+  "CONTEXT_RESET",
 ];
 
 function pickDefaultStage(trace: PipelineTrace): string {
@@ -37,7 +43,7 @@ function pickDefaultStage(trace: PipelineTrace): string {
   const filteredStep = trace.steps.find((s) => s.status === "filtered");
   if (filteredStep) return filteredStep.stage;
   for (let i = trace.steps.length - 1; i >= 0; i--) {
-    if (trace.steps[i].status !== "skipped") return trace.steps[i].stage;
+    if (trace.steps[i].status !== "skipped" && trace.steps[i].stage !== "archive") return trace.steps[i].stage;
   }
   return trace.steps[0]?.stage ?? "L0_ingest";
 }
@@ -53,6 +59,8 @@ export function TracesView({
   const [botFilter, setBotFilter] = useState(initialBotFilter);
   const [groupFilter, setGroupFilter] = useState("");
   const [outcomeFilter, setOutcomeFilter] = useState("");
+  const [eventFilter, setEventFilter] = useState("");
+  const [focused, setFocused] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [paused, setPaused] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
@@ -109,8 +117,9 @@ export function TracesView({
     if (botFilter) p.set("bot_id", botFilter);
     if (groupFilter) p.set("group_id", groupFilter);
     if (outcomeFilter) p.set("outcome", outcomeFilter);
+    if (eventFilter) p.set("event_type", eventFilter);
     return p;
-  }, [botFilter, groupFilter, outcomeFilter]);
+  }, [botFilter, groupFilter, outcomeFilter, eventFilter]);
 
   const loadDetail = useCallback(
     async (traceId: string, signal?: AbortSignal) => {
@@ -191,6 +200,7 @@ export function TracesView({
         t.input_preview.toLowerCase().includes(q) ||
         t.sender_alias.toLowerCase().includes(q) ||
         t.msg_id.toLowerCase().includes(q) ||
+      (EVENT_LABELS[t.event_type ?? "message"] ?? "").includes(q) ||
         t.outcome.toLowerCase().includes(q)
     );
   }, [items, detail, pinnedId, searchText]);
@@ -209,13 +219,16 @@ export function TracesView({
     setPinnedId("");
     setSelectedId(null);
   };
+  const operations = detail?.operations ?? [];
+  const stagesWithOperations = [...new Set(operations.map((operation) => operation.stage))];
+  const activeOperations = operations.filter((operation) => operation.stage === activeStep?.stage);
+  const special = detail?.event_type !== undefined && detail.event_type !== "message";
 
   return (
     <section>
       <div className="view-header">
         <div>
           <h1>消息决策流水线</h1>
-          <p>选择一条消息，查看执行分支和各阶段耗时。</p>
         </div>
         <div className="actions-row">
           <button type="button" onClick={() => setPaused((p) => !p)}>
@@ -225,6 +238,10 @@ export function TracesView({
           <button type="button" onClick={() => setReloadTick((t) => t + 1)}>
             <RefreshCw size={14} />
             刷新
+          </button>
+          <button type="button" aria-pressed={focused} onClick={() => setFocused((value) => !value)}>
+            {focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+            {focused ? "显示记录列表" : "专注详情"}
           </button>
         </div>
       </div>
@@ -252,6 +269,16 @@ export function TracesView({
           </select>
         </label>
         <label className="field">
+          <span>事件</span>
+          <select aria-label="事件类型" value={eventFilter} onChange={(e) => {
+            setEventFilter(e.target.value);
+            clearSelection();
+          }}>
+            <option value="">全部事件</option>
+            {Object.entries(EVENT_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+          </select>
+        </label>
+        <label className="field">
           <span>最终结果</span>
           <select value={outcomeFilter} onChange={(e) => {
             setOutcomeFilter(e.target.value);
@@ -275,11 +302,11 @@ export function TracesView({
         </label>
       </div>
 
-      <div className="trace-layout">
-        <div className="panel trace-list" aria-label="流水线执行记录">
+      <div className="trace-layout" data-focused={focused}>
+        {!focused && <div className="panel trace-list" aria-label="流水线执行记录">
           {visibleItems.length === 0 ? (
             <div className="empty-state">
-              {botFilter || groupFilter || outcomeFilter || searchText
+              {botFilter || groupFilter || outcomeFilter || eventFilter || searchText
                 ? "当前筛选没有匹配记录。"
                 : "暂无执行记录。收到群消息后会在此显示。"}
             </div>
@@ -289,6 +316,7 @@ export function TracesView({
                 key={item.trace_id}
                 type="button"
                 className="trace-item"
+                data-special={item.event_type !== undefined && item.event_type !== "message"}
                 aria-pressed={item.trace_id === selectedId}
                 onClick={() => {
                   if (item.trace_id !== pinnedId) setPinnedId("");
@@ -297,19 +325,20 @@ export function TracesView({
               >
                 <div className="trace-item-head">
                   <span className="trace-item-id mono">
-                    m{item.msg_id} · Bot {item.bot_id}
+                    {item.event_type && item.event_type !== "message"
+                      ? EVENT_LABELS[item.event_type] ?? item.event_type : `消息 ${item.msg_id}`}
                   </span>
                   <span className={`badge ${item.outcome}`}>
                     {OUTCOME_LABELS[item.outcome] ?? item.outcome}
                   </span>
                 </div>
                 <div className="trace-item-preview" title={item.input_preview}>
-                  <strong>{item.sender_alias}：</strong>
+                  {item.sender_alias && <strong>{item.sender_alias}：</strong>}
                   {item.input_preview || "（空内容）"}
                 </div>
                 <div className="trace-item-meta">
                   <span className="mono">
-                    {formatTime(item.started_at)} · 群 {exactGroupId(item) ?? "—"} ·{" "}
+                    {formatTime(item.started_at)} · {exactGroupId(item) ? `群 ${exactGroupId(item)}` : `Bot ${item.bot_id}`} ·{" "}
                     {formatMs(item.total_latency_ms)}
                   </span>
                   <span className="mini-dots" title="各阶段执行状态">
@@ -326,7 +355,7 @@ export function TracesView({
               </button>
             ))
           )}
-        </div>
+        </div>}
 
         <div className="trace-detail-stack">
           <div className="panel">
@@ -336,17 +365,17 @@ export function TracesView({
                   <div>
                     <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
                       <strong className="mono" style={{ fontSize: "1.02rem" }}>
-                        消息 m{detail.msg_id}
+                        {special ? EVENT_LABELS[detail.event_type ?? ""] ?? detail.event_type : `消息 ${detail.msg_id}`}
                       </strong>
-                      <span className={`badge ${detail.outcome}`}>
-                        {OUTCOME_LABELS[detail.outcome] ?? detail.outcome} ({detail.outcome})
-                      </span>
+                      <span className={`badge ${detail.outcome}`}>{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}</span>
                       <span className="badge mono">总耗时 {formatMs(detail.total_latency_ms)}</span>
                     </div>
                     <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)", marginTop: 3 }}>
-                      Bot <span className="mono">{detail.bot_id}</span> · 群{" "}
-                      <span className="mono">{exactGroupId(detail) ?? "—"}</span> · 发言人{" "}
-                      <strong>{detail.sender_alias}</strong> ·{" "}
+                      Bot <span className="mono">{detail.bot_id}</span>
+                      {exactGroupId(detail) && <span className="mono"> · 群 {exactGroupId(detail)}</span>}
+                      {detail.sender_alias && <strong> · {detail.sender_alias}</strong>}
+                      {special && detail.msg_id && <span className="mono"> · 来源消息 {detail.msg_id}</span>}
+                      {" · "}
                       <span className="mono">{formatTime(detail.started_at)}</span>
                     </div>
                   </div>
@@ -354,7 +383,7 @@ export function TracesView({
 
                 <div className="trace-input-quote">
                   <span style={{ color: "var(--ink-muted)", fontSize: "0.78rem", marginRight: 6 }}>
-                    触发输入
+                    {special ? "触发事件" : "触发输入"}
                   </span>
                   {detail.input_preview || "（空内容）"}
                 </div>
@@ -373,14 +402,23 @@ export function TracesView({
 
           {detail && (
             <>
-              {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
-
-              {detail.request_context ? (
-                <ContextInspector context={detail.request_context} title="本轮主模型请求" />
-              ) : (
-                <div className="panel panel-pad" style={{ color: "var(--ink-secondary)", fontSize: "0.86rem" }}>
-                  本轮没有主模型 Context（{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}）。
+              {stagesWithOperations.length > 0 && (
+                <div className="panel operation-nav">
+                  <strong>请求与写入</strong>
+                  {stagesWithOperations.map((stage) => (
+                    <button key={stage} type="button" aria-pressed={activeStep?.stage === stage}
+                      onClick={() => setSelectedStage(stage)}>
+                      {operationStageName(stage)}
+                    </button>
+                  ))}
                 </div>
+              )}
+              {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
+              {activeOperations.length > 0 && (
+                <OperationDetails key={activeStep?.stage} operations={activeOperations} mainContext={detail.request_context} />
+              )}
+              {detail.request_context && !activeOperations.some((operation) => operation.stage === "main_llm") && (
+                <ContextInspector context={detail.request_context} title="本轮主模型请求" />
               )}
             </>
           )}

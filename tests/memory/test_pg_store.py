@@ -441,7 +441,7 @@ async def test_save_message_uses_parameterized_idempotent_insert(
     await store.save_message(message)
 
     query, *params = pool.execute.await_args.args
-    assert "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)" in query
+    assert "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)" in query
     assert "ON CONFLICT (bot_id, group_id, msg_id) DO NOTHING" in query
     assert message.content not in query
     assert params == [
@@ -454,6 +454,7 @@ async def test_save_message_uses_parameterized_idempotent_insert(
         message.reply_to_msg_id,
         message.is_bot,
         message.created_at,
+        message.event_kind,
     ]
 
 

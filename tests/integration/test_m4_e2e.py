@@ -83,6 +83,16 @@ class MemoryReplayStore(MemoryStore, PgStore):
         self.dreams: list[DreamingAuditRecord] = []
         self.attributions: list[Any] = []
 
+    async def list_history_groups(self, bot_id, allowed_groups, limit=None):
+        groups = sorted(
+            {
+                group_id
+                for owner, group_id, _ in self.messages
+                if owner == bot_id and (not allowed_groups or group_id in allowed_groups)
+            }
+        )
+        return groups[:limit]
+
     async def load_recent_messages_after_reset(self, bot_id, group_id, watermark=None, limit=40):
         rows = await self.load_recent_messages(bot_id, group_id, limit)
         return [
@@ -360,7 +370,7 @@ def _plan(speak=True, reactions=(), reason="测试判定"):
         {
             "speak": speak,
             "react_intents": [
-                {"target_msg_id": f"m{target}", "mood": mood} for target, mood in reactions
+                {"target_msg_id": f"#{target}", "mood": mood} for target, mood in reactions
             ],
             "reason": reason,
         },
@@ -372,7 +382,7 @@ def _choices(*targets, emoji="76"):
     return json.dumps(
         {
             "reactions": [
-                {"target_msg_id": f"m{target}", "emoji_id": emoji, "emoji_type": "1"}
+                {"target_msg_id": f"#{target}", "emoji_id": emoji, "emoji_type": "1"}
                 for target in targets
             ]
         }
@@ -465,7 +475,7 @@ class Replay:
             lambda: next(
                 (
                     trace
-                    for trace in self.traces.list_recent(bot_id=self.bot_id)
+                    for trace in self.traces.list_recent(bot_id=self.bot_id, event_type="message")
                     if trace.msg_id == str(msg_id) and (outcome is None or trace.outcome == outcome)
                 ),
                 None,
@@ -629,8 +639,8 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         await case.peer.message(10, "安雅，请先回复这一条。")
         first = await case.peer.next_send()
         await case.trace(10)
-        case.models.plan("gate", _plan(True, [(10, "赞"), (11, "赞")], "引用了刚才的话"))
-        case.models.plan("reaction", _choices(10, 11))
+        case.models.plan("gate", _plan(True, [(1, "赞"), (3, "赞")], "引用了刚才的话"))
+        case.models.plan("reaction", _choices(1, 3))
         await case.peer.message(11, f"[CQ:reply,id={first.msg_id}]再说说这个。")
         assert [
             str((await case.peer.next_reaction())["params"]["message_id"]) for _ in range(2)
@@ -643,16 +653,59 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         _, gate = case.models.requests[1]
         _, chat = case.models.requests[3]
         assert "is_reply_to_bot=true" in _model_text(gate)
-        assert "L1-c 表情回执" in _model_text(chat)
+        assert all(
+            turn["role"] == "assistant" and "[贴表情：" in turn["content"]
+            for turn in chat["messages"][-3:-1]
+        )
         assert "引用了刚才的话" in _model_text(chat)
-        assert gate["messages"][:-1] == chat["messages"][:-1]
+        assert gate["messages"][:-1] == chat["messages"][:-3]
         gate_tail = gate["messages"][-1]["content"]
         chat_tail = chat["messages"][-1]["content"]
-        assert "</working_memory>" in gate_tail and "</working_memory>" in chat_tail
-        assert (
-            gate_tail.partition("</working_memory>")[0].encode()
-            == chat_tail.partition("</working_memory>")[0].encode()
-        )
+        assert "<working_memory>" not in gate_tail and "<working_memory>" not in chat_tail
+        assert "回复 #2" in _model_text(gate)
+        assert "[m10]" not in _model_text(chat)
+
+
+@pytest.mark.parametrize("replay_store", [pytest.param("pg", marks=pytest.mark.pg)], indirect=True)
+async def test_postgres_history_paginates_receipts_and_warms_a_cold_context(replay_store):
+    bot_id, store = replay_store
+    async with _replay(bot_id, store) as case:
+        case.models.plan("gate", _plan(False, [(1, "赞")]))
+        case.models.plan("reaction", _choices(1))
+        await case.peer.message(-1779156606, "这一条保存给下次启动。")
+        assert (await case.peer.next_reaction())["params"]["message_id"] == "-1779156606"
+        await case.trace(-1779156606, "GATE_REACT")
+        await case.peer.message(90, "另一个群的独立记录", group_id=_GROUP_B)
+        await case.trace(90, "GATE_SILENT")
+
+    async with _replay(bot_id, store) as cold:
+        cold.runtime.start_background()
+        await _eventually(lambda: cold.runtime.sessions.get(_GROUP_A))
+        assert cold.models.requests == []
+        assert (await cold.api("/history/groups"))["group_ids"] == [str(_GROUP_A), str(_GROUP_B)]
+        path = f"/groups/{_GROUP_A}"
+        latest = await cold.api(f"{path}/history?limit=1")
+        [receipt] = latest["messages"]
+        assert receipt["event_kind"] == "reaction" and receipt["is_bot"]
+        assert receipt["reply_to_msg_id"] == "-1779156606" and latest["next_before"]
+        page = await cold.api(f"{path}/history?before={latest['next_before']}")
+        assert [row["msg_id"] for row in page["messages"]] == ["-1779156606"]
+        assert page["next_before"] is None
+        assert len((await cold.api(f"/groups/{_GROUP_B}/history"))["messages"]) == 1
+        async with cold.http.get(
+            f"http://127.0.0.1:{cold.admin.port}/api/bots/{bot_id}/groups/999/history",
+            headers={"Authorization": f"Bearer {_TOKEN}"},
+        ) as denied:
+            assert denied.status == 404
+        preview = await cold.api(f"{path}/context")
+        assert preview["has_session"]
+        history = [turn for turn in preview["turns"] if not turn.get("stage_tail")]
+        assert [turn["role"] for turn in history] == ["user", "assistant"]
+        assert "回复 #1" in history[1]["content"] and "1779156606" not in str(history)
+        await cold.runtime.manual_reset_group_context(_GROUP_A)
+        reset = await cold.api(f"{path}/context")
+        assert not any(turn["role"] == "assistant" for turn in reset["turns"])
+        assert len((await cold.api(f"{path}/history"))["messages"]) == 2
 
 
 async def test_gate_silence_writes_audit_trace_and_log_but_no_m0_action(replay_store):
@@ -697,8 +750,8 @@ async def test_passive_emoji_discovery_then_two_failures_cool_down(replay_store)
         )
         case.peer.reject_reactions = True
         for msg_id in (10, 11):
-            case.models.plan("gate", _plan(False, [(msg_id, "回应")]))
-            case.models.plan("reaction", _choices(msg_id, emoji="444"))
+            case.models.plan("gate", _plan(False, [(msg_id - 9, "回应")]))
+            case.models.plan("reaction", _choices(msg_id - 9, emoji="444"))
             await case.peer.message(msg_id, f"请测试反馈候选编号 {msg_id}。")
             assert (await case.peer.next_reaction())["params"]["emoji_id"] == "444"
             await case.trace(msg_id)
@@ -710,8 +763,8 @@ async def test_passive_emoji_discovery_then_two_failures_cool_down(replay_store)
         )
         cooled = next(entry for entry in entries if entry.emoji_id == "444")
         assert cooled.cooldown_until > datetime.now(UTC) + timedelta(days=6)
-        case.models.plan("gate", _plan(False, [(12, "回应")]))
-        case.models.plan("reaction", _choices(12, emoji="444"))
+        case.models.plan("gate", _plan(False, [(3, "回应")]))
+        case.models.plan("reaction", _choices(3, emoji="444"))
         await case.peer.message(12, "进入冷却后的反馈。")
         await case.trace(12)
         assert "444" not in _model_text(case.models.requests[-1][1])
@@ -800,6 +853,10 @@ async def test_memory_tail_extraction_attribution_and_dreaming(replay_store):
         await worker.evaluate_attributions(
             case.runtime.profile, at=datetime.now(UTC) + timedelta(seconds=91)
         )
+        attribution_trace = next(
+            trace for trace in case.traces.list_recent(event_type="l4b") if trace.operations
+        )
+        assert attribution_trace.operations[0]["stage"] == "memory_model"
         nodes, _ = await store.load_memory_tree(bot_id, "group", _GROUP_A)
         assert next(node for node in nodes if node.id == contradicted.id).status == "superseded"
         for msg_id in (14, 15, 16):
@@ -818,6 +875,14 @@ async def test_memory_tail_extraction_attribution_and_dreaming(replay_store):
         await case.runtime.run_dreaming_due(at - timedelta(minutes=1))
         assert not await store.load_dreaming_logs(bot_id, local_date=at.date())
         await case.runtime.run_dreaming_due(at)
+        [dreaming_trace] = case.traces.list_recent(event_type="l4d")
+        assert dreaming_trace.group_id == 0
+        assert [step.stage for step in dreaming_trace.steps] == [
+            "dreaming_scan",
+            "dreaming_plan",
+            "dreaming_commit",
+        ]
+        assert any(trace.operations for trace in case.traces.list_recent(event_type="l4a"))
         audit = await store.load_dreaming_logs(bot_id, local_date=at.date())
         assert len(audit) == 1
         assert any(change["action"] == "skip_recalled" for change in audit[0].changes)
@@ -872,6 +937,8 @@ async def test_think_and_note_actions_feed_later_turns(replay_store):
         assert "构图很均衡" in str((await case.peer.next_send()).segments)
         gate = [body for role, body in case.models.requests if role == "gate"][-1]
         assert "[图片]" in _model_text(gate) and "等U1发图帮看构图" in _model_text(gate)
+        assert case.traces.list_recent(event_type="note")
+        assert len(case.traces.list_recent(event_type="l4c")) == 2
 
 
 async def test_cross_group_identity_uses_current_alias_and_hides_group_node(replay_store):
