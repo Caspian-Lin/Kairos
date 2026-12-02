@@ -1,5 +1,5 @@
 import type { ModelAttempt, OperationTiming, PipelineOperation, PipelineStep, RequestContext } from "../types";
-import { formatMs, OUTCOME_LABELS, prettyJson, reasonLabel } from "../utils";
+import { formatMs, MODEL_TIMEOUT_LABELS, OUTCOME_LABELS, prettyJson, reasonLabel } from "../utils";
 import { ContextInspector } from "./ContextInspector";
 
 const operationNames: Record<string, string> = {
@@ -152,7 +152,12 @@ function isGroupSend(operation: PipelineOperation): boolean {
 }
 
 function httpLabel(attempt: ModelAttempt, index: number): string {
-  return `HTTP 请求 ${index + 1}${attempt.http_status ? ` · ${attempt.http_status}` : ""}`;
+  return [
+    `HTTP 请求 ${index + 1}`,
+    attempt.http_status,
+    MODEL_TIMEOUT_LABELS[attempt.error_type ?? ""],
+    attempt.retry_scheduled && "已安排重试",
+  ].filter(Boolean).join(" · ");
 }
 
 export function OperationTimings({ step, operations }: { step: PipelineStep; operations: PipelineOperation[] }) {
@@ -168,11 +173,18 @@ export function OperationTimings({ step, operations }: { step: PipelineStep; ope
       <summary><span>耗时明细</span><span className="tabular">总耗时 {formatMs(step.latency_ms)}</span></summary>
       <div className="stage-timing-body">
         <div className="group-send-receipt tabular">
-          <span>开始偏移 +{formatMs(step.offset_ms)}</span>
+          {step.offset_ms != null && <span>开始偏移 +{formatMs(step.offset_ms)}</span>}
           {extra.map(([label, value]) => typeof value === "number" && (
             <span key={label}>{label} {ms(value)}</span>
           ))}
         </div>
+        {step.stage === "L1b_model_gate" && step.detail?.first_text_timeout_seconds != null && (
+          <div className="group-send-receipt tabular">
+            <span>响应头上限 {String(step.detail.timeout_seconds)} 秒</span>
+            <span>额外重试 {String(step.detail.response_headers_retries)} 次</span>
+            <span>首段文本上限 {String(step.detail.first_text_timeout_seconds)} 秒</span>
+          </div>
+        )}
         {operations.map((operation, index) => {
           const groupSend = isGroupSend(operation);
           return (
@@ -197,13 +209,13 @@ function timeoutLocation(operation: PipelineOperation): string {
   const attempt = operation.attempts?.at(-1);
   const marks = attempt?.marks ?? {};
   if (marks.response_headers != null) {
-    return marks.first_text == null && attempt?.streaming
-      ? "已收到 HTTP 响应头，等待首段模型文本时超时。"
-      : "已收到 HTTP 响应头，读取响应期间超时。";
+    if (marks.first_text != null) return "已收到首段模型文本，等待响应结束时超时。";
+    return attempt?.streaming ? "已收到 HTTP 响应头，等待首段模型文本时超时。"
+      : "已收到 HTTP 响应头，整包响应未在时限内读完。";
   }
   if (marks.request_sent != null) {
     const waited = marks.finished - marks.request_sent;
-    return `请求已发出${Number.isFinite(waited) ? `，等待响应头 ${ms(waited)}` : ""}，超过门控时限仍未收到响应头。`;
+    return `请求已发出，等待响应头${Number.isFinite(waited) ? ` ${ms(waited)}` : ""}后超时。`;
   }
   if (marks.tls_started != null && marks.tls_ready == null) return "在 TLS 握手阶段超时。";
   if (marks.tcp_connect_started != null && marks.tcp_connected == null) return "在 TCP 连接阶段超时。";
@@ -219,22 +231,31 @@ function ModelJson({ operation, context }: { operation: PipelineOperation; conte
       {attempts.map((attempt, index) => {
         const hasWireOutput = attempt?.response_json !== undefined || Array.isArray(attempt?.response_events);
         const localInput = context ? { messages: context.turns, tools: context.attached_tools, options: operation.request_options } : null;
-        return (
+        const input = attempt?.request_json !== undefined
+          ? <><span>实际 HTTP 请求体</span><pre className="code-block">{prettyJson(attempt.request_json)}</pre></>
+          : localInput && <><span>本地请求快照</span><pre className="code-block">{prettyJson(localInput)}</pre></>;
+        const output = hasWireOutput ? <>
+          <span>{attempt?.response_events ? "响应 JSON 事件" : "实际 HTTP 响应体"}{attempt?.response_events_truncated ? " · 已截断" : ""}</span>
+          <pre className="code-block">{prettyJson(attempt?.response_events ?? attempt?.response_json)}</pre>
+        </> : index === attempts.length - 1 && typeof operation.output === "string" ? <>
+          <span>本地输出快照</span>
+          <pre className="code-block">{prettyJson({ content: operation.output, tool_calls: operation.tool_calls })}</pre>
+        </> : <span>{attempt?.http_status ? "未记录响应体 JSON。" : "未收到 HTTP 响应。"}</span>;
+        const failed = (attempt?.status ?? operation.status) !== "ok";
+        const exchange = (
           <div className="operation-json-attempt" key={index}>
-            {attempts.length > 1 && attempt && <strong>{httpLabel(attempt, index)}</strong>}
-            {attempt?.request_json !== undefined
-              ? <><span>实际 HTTP 请求体</span><pre className="code-block">{prettyJson(attempt.request_json)}</pre></>
-              : localInput && <><span>本地请求快照</span><pre className="code-block">{prettyJson(localInput)}</pre></>}
-            {hasWireOutput ? <>
-              <span>{attempt?.response_events ? "响应 JSON 事件" : "实际 HTTP 响应体"}{attempt?.response_events_truncated ? " · 已截断" : ""}</span>
-              <pre className="code-block">{prettyJson(attempt?.response_events ?? attempt?.response_json)}</pre>
-            </> : index === attempts.length - 1 && typeof operation.output === "string" ? <>
-              <span>本地输出快照</span>
-              <pre className="code-block">{prettyJson({ content: operation.output, tool_calls: operation.tool_calls })}</pre>
-            </> : <span>{attempt?.http_status ? "未记录响应体 JSON。" : "未收到 HTTP 响应。"}</span>}
+            {attempt?.exception_type && <span className="mono">{attempt.exception_type}</span>}
+            {attempt?.error_detail && <pre className="code-block" aria-label="原始报错">{attempt.error_detail}</pre>}
             {attempt?.error && <span>{attempt.error}</span>}
+            {failed ? <>{output}{input}</> : <>{input}{output}</>}
           </div>
         );
+        return attempts.length > 1 && attempt
+          ? <details className="operation-attempt" key={index} open={index === attempts.length - 1}>
+              <summary>{httpLabel(attempt, index)}</summary>
+              {exchange}
+            </details>
+          : exchange;
       })}
     </details>
   );
@@ -288,7 +309,11 @@ export function OperationDetails({ operations, mainContext, step }: OperationDet
         }
         const isInitialMain = operation === mainCalls[0] && mainCalls.length === 1;
         const context = isInitialMain && mainContext ? mainContext : operation.request_context;
-        const timedOut = step.detail?.error_type === "timeout" && operation.status === "cancelled";
+        const timedOut = !!MODEL_TIMEOUT_LABELS[operation.error_type ?? ""]
+          || (step.detail?.error_type === "timeout" && operation.status === "cancelled");
+        const stageError = step.detail?.error_detail;
+        const errorAlreadyShown = !!stageError && (stageError === operation.error_detail
+          || stageError === `${operation.error_type}: ${operation.error_detail}`);
         const status = operation.write_result === "duplicate" ? "已存在，跳过写入"
           : timedOut ? "超时" : statusLabels[operation.status] ?? operation.status;
         return (
@@ -298,7 +323,10 @@ export function OperationDetails({ operations, mainContext, step }: OperationDet
               {operation.model && operation.model !== operation.name && <span className="operation-model">{operation.model}</span>}
               <span className={`badge ${timedOut ? "error" : operation.status}`}>{status}</span>
             </summary>
-            {operation.error_type && <p className="stage-status-note">{operation.error_type}</p>}
+            {operation.error_type && !timedOut && !errorAlreadyShown && <p className="stage-status-note">{operation.error_type}</p>}
+            {operation.error_detail && !errorAlreadyShown && (
+              <pre className="code-block stage-error-detail" aria-label="原始报错">{operation.error_detail}</pre>
+            )}
             {timedOut && <p className="operation-timeout">{timeoutLocation(operation)}</p>}
             {operation.kind === "postgres" && <ArchiveRecord operation={operation} />}
             {operation.kind === "llm" && (

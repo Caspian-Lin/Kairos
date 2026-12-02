@@ -194,9 +194,10 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
             <div className="kv-grid">
               <Kv label="最终门控动作" value={gateActionLabel(d.action)} />
               <Kv label="门控模型槽" value={asString(d.model_slot) || "—"} mono />
-              {typeof d.timeout_seconds === "number" && <Kv label="单次门控时限" value={`${d.timeout_seconds} 秒`} />}
+              {typeof d.timeout_seconds === "number" && d.first_text_timeout_seconds == null &&
+                <Kv label="单次门控时限" value={`${d.timeout_seconds} 秒`} />}
               <Kv label="判断理由" value={reasonLabel(d.reason)} />
-              {typeof d.speak === "boolean" && <Kv label="生成回复" value={d.speak ? "是" : "否"} />}
+              {typeof d.speak === "boolean" && !d.error_type && <Kv label="生成回复" value={d.speak ? "是" : "否"} />}
             </div>
             {intents.length > 0 && (
               <ul className="check-list" aria-label="表情意图">
@@ -668,7 +669,11 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
       </div>
       <div className="stage-detail-body">
         {(step.status === "error" || (step.stage === "L1b_model_gate" && !!d.error_type)) &&
-          <div className="stage-warning" role="alert">{stepErrorSummary(step)}</div>}
+          <div className="stage-warning" role="alert">
+            {stepErrorSummary(step)}
+            {typeof d.error_detail === "string" && d.error_detail &&
+              <pre className="code-block stage-error-detail" aria-label="原始报错">{d.error_detail}</pre>}
+          </div>}
         {showRaw ? (
           <pre className="code-block">{prettyJson(step)}</pre>
         ) : (

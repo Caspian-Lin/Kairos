@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, cast
 from aiohttp import web
 
 from kairos.admin.config_editor import MAX_YAML_BYTES, ConfigConflict, YamlConfigFile
-from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
+from kairos.config import (
+    GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
+    AdminUIConfig,
+    ConfigError,
+    ConfigSyntaxError,
+)
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
 from kairos.memory.provider import memory_path_costs
 from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
@@ -419,6 +424,8 @@ class AdminServer:
                 "decision_prompt": profile.gate.decision_prompt,
                 "recent_messages_limit": profile.gate.recent_messages_limit,
                 "timeout_seconds": profile.gate.timeout_seconds,
+                "response_headers_retries": profile.gate.response_headers_retries,
+                "first_text_timeout_seconds": GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
                 "fail_open": profile.gate.fail_open,
                 "pass_reason_to_main": profile.gate.pass_reason_to_main,
             },

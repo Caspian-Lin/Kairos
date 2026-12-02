@@ -1,7 +1,7 @@
 """Reassemble provider SSE deltas into the existing completion response shape."""
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -50,6 +50,7 @@ async def read_completion_stream(
     operation: Operation | None,
     *,
     secret: str,
+    on_first_token: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     content: list[str] = []
     blocks: dict[int, dict[str, Any]] = {}
@@ -128,6 +129,8 @@ async def read_completion_stream(
                     case "message_stop":
                         complete = True
         if isinstance(chunk, str) and chunk:
+            if not text_events and on_first_token:
+                on_first_token()
             content.append(chunk)
             if operation:
                 if not text_events:

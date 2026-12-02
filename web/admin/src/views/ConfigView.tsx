@@ -212,8 +212,15 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               <dt>L1-b 模型门控</dt>
               <dd>普通群消息进入门控</dd>
               <dt>门控窗口</dt>
-              <dd>最近 {config.gate.recent_messages_limit} 条 · {config.gate.timeout_seconds} 秒超时</dd>
-              <dt>门控失败策略</dt>
+              <dd>最近 {config.gate.recent_messages_limit} 条</dd>
+              <dt>等待 HTTP 响应头</dt>
+              <dd>{config.gate.timeout_seconds} 秒{config.gate.response_headers_retries != null &&
+                ` · 超时重试 ${config.gate.response_headers_retries} 次`}</dd>
+              {config.gate.first_text_timeout_seconds != null && <>
+                <dt>首段模型文本上限</dt>
+                <dd>{config.gate.first_text_timeout_seconds} 秒 · 超时沉默</dd>
+              </>}
+              <dt>其他门控错误</dt>
               <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
               {config.gate.decision_prompt && (
                 <>
