@@ -523,8 +523,9 @@ class BotRuntime:
         jitter = 0.0
         while True:
             local = datetime.now(zone)
-            if day != local.date():
-                day, jitter = local.date(), uniform(0, 60)
+            today = local.date()
+            if day != today:
+                day, jitter = today, uniform(0, 60)
             try:
                 await self.run_dreaming_due(local, jitter_seconds=jitter)
             except Exception as exc:  # noqa: BLE001 - Retry maintenance without disrupting replies.
@@ -535,9 +536,9 @@ class BotRuntime:
                 )
                 await asyncio.sleep(60)
                 continue
-            next_day = day + timedelta(days=1) if self._dreaming_day == day else day
+            next_day = today + timedelta(days=1) if self._dreaming_day == today else today
             target = datetime.combine(next_day, time(self.profile.memory.dreaming_hour_local), zone)
-            if next_day == day:
+            if next_day == today:
                 target += timedelta(seconds=jitter)
             await asyncio.sleep(
                 max(1, (target.astimezone(UTC) - datetime.now(UTC)).total_seconds())
@@ -556,7 +557,7 @@ class BotRuntime:
 
     def group_status(self) -> list[dict[str, int | float | str | bool]]:
         rate = self._slot_utilization()
-        rows = []
+        rows: list[dict[str, int | float | str | bool]] = []
         for session in self.sessions.values():
             status = session.coalescer.status(slot_utilization=rate)
             rows.append(
@@ -779,7 +780,7 @@ class BotRuntime:
                 key=lambda summary: summary.created_at,
                 default=None,
             )
-            session = GroupSession(self.profile, group_id, self._gate_hook, adaptive=True)
+            session = GroupSession(self.profile, group_id, self._gate_hook)
             limit = session.buffer.maxlen or self.profile.ring_buffer_size
             if isinstance(self._store, ResetHistoryStore):
                 history = await self._store.load_recent_messages_after_reset(
@@ -967,13 +968,6 @@ class BotRuntime:
             fsm_state=trace.fsm_state,
             slot_utilization=rate,
         )
-        if (
-            allowed
-            and not forced_reply
-            and not profile.gate.enabled
-            and profile.trigger_mode != "all_with_veto"
-        ):
-            allowed, reason = False, profile.trigger_mode or "not_addressed"
         if allowed:
             reason = (
                 "forced_trigger"
@@ -1268,7 +1262,7 @@ class BotRuntime:
         if action is StaleAction.DROP_STALE:
             return action
         trace.start("dispatch")
-        sent = await self._send_reply(
+        dispatched = await self._send_reply(
             session,
             reply_text,
             media,
@@ -1278,7 +1272,7 @@ class BotRuntime:
             forced_reply,
             memory,
         )
-        if not sent:
+        if not dispatched:
             return (
                 "CONTEXT_RESET" if self._context_superseded(session, generation) else "FSM_SLEEPING"
             )

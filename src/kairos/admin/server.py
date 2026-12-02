@@ -456,7 +456,7 @@ class AdminServer:
         now = datetime.now(UTC)
         history = list(session.buffer) if session is not None else []
         warm_memory = None
-        tools = []
+        tools: list[Any] = []
         forced_reply = None
         if session is not None and profile.preset is not None:
             latest_message = next(
