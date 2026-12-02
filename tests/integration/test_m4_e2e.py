@@ -634,7 +634,10 @@ async def test_noisy_burst_retains_absolute_window(replay_store):
 
 
 async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
-    async with _replay(*replay_store) as case:
+    async with _replay(
+        *replay_store,
+        system_reminders={"l1b": "及时回应引用", "l1c": "优先温和表情", "l2": "先回答追问"},
+    ) as case:
         case.models.plan("chat", "第一条正文。", "接上你的引用。")
         await case.peer.message(10, "安雅，请先回复这一条。")
         first = await case.peer.next_send()
@@ -655,6 +658,7 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         roles = [role for role, _ in case.models.requests]
         assert roles == ["chat", "gate", "reaction", "chat"]
         _, gate = case.models.requests[1]
+        _, reaction = case.models.requests[2]
         _, chat = case.models.requests[3]
         assert "is_reply_to_bot=true" in _model_text(gate)
         assert all(
@@ -666,7 +670,14 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         gate_tail = gate["messages"][-1]["content"]
         chat_tail = chat["messages"][-1]["content"]
         assert "<working_memory>" not in gate_tail and "<working_memory>" not in chat_tail
-        assert "回复 #2" in _model_text(gate)
+        assert "及时回应引用" in gate_tail and "及时回应引用" not in chat_tail
+        assert "先回答追问" in chat_tail and "先回答追问" not in gate_tail
+        assert (
+            "<system-reminder>\n优先温和表情\n</system-reminder>"
+            in reaction["messages"][0]["content"]
+        )
+        assert json.loads(reaction["messages"][1]["content"])["react_intents"]
+        assert "<回复 #2：第一条正文。>" in _model_text(gate)
         assert "[m10]" not in _model_text(chat)
 
 

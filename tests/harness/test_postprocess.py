@@ -2,6 +2,18 @@ from kairos.harness.postprocess import SILENT_ACTION, process_llm_output
 from kairos.models import ActionType
 
 
+def test_reply_extracts_target_and_removes_echoed_history_metadata() -> None:
+    result = process_llm_output(
+        "<#35 [01:37] [U4:四木]> <回复 #34：先前发言> <回复 #34> 收到。 #36 [01:38] 待会儿见。",
+        [],
+    )
+    assert result.action.target_msg_id == "#34"
+    assert result.content == "收到。 待会儿见。"
+
+    structured = '{"example":"<#35 [01:37] [U4:四木]>"}'
+    assert process_llm_output(structured, []).content == structured
+
+
 def test_reply_carries_hidden_thought_and_bounded_optional_note() -> None:
     result = process_llm_output(
         "我看见了。\n<|act:think:比较上次画稿|><|act:note:" + "画" * 42 + "|>", []

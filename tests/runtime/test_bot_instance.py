@@ -370,16 +370,28 @@ async def test_postprocess_stops_send_and_saves_audit(
     )
 
 
-@pytest.mark.parametrize(("delta", "action"), [(3, "SEND_WITH_REPLY"), (6, "DROP_STALE")])
+@pytest.mark.parametrize(
+    ("delta", "reference", "action", "target"),
+    [
+        (0, "#1", "SEND_WITH_REPLY", "earlier"),
+        (3, None, "SEND_WITH_REPLY", "first-part"),
+        (3, "#1", "SEND_WITH_REPLY", "earlier"),
+        (3, "#99", "SEND_WITH_REPLY", "first-part"),
+        (6, "#1", "DROP_STALE", None),
+    ],
+)
 async def test_ingress_during_inference_drives_stale_decision(
-    make_case, delta: int, action: str
+    make_case, delta: int, reference: str | None, action: str, target: str | None
 ) -> None:
     profile = _profile()
     profile.trigger_mode = "mention_only"
     case = make_case([profile])
+    case.store.load_recent_messages.return_value = [_history("earlier", 41, "U1:群友", "先前消息")]
     inference_started = asyncio.Event()
     release_inference = asyncio.Event()
     generated = f"{_REPLY}\n\n我还有个想法。"
+    if reference:
+        generated = f"<回复 {reference}> {generated}"
 
     async def reply(*_args, **_kwargs) -> LLMResult:
         inference_started.set()
@@ -391,25 +403,26 @@ async def test_ingress_during_inference_drives_stale_decision(
     await case.manager.handle_group_event(_event("last-part"))
     await asyncio.wait_for(inference_started.wait(), timeout=2)
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert session.seq == 2
+    assert session.seq == 3
     assert session.buffer[-1].last_msg_id == "last-part"
     for index in range(delta):
         await asyncio.wait_for(
             case.manager.handle_group_event(_event(str(index), sender=100 + index)), timeout=2
         )
-    assert session.seq == 2 + delta
+    assert session.seq == 3 + delta
     release_inference.set()
     record = await case.next_audit()
     await case.manager.shutdown()
 
     assert record.stale_action == action
-    if delta == 3:
+    assert record.target_msg_id == target
+    if target:
         assert case.sender.send_group_msg.await_args_list == [
-            ((1, _GROUP, _REPLY), {"reply_to_msg_id": "first-part"}),
+            ((1, _GROUP, _REPLY), {"reply_to_msg_id": target}),
             ((1, _GROUP, "我还有个想法。"), {"reply_to_msg_id": None}),
         ]
         assert record.final_reply == f"{_REPLY}\n我还有个想法。"
-        assert session.buffer[-2].reply_to_msg_id == "first-part"
+        assert session.buffer[-2].reply_to_msg_id == target
         assert session.buffer[-1].reply_to_msg_id is None
     else:
         case.sender.send_group_msg.assert_not_called()
@@ -563,7 +576,8 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     calls = case.llm.chat_completion.await_args_list
     assert [call.args[0] for call in calls] == ["gate", "first-model"]
     prompt = calls[1].args[1][-1].content
-    assert "初筛理由" in prompt and "<|act:think:线索|>" in prompt
+    assert "初筛理由" in prompt
+    assert "<|act:think:线索|>" in prompt
     assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")

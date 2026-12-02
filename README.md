@@ -37,6 +37,8 @@ uv run --env-file .env alembic current
 
 首次启动时，将下面的内容保存为 `config/global.yaml`，填入 NapCat 登录的实际 QQ 号和测试群号。空的 `allowed_groups` 列表允许接入所有群。`bot.preset` 选择 `anya` 或 `strict`，分别沿用 Bot ID `1` 和 `2`。两种预设共享账号和模型配置，历史消息、记忆和工作区按 Bot ID 隔离。
 
+完整的字段、合法值、大小写、范围和默认配置见注释版 [global.example.yaml](config/global.example.yaml)。
+
 ```yaml
 postgres:  # 群消息和决策日志的数据库设置。
   dsn: "${KAIROS_PG_DSN}"  # PostgreSQL 连接串。
@@ -62,6 +64,13 @@ bot:  # 账号、群白名单和当前预设。
   anya:  # Anya 的行为覆盖项。
     trigger_names: [Anya, 安雅]  # 触发词命中后直达 L2，英文忽略大小写。
     gate_model_key: gate  # 引用 llm_models 下的模型槽名称。
+    system_reminders:  # 各阶段的提示正文，支持 YAML 多行字符串。
+      l1b: |-
+        有明确问题或对方在继续讨论时再发言。
+      l1c: |-
+        优先选与情绪贴合的表情。
+      l2: |-
+        先回答对方问的事，群聊回复保持简短。
     gate:  # 普通群消息的门控设置。
       timeout_seconds: 6.0  # 每次等待 HTTP 响应头的时限，也是表情模型的单次请求时限。
       response_headers_retries: 2  # 未收到 HTTP 响应头时额外重试的次数。
@@ -70,6 +79,12 @@ bot:  # 账号、群白名单和当前预设。
 ```
 
 `bot.anya` 和 `bot.strict` 可分别覆盖对应预设的行为字段。更改 `bot` 或 `llm_models` 后，可在管理台保存并热重载。连接、日志、Admin 监听设置和 `.env` 在启动时加载。
+
+`system_reminders.l1b` 优先于 `gate.decision_prompt`，`l1c` 配置表情模型尾注，`l2` 配置主模型尾注。省略字段或设为 `null` 使用默认提示，设为 `""` 省略该阶段的 `<system-reminder>` 块。自定义块使用 YAML 中的正文，运行信息和协议说明单独提供。尾注独立于 `memory.enabled`。便签使用 `<|act:note:便签正文|>`，写入 M1 需要启用记忆。
+
+M0 用 `<#1 [时间] [U1:昵称]>` 标记消息，用 `<回复 #1：原文>` 显示引用。普通回复输出正文。L2 可在开头用 `<回复 #1>` 指定引用目标，该目标优先于 L3 自动引用。L3 的整条回复过期检查仍然生效。
+
+管理台 YAML 编辑器支持全屏、搜索高亮和跳转到行。编辑器内可用 Ctrl+F 或 Cmd+F 搜索，Esc 可退出搜索或全屏。
 
 `provider` 选择默认地址和认证方式，`api_format` 选择请求和响应格式。OpenCode Go 可按同一个 API Key 选择不同格式，`model` 填 Go API 的模型 ID。
 

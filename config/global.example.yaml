@@ -1,0 +1,180 @@
+# 复制到 config/global.yaml 后填写账号、群号与环境变量。示例中的数字和文本均可替换。
+# 布尔值建议写成不带引号的小写 true 或 false。除日志级别外，枚举值区分大小写。
+# 同一层级用空格对齐。数字不加引号，列表可写成 [第一项, 第二项]。null 不加引号。
+# bot 预设下的配置块可省略或设为 null 来采用默认值，单项允许 null 时会单独说明。
+
+postgres:  # 必填映射，存储群消息和决策日志。
+  dsn: "${KAIROS_PG_DSN}"  # 必填非空字符串，PostgreSQL 连接串。
+  pool_min_size: 2  # 整数 ≥ 0，且不大于 pool_max_size。0 允许连接池按需建立连接。
+  pool_max_size: 10  # 正整数，数据库连接池上限。
+
+onebot_ws:  # 可省略的映射，NapCat 反向 WebSocket 设置。
+  host: 127.0.0.1  # 字符串，监听地址，可填 IP 或主机名。
+  port: 8080  # 整数 0–65535，0 由系统分配端口。
+  path: /onebot/v11/ws  # 以 / 开头的字符串，需和 NapCat 客户端的连接路径一致。
+  access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"  # 字符串或 null。填与 NapCat 相同的令牌，null 不校验令牌。
+  send_timeout_seconds: 10.0  # 正数，等待 OneBot 动作回执的秒数。
+
+logging:  # 可省略的映射，日志设置。
+  level: INFO  # 枚举 CRITICAL、FATAL、ERROR、WARNING、WARN、INFO、DEBUG、NOTSET，大小写均可。
+  json_format: false  # 布尔值 true 输出 JSON，false 输出文本。
+
+admin_ui:  # 可省略的映射，Admin 监听与缓存设置。
+  enabled: false  # 布尔值 true 启动管理台，false 关闭管理台。
+  host: 127.0.0.1  # 字符串。启用管理台时仅允许 127.0.0.1。
+  port: 8081  # 整数 0–65535，0 由系统分配端口。
+  access_token: null  # 非空字符串或 null。开启 YAML 编辑需填 "${KAIROS_ADMIN_ACCESS_TOKEN}"，null 时禁用编辑 API。
+  log_buffer_size: 500  # 整数 50–5000，日志缓存条数。
+  trace_buffer_size: 100  # 整数 20–1000，流水线缓存条数。
+
+llm_models:  # 模型槽映射。槽名称自定，按名称被各阶段引用。
+  chat:  # 示例模型槽。其他槽支持同一组字段。
+    provider: google_ai_studio  # 小写枚举 openai、openai_compatible、anthropic、opencode_go、google_ai_studio。省略时默认为 openai_compatible。
+    # api_format 的合法组合
+    #   openai 和 openai_compatible 支持 openai_chat_completions、openai_responses。
+    #   anthropic 支持 anthropic_messages，google_ai_studio 支持 gemini_generate_content。
+    #   opencode_go 支持以上四种协议。
+    api_format: gemini_generate_content  # 小写枚举或 null，null 取所选 provider 的首个协议。
+    base_url: null  # HTTP(S) URL 或 null，禁止内嵌凭据、查询和片段。null 用服务商默认地址，openai_compatible 必填。
+    api_key: "${GEMINI_API_KEY}"  # 必填非空字符串，模型服务密钥。
+    model: gemini-3.5-flash-lite  # 必填非空字符串，填服务商提供的模型 ID。
+    timeout_connect: 5.0  # 正数，连接超时秒数。
+    timeout_read: 20.0  # 正数，读取超时秒数。
+    max_retries: 2  # 整数 ≥ 0，可重试错误的额外尝试次数，0 禁止额外尝试。
+    max_concurrency: 5  # 正整数，此槽最多并行的请求数。
+    rpm_limit: null  # 正整数或 null，模型槽每分钟请求数预算。null 不计算使用比例。
+    temperature: null  # 有限数值或 null，范围取决于模型。null 省略请求参数。
+    max_tokens: null  # 正整数或 null，输出 token 上限。null 用协议或服务商默认值。
+    thinking_level: null  # 小写枚举 minimal、low、medium、high 或 null。仅 Gemini GenerateContent 支持，null 省略参数。
+    stream: null  # 布尔值 true 流式，false 非流式。null 由 provider 选择，google_ai_studio 默认流式。
+
+bot:  # 启动时必填映射，共用账号和群白名单。
+  preset: anya  # 小写枚举 anya、strict。anya 为群聊伙伴，strict 为验收测试预设。
+  self_id: 10000000000000001  # 整数 1–9223372036854775807，填写 NapCat 登录的 QQ 号。
+  allowed_groups: [123456789]  # 群号列表。每项为 1–9223372036854775807 的整数，省略或 [] 允许所有群。
+  anya:  # 群聊伙伴的覆盖项。省略字段采用 anya 的预设值。
+    nickname: Anya  # 字符串，Bot 昵称。
+    trigger_names: [Anya, 安雅]  # 字符串列表，命中触发词直达主模型，匹配忽略大小写。[] 关闭关键词触发，仍可 @。
+    persona_prompt: 你是 Anya（安雅），一个慢热随性的数字插画师。像普通群友一样接话，回复简短自然，说完就停。  # 字符串，支持 |- 多行人设。
+    instruction_reminder: ""  # 0–500 字符，可配的附加指令，空字符串表示省略。
+    system_reminders:  # 映射或 null。用 |- 写多行自由文本，独立于记忆开关。
+      l1b: null  # 0–4000 字符或 null。null 用 gate.decision_prompt，"" 省略门控尾注块。
+      l1c: null  # 0–4000 字符或 null。null 用原有表情反馈提示，"" 省略自定义尾注块。
+      l2: null  # 0–4000 字符或 null。null 用内置主模型尾注，"" 省略尾注块。
+    enabled_tools: []  # 已注册的工具名称列表。内置可选 current_time（区分大小写），[] 不挂载工具。
+    chat_model_key: chat  # 字符串，引用 llm_models 下的槽。
+    gate_model_key: null  # 槽名称或 null。null 优先取 gate 槽，缺少 gate 则取主模型槽。
+    reaction_model_key: null  # 槽名称或 null。null 复用门控模型槽。
+    worker_model_key: null  # 槽名称或 null。null 未指定独立的后台模型槽。
+    trigger_mode: null  # 小写枚举 mention_only、all_with_veto 或 null。关闭门控时前者仅直达回复，后者允许主模型处理普通消息。null 随门控开关选择。
+    debug_groups: []  # 整数群号列表。在这些群用消息提示主模型主动沉默，[] 不发送提示。
+    poke_reply: QAQ  # 0–80 字符，收到戳一戳时的回复。
+    ring_buffer_size: 40  # 正整数，群会话缓冲区的基础容量，单位为消息块。
+
+    debounce:  # 映射或 null。兼容旧防抖配置，当前动态合并窗口使用 coalesce。
+      normal_seconds: 1.8  # 数值 ≥ 0，旧普通消息静默等待秒数。
+      max_wait_seconds: 4.5  # 数值 ≥ 0，旧批次最大等待秒数。
+      mention_seconds: 0.5  # 数值 ≥ 0，旧直接触发等待秒数。
+    coalesce:  # 映射或 null。每档 quiet 秒数不得超过同档的 max 秒数。
+      calm_rate_max: 8  # 正整数，达到该每分钟消息数时可升为活跃档，须小于 active_rate_max。
+      active_rate_max: 25  # 正整数，达到该每分钟消息数时可升为爆发档。
+      calm_quiet_seconds: 2.0  # 数值 ≥ 0，平静档等待新消息的秒数。
+      calm_max_seconds: 5.0  # 正数，平静档批次最多等待秒数。
+      calm_max_batch: 4  # 正整数，平静档累计到此条数后触发处理。
+      active_quiet_seconds: 4.0  # 数值 ≥ 0，活跃档等待新消息的秒数。
+      active_max_seconds: 12.0  # 正数，活跃档批次最多等待秒数。
+      active_max_batch: 8  # 正整数，活跃档累计到此条数后触发处理。
+      burst_quiet_seconds: 8.0  # 数值 ≥ 0，爆发档等待新消息的秒数。
+      burst_max_seconds: 25.0  # 正数，爆发档批次最多等待秒数。
+      burst_max_batch: 15  # 正整数，爆发档累计到此条数后触发处理。
+      fast_quiet_seconds: 0.5  # 数值 ≥ 0，直接触发的快档等待新消息的秒数。
+      fast_max_seconds: 1.5  # 正数，快档批次最多等待秒数。
+      hysteresis_down_seconds: 60.0  # 数值 ≥ 0，低于降档阈值持续的最少秒数。
+      rpm_soft_ratio: 0.70  # 数值 0 < 值 < 1，且小于 rpm_hard_ratio。达到时延长合并窗口。
+      rpm_hard_ratio: 0.90  # 数值 0 < 值 ≤ 1，达到时推迟普通消息门控。
+    emoji_catalog:  # 映射或 null，群表情候选库配置。
+      qface_index_path: data/emoji/qface_index_v2.json  # 非空字符串，QQ 表情索引路径。
+      refresh_interval_hours: 6  # 正整数，候选库刷新间隔小时数。
+      inject_limit: 20  # 整数 15–25，每次提示的候选条数上限。
+      fail_cooldown_days: 7  # 正整数，发送失败的表情进入冷却的天数。
+      debug_probe_enabled: false  # 布尔值 true 或 false。兼容项，当前运行时未读取。
+    rate_limit:  # 映射或 null，群发言限制设置。
+      cooldown_seconds: 3.0  # 数值 ≥ 0，旧发言冷却秒数。当前动态合并窗口使用 coalesce。
+      peer_bot_max_turns: 2  # 整数 ≥ 0，和同进程 Bot 连续互答的轮数预算。0 跳过同进程 Bot 的触发消息。
+    stale_check:  # 映射或 null，根据生成期间新增的群消息条数决定如何派发。
+      direct_max_delta: 1  # 整数 ≥ 0，且不大于 reply_max_delta。增量不超过该值时支持直接发送。
+      reply_max_delta: 5  # 整数 ≥ 0，增量超过该值丢弃整条回复。两个阈值之间引用回复。
+
+    gate:  # 映射或 null，普通群消息的 L1-b 门控设置。
+      enabled: true  # 布尔值 true 启用模型门控，false 关闭。省略时 Bot 预设会启用门控。
+      persona_card: ""  # 0–200 字符，用于门控的简短人设，空字符串表示未配置。
+      decision_prompt: |-  # 1–4000 字符，默认门控判断说明。system_reminders.l1b 可覆盖。
+        话题无关且无需接话时保持沉默。
+        适合用表情表达简短反馈时，可以给出贴表情意图。
+        话题让我感兴趣，或对方明确回应了我之前的话且需要接话时，发出回复。
+      recent_messages_limit: 12  # 正整数，旧门控和表情反馈的近期消息条数上限。
+      timeout_seconds: 6.0  # 正数，门控每次等待 HTTP 响应头的秒数，也是表情模型的单次请求时限。
+      response_headers_retries: 2  # 整数 ≥ 0，门控响应头超时后额外重试次数，0 不重试。
+      fail_open: false  # 布尔值 true 时其他门控错误放行，false 时沉默。门控超时始终沉默。
+      temperature: 0.3  # 数值 0–2，门控模型的采样温度。
+      pass_reason_to_main: true  # 布尔值 true 将门控原因交给主模型，false 省略。
+      memory_snapshot_enabled: true  # 布尔值 true 允许门控上下文带记忆视图，false 禁用。
+    compaction:  # 映射或 null，聊天上下文压缩配置。
+      enabled: false  # 布尔值 true 启用自动压缩，false 关闭自动压缩。
+      input_token_budget: 65536  # 整数 ≥ 512，输入 token 预算。
+      trigger_tokens: 65536  # 整数 ≥ 512，触发压缩的 token 阈值上限。
+      target_summary_tokens: 16384  # 整数 ≥ 128，小于 trigger_tokens，目标摘要的 token 预算。
+      max_retries: 3  # 整数 1–5，压缩模型调用尝试次数上限。
+      trigger_ratio: 0.75  # 数值 0 < 值 ≤ 1，按 input_token_budget 的比例计算压缩阈值。
+      keep_recent_messages: 16  # 正整数，旧压缩流程保留的近期消息条数。
+      summary_max_tokens: 300  # 正整数，旧压缩流程的摘要 token 上限。
+      max_persisted_summaries: 3  # 正整数，保存的摘要条数上限。
+      epoch_soft_messages: 30  # 正整数，压缩后保留的近期消息条数目标，小于 epoch_trigger_messages。
+      epoch_trigger_messages: 65  # 正整数，按消息条数触发压缩的阈值。
+    memory:  # 映射或 null，群聊记忆与召回设置。启用和关闭填在 enabled 子项里。
+      enabled: false  # 布尔值 true 启用群聊记忆，false 关闭记忆处理。
+      warm_trigger_messages: 6  # 正整数，累积到此条数检查记忆预热。
+      max_notes_recalled: 5  # 整数 ≥ 0，召回便签条数上限，0 不召回。
+      max_impressions_recalled: 10  # 整数 ≥ 0，召回用户印象条数上限，0 不召回。
+      note_extract_interval_messages: 12  # 正整数，后台便签提取的消息条数间隔。
+      m1_max_items: 12  # 整数 1–12，M1 暂存便签和记忆的总条数上限。
+      m1_max_notes: 3  # 整数 0–3，且不大于 m1_max_items。0 不保留便签。
+      m1_note_ttl_hours: 4.0  # 正数，主模型便签的有效小时数。
+      memory_snapshot_max_tokens: 600  # 整数 1–600，记忆快照的 token 预算。
+      normal_budget: 10.0  # 正数，普通记忆召回的路径代价预算，不大于 deep_budget。
+      deep_budget: 30.0  # 正数，深度记忆召回的路径代价预算。
+      associative_auto_enabled: false  # 布尔值 true 开启自动联想，false 关闭自动联想。
+      associative_cooldown_seconds: 60.0  # 正数，自动联想的冷却秒数。
+      associative_timeout_seconds: 6.0  # 数值 0 < 值 ≤ 6，联想请求超时秒数。
+      dreaming_mode: dry_run  # 小写枚举 off、dry_run、active，分别关闭、试运行、落实记忆整理。
+      dreaming_hour_local: 4  # 整数 0–23，按 schedule.timezone 运行记忆整理的小时。
+    schedule:  # 映射或 null，Bot 的本地时间和作息。
+      enabled: false  # 布尔值 true 启用作息状态切换，false 关闭。
+      timezone: Asia/Shanghai  # 已安装的 IANA 时区名称，区分大小写，例如 UTC。
+      sleep_hours: [1, 8]  # 恰好两个 0–23 的整点小时，依次为开始、结束，可跨午夜。
+      browsing_interval_minutes: 45  # 正整数，进入浏览状态的最短分钟间隔。
+      wake_on_direct_address: true  # 布尔值 true 允许睡眠时响应直达触发，false 休眠中保持沉默。
+    workspace:  # 映射或 null，Bot 读写本地文件的配置。
+      enabled: false  # 布尔值 true 启用工作区，false 禁用。
+      root_dir: data/bots  # 非空字符串，工作区根目录。
+      max_file_bytes: 5242880  # 正整数，单文件允许的最大字节数。
+      max_total_bytes: 134217728  # 正整数，单个 Bot 工作区允许的总字节数。
+      max_files: 500  # 正整数，单个 Bot 工作区允许的文件数。
+    activity:  # 映射或 null，订阅源和主动分享设置。
+      enabled: false  # 布尔值 true 开启活动，false 关闭。
+      rss_feeds: []  # HTTP(S) 订阅链接列表，不允许内嵌凭据。[] 无订阅。
+      max_daily_shares_per_group: 2  # 整数 ≥ 0，每群每日主动分享上限，0 不分享。
+      min_share_gap_hours: 4.0  # 数值 ≥ 0，相邻主动分享至少间隔的小时数。
+      quiet_window_minutes: [15, 45]  # 恰好两个非负整数。前者不大于后者，表示触发分享的安静窗口分钟数。
+      min_interest_score: 8.5  # 数值 0–10，允许分享的最低兴趣评分。
+      default_ttl_hours: 8  # 正整数，收集的待分享内容有效小时数。
+    image_gen:  # 映射或 null，后台图片生成设置。
+      enabled: false  # 布尔值 true 开启图片生成活动，false 关闭。
+      provider: openai_compatible  # 当前运行时可用的小写值为 openai_compatible。
+      base_url: null  # HTTP(S) URL 或 null，禁止内嵌凭据、查询和片段，null 用 OpenAI 默认地址。
+      api_key: ""  # 字符串或环境变量引用，空字符串不发送认证头。
+      model: ""  # 字符串，启用后填入服务商的图片模型 ID。
+      cooldown_minutes: 60  # 整数 ≥ 0，两次生成尝试之间的最短分钟数。
+      timeout_seconds: 30.0  # 正数，单次生成的超时秒数。
+
+  strict: {}  # 验收预设，接受和 anya 相同的字段，省略时使用自己的昵称、人设和附加指令默认值。

@@ -12,6 +12,13 @@ SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
 _MEMORY_ACTION = re.compile(r"<\|act:(think|note)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL)
+_CHAT_PREFIX = re.compile(
+    r"(?<!\S)<?#[1-9]\d*[ \t]+\[(?:\d{2}-\d{2}[ \t]+)?(?:[01]\d|2[0-3]):[0-5]\d\]"
+    r"[ \t]*(?:\[U\d+:[^\]\r\n]*\][ \t]*[:：]?[ \t]*)?"
+    r"(?:[（(]回复[ \t]+#[1-9]\d*[)）])?>?[ \t]*"
+)
+_CHAT_QUOTE = re.compile(r"<回复[ \t]+#[1-9]\d*[：:][^<>]*>|<引用较早消息>")
+_REPLY_TARGET = re.compile(r"^<回复[ \t]+(#[1-9]\d*)>\s*")
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
 _EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
 _MAX_REPLY_BUBBLES = 3
@@ -53,6 +60,28 @@ def _strip_memory_actions(text: str) -> tuple[str, str | None, str | None]:
     return content, actions.get("think"), actions.get("note")
 
 
+def _is_structured_reply(text: str) -> bool:
+    if "```" in text or "~~~" in text:
+        return True
+    if text.lstrip().startswith(("{", "[", '"')):
+        with suppress(ValueError, RecursionError):
+            json.loads(text)
+            return True
+    return False
+
+
+def strip_chat_prefixes(text: str) -> str:
+    if not (_CHAT_PREFIX.search(text) or _CHAT_QUOTE.search(text)) or _is_structured_reply(text):
+        return text
+    return _CHAT_PREFIX.sub("", _CHAT_QUOTE.sub("", text)).strip()
+
+
+def split_reply_target(text: str) -> tuple[str | None, str]:
+    if match := _REPLY_TARGET.match(text):
+        return match[1], text[match.end() :]
+    return None, text
+
+
 def process_llm_output(
     raw_text: str,
     recent_bot_replies: Sequence[str],
@@ -64,6 +93,9 @@ def process_llm_output(
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
     text, think_hint, note_text = _strip_memory_actions(raw_text)
+    if not strict:
+        text = strip_chat_prefixes(text)
+    reply_target, text = split_reply_target(text)
     if text == SILENT_ACTION:
         return PostProcessResult(content="", vetoed=True)
     if not text:
@@ -113,6 +145,7 @@ def process_llm_output(
         action=BotAction(
             action=ActionType.REPLY,
             content=text,
+            target_msg_id=reply_target,
             think_hint=think_hint,
             note_text=note_text,
         ),
@@ -124,12 +157,8 @@ def split_reply_bubbles(text: str, *, strict: bool = False, split_lines: bool = 
     stripped = text.strip()
     if not stripped:
         return []
-    if "```" in stripped or "~~~" in stripped:
+    if _is_structured_reply(stripped):
         return [stripped]
-    if stripped.startswith(("{", "[", '"')):
-        with suppress(ValueError, RecursionError):
-            json.loads(stripped)
-            return [stripped]
     if strict:
         raw_parts = _EXPLICIT_SPLIT.split(stripped)
     else:

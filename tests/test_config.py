@@ -255,6 +255,7 @@ def test_preset_preserves_yaml_subsystem_settings(config_tree: Path, preset: str
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
     behavior = {
         "gate": {"enabled": False, "persona_card": "爱聊烹饪", "decision_prompt": "只聊做饭"},
+        "system_reminders": {"l1b": "聊做饭就接话", "l1c": "选友好的表情", "l2": "只回答做法"},
         "schedule": {"enabled": True},
         "memory": {"enabled": True},
         "activity": {"enabled": True},
@@ -269,6 +270,8 @@ def test_preset_preserves_yaml_subsystem_settings(config_tree: Path, preset: str
     assert profile.gate_model_key == profile.reaction_model_key == "gate"
     assert profile.gate.persona_card == "爱聊烹饪"
     assert profile.gate.decision_prompt == "只聊做饭"
+    assert profile.gate_instruction == "聊做饭就接话"
+    assert profile.system_reminders.model_dump() == behavior["system_reminders"]
     assert profile.schedule.enabled and profile.memory.enabled
     assert profile.activity.enabled and profile.image_gen.enabled
     assert profile.enabled_tools == ["current_time"]

@@ -26,6 +26,12 @@ export function YamlFieldReference() {
             <dd>两种预设共用一个 QQ 账号和群白名单。空白名单允许所有群。</dd>
             <dt><code>bot.&lt;预设&gt;.trigger_names</code></dt>
             <dd>触发词列表。命中任一触发词或 @ Bot 时，直接要求主模型回复。</dd>
+            <dt><code>bot.&lt;预设&gt;.system_reminders</code></dt>
+            <dd>
+              <code>l1b</code> 覆盖门控判断提示，<code>l1c</code> 给表情映射追加指示，
+              <code>l2</code> 配置主模型的尾注。省略或填 <code>null</code> 使用默认配置，
+              空字符串省略尾注块。尾注独立于记忆开关。
+            </dd>
           </dl>
         </section>
 
@@ -37,7 +43,7 @@ export function YamlFieldReference() {
             <dt><code>bot.&lt;预设&gt;.reaction_model_key</code></dt>
             <dd>指定 L1-c 模型槽名，用于选择反馈的目标消息与表情。省略时使用门控模型槽。</dd>
             <dt><code>bot.&lt;预设&gt;.gate.decision_prompt</code></dt>
-            <dd>L1-b 的判断提示词，一次决定是否发言及至多两个表情意图。</dd>
+            <dd>L1-b 的默认判断提示词，一次决定是否发言及至多两个表情意图。</dd>
             <dt><code>bot.&lt;预设&gt;.gate.fail_open</code></dt>
             <dd><code>false</code> 表示门控失败时沉默，<code>true</code> 表示失败时放行。</dd>
             <dt><code>gate.timeout_seconds</code>、<code>gate.pass_reason_to_main</code></dt>
