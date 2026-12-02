@@ -10,7 +10,7 @@ from functools import partial
 from pathlib import Path
 from random import uniform
 from time import monotonic
-from typing import Any, Literal, cast
+from typing import Any, Literal
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -719,13 +719,16 @@ class BotRuntime:
         async def compact() -> None:
             try:
                 outcome = await compactor.compact_epoch(self.profile, group_id, messages, summaries)
-                if outcome.summary is not None:
+                if outcome.summary is not None or outcome.status == "reset_required":
                     async with session.pipeline_lock:
                         if (
                             not self._context_superseded(session, generation)
                             and tuple(session.summaries) == summaries
                         ):
-                            await self._apply_epoch(session, outcome, store)
+                            if outcome.summary is not None:
+                                await self._apply_epoch(session, outcome, store)
+                            else:
+                                await self._reset_failed_epoch(session, messages, store)
             except Exception as exc:  # noqa: BLE001 - The current epoch remains usable on failure.
                 _log.warning(
                     "context_epoch_failed",
@@ -738,6 +741,28 @@ class BotRuntime:
 
         task = asyncio.create_task(compact())
         self._epoch_tasks[group_id] = task
+
+    async def _reset_failed_epoch(
+        self, session: GroupSession, messages: Sequence[NormalizedMessage], store: SummaryStore
+    ) -> None:
+        snapshot = {message.msg_id for message in messages}
+        if any(message.msg_id not in snapshot for message in session.buffer):
+            return
+
+        async def save(watermark: ContextSummary) -> ContextSummary:
+            async with self._write_locks[session.group_id]:
+                if isinstance(self._store, ResetHistoryStore):
+                    watermark = await self._store.resolve_reset_watermark(watermark)
+                if self._memory_worker is not None:
+                    await self._memory_worker.reset_group(
+                        self.profile.bot_id, session.group_id, watermark, clear_hot_memory=False
+                    )
+                else:
+                    await store.save_summary(watermark)
+                return watermark
+
+        await session.reset_context_durably(save)
+        self._gate_decisions.pop(session.group_id, None)
 
     async def _apply_epoch(
         self, session: GroupSession, outcome: CompactionOutcome, store: SummaryStore
@@ -1060,7 +1085,14 @@ class BotRuntime:
                     audit.target_msg_id = sent.target_msg_id
                     audit.emoji_id = sent.emoji_id
                     return "GATE_REACT"
-                audit.action_type = ActionType.SILENT
+                if attempted := next(
+                    (receipt for receipt in reversed(receipts) if receipt.emoji_id), None
+                ):
+                    audit.action_type = ActionType.REACT
+                    audit.target_msg_id = attempted.target_msg_id
+                    audit.emoji_id = attempted.emoji_id
+                else:
+                    audit.action_type = ActionType.SILENT
                 return "GATE_REACT_FAILED" if decision.react_intents else "GATE_SILENT"
         else:
             trace.start("L1b_model_gate")
@@ -1172,7 +1204,7 @@ class BotRuntime:
         processed = process_llm_output(
             "我在。" if fallback else result.content,
             [] if forced_reply else [message.content for message in history if message.is_bot],
-            enable_react=not forced_reply,
+            enable_react=not forced_reply and session.m2_enabled,
             strict=profile.prompt_style == "strict",
             split_lines=True,
         )
@@ -1330,6 +1362,7 @@ class BotRuntime:
             react_intents=[intent.model_dump() for intent in decision.react_intents],
             reason=decision.reason,
             error_type=decision.error_type,
+            model_slot=self.profile.gate_model_key or self.profile.chat_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
         )
         return decision
@@ -1366,14 +1399,23 @@ class BotRuntime:
                     kwargs = (
                         {"emoji_type": choice.emoji_type} if choice.emoji_type is not None else {}
                     )
-                    await cast(Any, self._sender).set_msg_emoji_like(
+                    await self._sender.set_msg_emoji_like(
                         self.profile.self_id,
                         choice.target_msg_id,
                         choice.emoji_id,
                         **kwargs,
                     )
-                except OneBotSendError:
+                except OneBotSendError as exc:
                     success = False
+                    _log.warning(
+                        "group_reaction_failed",
+                        bot_id=self.profile.bot_id,
+                        group_id=session.group_id,
+                        source="gate",
+                        target_msg_id=choice.target_msg_id,
+                        emoji_id=choice.emoji_id,
+                        error_type=type(exc).__name__,
+                    )
                 else:
                     success = True
                 await self.emoji_catalog.record_result(
