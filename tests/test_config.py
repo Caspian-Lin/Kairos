@@ -281,11 +281,20 @@ def test_retired_energy_settings_are_absent_from_the_gate_contract() -> None:
 
 def test_gate_plan_can_speak_and_react_in_the_same_turn() -> None:
     intent = GateReactIntent(target_msg_id="108", mood="笑哭")
-    assert GateDecision(speak=True, react_intents=[intent]).action is GateAction.PASS
+    plan = GateDecision(action=GateAction.REACT, speak=True, react_intents=[intent])
+    assert plan.action is GateAction.PASS
+    assert GateDecision.model_validate_json(plan.model_dump_json()) == plan
     assert GateDecision(speak=False, react_intents=[intent]).action is GateAction.REACT
-    assert GateDecision(speak=False).action is GateAction.SILENT
+    assert GateDecision(speak=False, action=GateAction.REACT).action is GateAction.SILENT
     with pytest.raises(ValueError, match="react_intents"):
         GateDecision(speak=True, react_intents=[intent] * 3)
+
+
+@pytest.mark.parametrize(("target", "emoji"), [(None, None), ("42", "76")])
+def test_legacy_gate_reaction_survives_round_trip(target: str | None, emoji: str | None) -> None:
+    decision = GateDecision(action=GateAction.REACT, candidate_target=target, emoji_id=emoji)
+    assert GateDecision.model_validate(decision.model_dump()) == decision
+    assert GateDecision.model_validate_json(decision.model_dump_json()) == decision
 
 
 @pytest.mark.parametrize(

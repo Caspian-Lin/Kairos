@@ -5,7 +5,14 @@ from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 GROUP_SILENCE_NOTICE = "这条触发成功但是模型选择沉默"
 GROUP_ERROR_PREFIX = "【Kairos 错误】"
@@ -159,6 +166,17 @@ class GateDecision(BaseModel):
         else:
             object.__setattr__(self, "speak", self.action is GateAction.PASS)
         return self
+
+    @model_serializer(mode="wrap")
+    def serialize_legacy_reaction(self, serialize: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        payload = serialize(self)
+        if self.action is GateAction.REACT and self.model_fields_set.isdisjoint(
+            {"speak", "react_intents"}
+        ):
+            # Keep absent plan fields absent so an old reaction is read as an action again.
+            payload.pop("speak", None)
+            payload.pop("react_intents", None)
+        return payload
 
 
 class GateReactionChoice(BaseModel):
