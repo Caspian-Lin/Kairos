@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 import structlog
@@ -19,6 +20,7 @@ from kairos.telemetry.log_buffer import (
 from kairos.telemetry.operations import capture_operations, set_operation_stage
 
 _CONTEXT_BYTES = 256 * 1024
+_WIRE_KEYS = {"request_json", "response_json", "response_events", "response_events_truncated"}
 _log = structlog.get_logger(__name__)
 
 
@@ -29,6 +31,38 @@ def _preview(trace: PipelineTrace) -> PipelineTrace:
 def _subscriber_view(trace: PipelineTrace) -> tuple[PipelineTrace, int]:
     preview = _preview(trace)
     return preview, _storage_size(preview.model_dump(mode="json"))
+
+
+def _safe_operations(
+    operations: list[dict[str, Any]], secrets: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    # Give wire captures their own allowance so large responses do not displace later stages.
+    metadata = [
+        {
+            **operation,
+            "attempts": [
+                {key: value for key, value in attempt.items() if key not in _WIRE_KEYS}
+                for attempt in operation["attempts"]
+            ],
+        }
+        if "attempts" in operation
+        else operation
+        for operation in operations
+    ]
+    safe = redact_payload(metadata, secrets=secrets, max_chars=512 * 1024)
+    remaining = 192 * 1024
+    for original, entry in zip(operations, safe, strict=False):
+        if not isinstance(entry, dict) or not isinstance(entry.get("attempts"), list):
+            continue
+        for raw, attempt in zip(original["attempts"], entry["attempts"], strict=False):
+            if not isinstance(attempt, dict) or remaining < 128:
+                continue
+            wire = {key: value for key, value in raw.items() if key in _WIRE_KEYS}
+            if wire:
+                captured = redact_payload(wire, secrets=secrets, max_chars=remaining)
+                attempt.update(captured)
+                remaining -= _storage_size(captured)
+    return [entry for entry in safe if isinstance(entry, dict) and "kind" in entry]
 
 
 class PipelineTraceStore:
@@ -95,13 +129,7 @@ class PipelineTraceStore:
                 **identifiers,
                 "steps": steps,
                 "request_context": safe_context,
-                "operations": [
-                    entry
-                    for entry in redact_payload(
-                        trace.operations, secrets=self._secrets, max_chars=512 * 1024
-                    )
-                    if isinstance(entry, dict) and "kind" in entry
-                ],
+                "operations": _safe_operations(trace.operations, self._secrets),
             }
         )
         self._ring.append(lambda _: safe_trace, _storage_size(safe_trace.model_dump(mode="json")))

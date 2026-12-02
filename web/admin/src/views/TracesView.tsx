@@ -3,7 +3,7 @@ import { Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
-import { OperationDetails } from "../components/OperationDetails";
+import { OperationDetails, OperationTimings } from "../components/OperationDetails";
 import { StageDetailPanel } from "../components/StageDetailPanel";
 import type { PipelineStep, PipelineTrace, StatusPayload } from "../types";
 import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
@@ -426,15 +426,17 @@ export function TracesView({
 
           {detail && activeStep && (
             <section ref={stageDetails} className="trace-selection" id="trace-stage-details" aria-label="阶段详情">
+              <OperationTimings key={`timings:${activeStep.stage}`} step={activeStep} operations={activeOperations} />
               <StageDetailPanel key={`detail:${activeStep.stage}`} step={activeStep} api={api} trace={detail}
-                hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)} />
-              {activeOperations.length > 0 && (
-                <OperationDetails key={`operations:${activeStep.stage}`} operations={activeOperations}
-                  mainContext={isMain ? detail.request_context : undefined} />
-              )}
-              {showLegacyMain && detail.request_context && (
-                <ContextInspector context={detail.request_context} title="本轮主模型请求" />
-              )}
+                hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)}>
+                {activeOperations.length > 0 && (
+                  <OperationDetails operations={activeOperations} step={activeStep}
+                    mainContext={isMain ? detail.request_context : undefined} />
+                )}
+                {showLegacyMain && detail.request_context && (
+                  <ContextInspector context={detail.request_context} label="本轮主模型请求" />
+                )}
+              </StageDetailPanel>
             </section>
           )}
         </div>

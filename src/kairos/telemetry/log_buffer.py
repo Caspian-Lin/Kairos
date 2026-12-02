@@ -24,6 +24,15 @@ _TOKEN_COUNT_KEYS = frozenset(
         "prompt_tokens",
         "completion_tokens",
         "max_tokens",
+        "max_output_tokens",
+        "maxOutputTokens",
+        "input_tokens",
+        "output_tokens",
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "totalTokenCount",
+        "cachedContentTokenCount",
+        "thoughtsTokenCount",
         "before_tokens",
         "after_tokens",
     }
@@ -56,12 +65,13 @@ def _secrets_tuple(secrets: Iterable[str]) -> tuple[str, ...]:
 
 
 class _Redactor:
-    def __init__(self, secrets: Iterable[str], max_chars: int) -> None:
+    def __init__(self, secrets: Iterable[str], max_chars: int, *, omit_images: bool) -> None:
         self._secrets = _secrets_tuple(secrets)
         self._pattern = (
             re.compile("|".join(map(re.escape, self._secrets))) if self._secrets else None
         )
         self._lookahead = max(512, len(self._secrets[0]) if self._secrets else 0)
+        self._omit_images = omit_images
         self.remaining = max_chars
 
     def text(self, raw: str) -> str:
@@ -93,12 +103,16 @@ class _Redactor:
         self.remaining -= 64
         if isinstance(value, Mapping):
             result: dict[str, Any] = {}
+            mime = value.get("mimeType") or value.get("media_type")
+            image_blob = self._omit_images and isinstance(mime, str) and mime.startswith("image/")
             for key, item in value.items():
                 if self.remaining < 64:
                     result["_truncated"] = True
                     break
                 name = self.text(key) if isinstance(key, str) else "<non-string key>"
-                if (
+                if image_blob and key == "data":
+                    result[name] = "[IMAGE DATA OMITTED]"
+                elif (
                     isinstance(key, str)
                     and not (key in _TOKEN_COUNT_KEYS and (type(item) is int or item is None))
                     and any(part in key.casefold() for part in _SENSITIVE_KEYS)
@@ -116,6 +130,8 @@ class _Redactor:
                 items.append(self.visit(item, depth + 1))
             return items
         if isinstance(value, str):
+            if self._omit_images and value.startswith("data:image/"):
+                return "[IMAGE DATA OMITTED]"
             return self.text(value)
         if value is None or isinstance(value, bool):
             return value
@@ -128,9 +144,15 @@ class _Redactor:
         return f"<{type(value).__name__}>"
 
 
-def redact_payload(value: Any, *, secrets: Iterable[str] = (), max_chars: int = 256 * 1024) -> Any:
+def redact_payload(
+    value: Any,
+    *,
+    secrets: Iterable[str] = (),
+    max_chars: int = 256 * 1024,
+    omit_images: bool = False,
+) -> Any:
     """Return an independent JSON-compatible snapshot with credential values masked."""
-    return _Redactor(secrets, max_chars).visit(value)
+    return _Redactor(secrets, max_chars, omit_images=omit_images).visit(value)
 
 
 def _json_size(value: object) -> int:

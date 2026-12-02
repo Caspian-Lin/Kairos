@@ -123,19 +123,14 @@ export function App() {
             title={sidebarCollapsed ? "展开主侧栏" : "收起主侧栏"}
             onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
           >
-            {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
           </button>
-          <span className="brand-mark" aria-hidden="true">
-            K
-          </span>
-          <span>Kairos 管理台</span>
+          <span>Kairos</span>
         </div>
-        <div className="topbar-right">
-          <span className="conn-pill" data-state={connState} role="status">
-            <span className="conn-dot" />
-            {connLabel}
-          </span>
-        </div>
+        <span className="conn-status" data-state={connState} role="status">
+          <span className="conn-dot" />
+          {connLabel}
+        </span>
       </header>}
 
       <div className="shell" data-sidebar-collapsed={sidebarCollapsed} data-focused={focused}>

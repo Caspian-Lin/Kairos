@@ -447,6 +447,9 @@ async def test_stream_tracks_first_and_last_visible_text_and_usage(
     [operation] = operations
     [attempt] = operation["attempts"]
     marks = attempt["marks"]
+    assert attempt["response_events"] == prefix + text_events + suffix
+    assert "messages" in attempt["request_json"] or api_format != "openai_chat_completions"
+    assert _API_KEY not in json.dumps(attempt)
     assert attempt["text_chunks"] == 2
     assert (
         marks["request_dispatched"]
@@ -456,6 +459,35 @@ async def test_stream_tracks_first_and_last_visible_text_and_usage(
         <= marks["response_complete"]
     )
     assert operation["stage"] == "main_llm" and operation["output"] == "收到"
+
+
+async def test_cancelled_model_request_preserves_the_sent_body_without_a_fake_response(
+    make_router: RouterFactory,
+) -> None:
+    sent = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        await request.extensions["trace"]("http2.send_request_body.complete", {})
+        sent.set()
+        await asyncio.Future()
+        raise AssertionError("The caller should cancel while waiting for response headers")
+
+    operations = []
+    client = make_router(handle)
+    with capture_operations(operations):
+        task = asyncio.create_task(client.chat_completion("chat_model", _MESSAGES))
+        async with asyncio.timeout(1):
+            await sent.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    [operation] = operations
+    [attempt] = operation["attempts"]
+    assert operation["status"] == attempt["status"] == "cancelled"
+    assert attempt["request_json"]["messages"][-1]["content"] == "你好"
+    assert "request_sent" in attempt["marks"]
+    assert "response_headers" not in attempt["marks"]
+    assert "response_json" not in attempt
 
 
 @pytest.mark.parametrize(

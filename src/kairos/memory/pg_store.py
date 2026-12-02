@@ -5,7 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 
@@ -42,6 +42,7 @@ _INSERT_MESSAGE = """
     )
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     ON CONFLICT (bot_id, group_id, msg_id) DO NOTHING
+    RETURNING id
 """
 
 _SELECT_RECENT_MESSAGES = """
@@ -83,6 +84,7 @@ _INSERT_AUDIT_LOG = """
         stale_action, latency_ms, human_label, created_at, action_type, target_msg_id, emoji_id
     )
     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    RETURNING id
 """
 
 _INSERT_SUMMARY = """
@@ -380,8 +382,8 @@ class PgStore:
             raise RuntimeError("PgStore has no open connection pool.")
         return pool
 
-    async def save_message(self, msg: NormalizedMessage) -> None:
-        await self._connected_pool().execute(
+    async def save_message(self, msg: NormalizedMessage) -> int | Literal[False]:
+        row = await self._connected_pool().fetchrow(
             _INSERT_MESSAGE,
             msg.bot_id,
             msg.group_id,
@@ -394,6 +396,7 @@ class PgStore:
             msg.created_at,
             msg.event_kind,
         )
+        return int(row["id"]) if row is not None else False
 
     async def load_recent_messages(
         self, bot_id: str, group_id: int, limit: int = 40
@@ -476,8 +479,8 @@ class PgStore:
         )
         return _restored_messages(rows)
 
-    async def save_audit_log(self, record: AuditRecord) -> None:
-        await self._connected_pool().execute(
+    async def save_audit_log(self, record: AuditRecord) -> int:
+        row_id = await self._connected_pool().fetchval(
             _INSERT_AUDIT_LOG,
             record.bot_id,
             record.group_id,
@@ -493,6 +496,7 @@ class PgStore:
             record.target_msg_id,
             record.emoji_id,
         )
+        return int(row_id)
 
     async def save_summary(self, summary: ContextSummary) -> None:
         await self._connected_pool().execute(

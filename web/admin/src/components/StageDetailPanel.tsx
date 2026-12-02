@@ -1,10 +1,11 @@
 import { useState } from "react";
+import type { ReactNode } from "react";
 import { Code2, Layers } from "lucide-react";
 import type { ApiClient } from "../api";
 import type { PipelineStep, PipelineTrace } from "../types";
 import {
   OUTCOME_LABELS, REACTION_STATUS_LABELS, STAGE_META,
-  emojiLabel, exactGroupId, formatMs, formatTime, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
+  emojiLabel, exactGroupId, formatTime, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
 } from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
 
@@ -40,6 +41,7 @@ interface StageDetailPanelProps {
   api: ApiClient;
   trace: PipelineTrace;
   hasIndividualSends: boolean;
+  children?: ReactNode;
 }
 
 function asNumber(v: unknown): number | null {
@@ -73,12 +75,11 @@ function Kv({ label, value, mono = false }: { label: string; value: string | num
   );
 }
 
-export function StageDetailPanel({ step, api, trace, hasIndividualSends }: StageDetailPanelProps) {
+export function StageDetailPanel({ step, api, trace, hasIndividualSends, children }: StageDetailPanelProps) {
   const [showRaw, setShowRaw] = useState(false);
   const meta = STAGE_META[step.stage] ?? {
     code: step.stage,
     title: step.stage,
-    subtitle: "",
   };
   const d = step.detail || {};
 
@@ -97,8 +98,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
         const tiers: Record<string, string> = { calm: "平稳", active: "活跃", burst: "突发", fast: "快速通道" };
         return <div className="kv-grid">
           <Kv label="窗口档位" value={tiers[asString(d.tier)] ?? asString(d.tier)} />
-          <Kv label="合并等待" value={formatMs(step.latency_ms)} mono />
-          <Kv label="流水线锁等待" value={formatMs(asNumber(d.lock_wait_ms))} mono />
           <Kv label="入站速率" value={`${asNumber(d.inbound_rate_per_min) ?? "—"} 条/分`} />
         </div>;
       }
@@ -109,14 +108,17 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
         </div>;
       case "archive":
         return asNumber(d.completed_writes) !== null
-          ? <div className="kv-grid"><Kv label="完成写入" value={`${d.completed_writes} 次`} /></div>
+          ? <div className="group-send-receipt tabular">
+              <span>完成写入 {String(d.completed_writes)} 条</span>
+              {!!d.duplicate_writes && <span>重复记录 {String(d.duplicate_writes)} 条</span>}
+              {!!d.failed_writes && <span>失败 {String(d.failed_writes)} 条</span>}
+            </div>
           : <p className="stage-status-note">{step.status === "skipped" ? "本阶段没有归档任务。" : "归档已进入写入队列。"}</p>;
       case "note_commit":
         return <p className="stage-status-note">{step.status === "ok" ? "便签已写入 M1 工作台。" : "本次便签未写入 M1。"}</p>;
       case "L0_ingest": {
         const buf = asNumber(d.buffer_size);
         const cap = asNumber(d.ring_buffer_limit);
-        const debounceMs = asNumber(d.debounce_wait_ms);
         const signals = [
           { label: "直接 @Bot", active: asBool(d.is_at_bot) },
           { label: "引用 Bot 消息", active: asBool(d.is_reply_to_bot) },
@@ -137,7 +139,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
             <div className="kv-grid">
               <Kv label="消息 ID 区间" value={d.msg_id === d.last_msg_id ? `m${d.msg_id ?? "—"}` : `m${d.msg_id} → m${d.last_msg_id}`} mono />
               <Kv label="规范化发言人" value={asString(d.sender_alias) || "—"} />
-              <Kv label="防抖等待耗时" value={debounceMs !== null ? formatMs(debounceMs) : "—"} mono />
               <Kv label="会话序号 seq" value={asNumber(d.seq) ?? "—"} mono />
               <Kv
                 label="RingBuffer 占用"
@@ -243,7 +244,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
                   <th scope="col">执行结果</th>
                   <th scope="col">目标消息</th>
                   <th scope="col">表情</th>
-                  <th scope="col">耗时</th>
                 </tr>
               </thead>
               <tbody>
@@ -261,7 +261,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
                       </td>
                       <td className="mono">{item.target_msg_id ? `m${String(item.target_msg_id)}` : "—"}</td>
                       <td>{preview && item.emoji_id ? `${preview} · #${String(item.emoji_id)}` : emojiLabel(item.emoji_id)}</td>
-                      <td className="mono">{formatMs(asNumber(item.latency_ms))}</td>
                     </tr>
                   );
                 })}
@@ -448,7 +447,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
             <div className="kv-grid">
               <Kv label="实际模型" value={asString(d.model) || "—"} mono />
               <Kv label="配置槽位" value={asString(d.model_slot) || "chat"} mono />
-              <Kv label="上游延迟" value={formatMs(asNumber(d.llm_latency_ms) ?? step.latency_ms)} mono />
               <Kv label="输入 Token" value={asNumber(d.prompt_usage)?.toLocaleString() ?? "—"} mono />
               <Kv label="输出 Token" value={asNumber(d.completion_usage)?.toLocaleString() ?? "—"} mono />
               <Kv label="输出字符数" value={asNumber(d.output_chars) ?? "—"} mono />
@@ -472,7 +470,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
                       <div className="chips-row">
                         <strong className="mono">{asString(result.tool_name)}</strong>
                         <span className={`badge ${asBool(result.ok) ? "ok" : "error"}`}>{asBool(result.ok) ? "成功" : "失败"}</span>
-                        <span className="badge mono">{formatMs(asNumber(result.latency_ms))}</span>
                         {asBool(result.truncated) && <span className="badge filtered">已截断</span>}
                       </div>
                       <p>{asString(result.fact_summary) || asString(result.error_type) || "—"}</p>
@@ -658,15 +655,7 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
             <span className="mono">{meta.code}</span>
             <span>{meta.title}</span>
           </h2>
-          {meta.subtitle && (
-            <p className="stage-heading-sub">
-              {meta.subtitle}
-            </p>
-          )}
-          <div className="stage-heading-metrics">
-            <span className={`badge ${step.status}`}>{({ ok: "完成", error: "失败", skipped: "跳过", filtered: "结束" })[step.status]}</span>
-            {step.status !== "skipped" && <span className="tabular">{formatMs(step.latency_ms)}</span>}
-          </div>
+          <span className={`badge ${step.status}`}>{({ ok: "完成", error: "失败", skipped: "跳过", filtered: "结束" })[step.status]}</span>
         </div>
         <button
           type="button"
@@ -674,16 +663,18 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends }: Stage
           onClick={() => setShowRaw((prev) => !prev)}
         >
           <Code2 size={14} />
-          {showRaw ? "结构化视图" : "原始 JSON"}
+          {showRaw ? "结构化视图" : "阶段 JSON"}
         </button>
       </div>
       <div className="stage-detail-body">
-        {step.status === "error" && <div className="alert-banner" role="alert">{stepErrorSummary(step)}</div>}
+        {(step.status === "error" || (step.stage === "L1b_model_gate" && !!d.error_type)) &&
+          <div className="stage-warning" role="alert">{stepErrorSummary(step)}</div>}
         {showRaw ? (
           <pre className="code-block">{prettyJson(step)}</pre>
         ) : (
           renderStructured()
         )}
+        {children}
       </div>
     </div>
   );
