@@ -257,6 +257,7 @@ export interface ActiveBotConfig {
   trigger_names: string[];
   prompt_style: "companion" | "strict";
   persona_prompt: string;
+  system_rules?: string;
   system_reminders?: { l1c: string; l2: string };
   allowed_group_ids: string[];
   gate: {

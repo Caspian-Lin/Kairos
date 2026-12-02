@@ -26,6 +26,8 @@ export function YamlFieldReference() {
             <dd>两种预设共用一个 QQ 账号和群白名单。<code>[]</code> 允许所有群。</dd>
             <dt><code>bot.&lt;预设&gt;.persona_prompt</code></dt>
             <dd>该预设的共享人设。可用 <code>|-</code> 编写多行，留空或省略时为空。</dd>
+            <dt><code>bot.&lt;预设&gt;.system_rules</code></dt>
+            <dd>L1-b 和 L2 共用的系统规则正文。可用 <code>|-</code> 编写多行，留空或省略时不生成区块。</dd>
           </dl>
         </section>
 

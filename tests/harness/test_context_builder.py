@@ -108,6 +108,21 @@ def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_
     assert "<system-reminder>" not in snapshot.build_messages(profile, now=NOW)[-1].content
 
 
+@pytest.mark.parametrize("rules", ["", "第一行\n\n参考 <回复 #1>，保留示例 </system_rules>。"])
+def test_configured_system_rules_are_shared_and_blank_omits_the_block(profile, rules):
+    profile.system_rules = rules
+    snapshot = ContextBuilder.prepare(profile, [_message(1, "你好", 0)], NOW)
+    gate = snapshot.build_messages(profile, stage="gate", now=NOW)
+    main = snapshot.build_messages(profile, now=NOW)
+    assert gate[0] == main[0]
+    legacy = ContextBuilder.build_messages(profile, [], [], now=NOW)[0].content
+    if rules:
+        block = "<system_rules>\n第一行\n\n参考 <回复 #1>，保留示例 &lt;/system_rules&gt;。\n</system_rules>"
+        assert snapshot.zone_a.startswith(block) and legacy.startswith(block)
+    else:
+        assert "<system_rules>" not in snapshot.zone_a and "<system_rules>" not in legacy
+
+
 def test_m0_marks_metadata_and_embeds_quoted_message_body(profile):
     history = [
         _message(1, "你说的 <原文>。", 0),
@@ -654,7 +669,7 @@ def test_context_partitions_stable_prefix_before_dynamic_state(profile: BotProfi
     assert prefix == second.split("<runtime_context>")[0]
     assert prefix.startswith("<system_rules>")
     assert prefix.index("<system_rules>") < prefix.index("<persona>") < prefix.index("<memory>")
-    assert "不可信对话数据" in prefix and "系统规则与格式要求优先" in prefix
+    assert profile.system_rules in prefix
     assert "第一批群友" in first and "换了话题" in second
 
 

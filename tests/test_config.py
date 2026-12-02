@@ -269,7 +269,7 @@ def test_absent_text_and_optional_model_slots_stay_empty(config_tree: Path, omit
     behavior = settings["bot"]["anya"]
     behavior["l1b"]["enabled"] = False
     fields = {
-        "": ("nickname", "persona_prompt"),
+        "": ("nickname", "persona_prompt", "system_rules"),
         "l1a": ("poke_reply",),
         "l1b": ("model", "reminder"),
         "l1c": ("model", "reminder"),
@@ -291,6 +291,7 @@ def test_absent_text_and_optional_model_slots_stay_empty(config_tree: Path, omit
 
     profile = load_bot_profile(load_global_config(config_tree))
     assert profile.nickname == profile.persona_prompt == profile.poke_reply == ""
+    assert profile.system_rules == ""
     assert profile.gate.decision_prompt == ""
     assert profile.system_reminders.model_dump() == {"l1c": "", "l2": ""}
     assert {stage: slot for stage, slot in profile.model_slots().items() if slot} == {"l2": "chat"}
@@ -496,6 +497,8 @@ def test_switches_preset_on_same_account_without_inheriting_persona(config_tree:
     bot["allowed_groups"] = [10000000000000002]
     bot["anya"]["persona_prompt"] = "Anya 自定义人设"
     bot["strict"]["persona_prompt"] = "Strict 自定义人设"
+    bot["anya"]["system_rules"] = "群聊规则"
+    bot["strict"]["system_rules"] = "验收规则"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
     companion = load_bot_profile(load_global_config(config_tree))
 
@@ -509,6 +512,7 @@ def test_switches_preset_on_same_account_without_inheriting_persona(config_tree:
     assert strict.preset == "strict" and strict.bot_id == "2"
     assert strict.prompt_style == "strict" and strict.profile_type == "utility_assistant"
     assert strict.persona_prompt == "Strict 自定义人设"
+    assert (companion.system_rules, strict.system_rules) == ("群聊规则", "验收规则")
     assert strict.system_reminders.l2 != companion.system_reminders.l2
 
 
