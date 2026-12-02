@@ -767,7 +767,9 @@ async def test_e2e_reply_split_trigger_names_and_poke(
 async def test_preset_reactions_loop_back_to_gate_and_reach_main_model(
     tmp_path: Path, bot_id: str, store: _MemoryStore | PgStore
 ) -> None:
-    async with _replay(tmp_path, bot_id, store, use_preset=True, slow=True) as case:
+    async with _replay(
+        tmp_path, bot_id, store, use_preset=True, schedule={"enabled": False}
+    ) as case:
         assert not case.runtime.profile.schedule.enabled
         assert not case.runtime.profile.activity.enabled
         assert case.runtime.slow_brain is None

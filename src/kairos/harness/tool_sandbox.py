@@ -63,7 +63,9 @@ class EphemeralToolSandbox:
             return [_failure("unavailable", "round_limit") for _ in selected]
         allowed = {
             tool.name
-            for tool in self._registry.resolve_definitions(profile, [call.name for call in selected])
+            for tool in self._registry.resolve_definitions(
+                profile, [call.name for call in selected]
+            )
         }
         secrets = tuple(self._secrets()) if self._secrets is not None else ()
         return await asyncio.gather(
