@@ -1,6 +1,9 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
-import { HighlightStyle, indentUnit, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import {
+  HighlightStyle, foldAll, foldGutter, foldKeymap, foldService, foldedRanges, forceParsing,
+  indentUnit, syntaxHighlighting, syntaxTree, unfoldAll,
+} from "@codemirror/language";
 import { gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { Annotation, Compartment, EditorState, RangeSetBuilder, Transaction, countColumn } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, ViewUpdate, keymap, lineNumbers, showPanel } from "@codemirror/view";
@@ -24,6 +27,10 @@ const editorPhrases = EditorState.phrases.of({
   go: "跳转",
   "current match": "当前匹配",
   "on line": "行",
+  "Fold line": "折叠这一项",
+  "Unfold line": "展开这一项",
+  "folded code": "已折叠的内容",
+  unfold: "展开",
 });
 const yamlHighlightStyle = HighlightStyle.define([
   { tag: tags.definition(tags.propertyName), class: "yaml-key" },
@@ -64,6 +71,41 @@ const yamlIndentGuides = ViewPlugin.fromClass(class {
   }
 }, { decorations: (plugin) => plugin.decorations });
 
+const commentedSetting = /^#\s*[\w-]+:/;
+
+const yamlSectionFolding = foldService.of((state, from, to) => {
+  const line = state.doc.lineAt(from);
+  const indent = line.text.search(/\S/);
+  if (indent < 0) return null;
+
+  const start = line.from + indent;
+  const first = syntaxTree(state).resolveInner(start, 1);
+  const commentedKey = first.name === "Comment" && commentedSetting.test(line.text.slice(indent));
+  let pairEnd = 0;
+  if (!commentedKey) {
+    for (let node: typeof first | null = first; node?.from === start; node = node.parent) {
+      if (node.name === "Pair") {
+        pairEnd = node.to;
+        break;
+      }
+    }
+    if (!pairEnd) return null;
+  }
+
+  // Keep indented example settings with their header, including under a null value.
+  let end = to;
+  for (let number = line.number + 1; number <= state.doc.lines; number++) {
+    const next = state.doc.line(number);
+    const nextIndent = next.text.search(/\S/);
+    if (nextIndent < 0) continue;
+    if (nextIndent === indent && next.text[indent] === "#" &&
+        !commentedSetting.test(next.text.slice(indent))) continue;
+    if (nextIndent <= indent) break;
+    end = next.to;
+  }
+  return end > to && end >= pairEnd ? { from: to, to: end } : null;
+});
+
 function yamlPath(state: EditorState, position: number) {
   const line = state.doc.lineAt(position);
   const firstText = line.text.search(/\S/);
@@ -88,7 +130,10 @@ function yamlPathPanel(view: EditorView) {
   const refresh = () => view.requestMeasure({
     key: path,
     read() {
-      const cursor = view.state.selection.main.from;
+      let cursor = view.state.selection.main.from;
+      foldedRanges(view.state).between(cursor, cursor, (from, to) => {
+        if (from < cursor && cursor <= to) cursor = view.state.doc.lineAt(from).from;
+      });
       const { top, bottom } = view.lineBlockAt(cursor);
       const visibleTop = view.scrollDOM.scrollTop - view.documentPadding.top;
       const visibleBottom = visibleTop + view.scrollDOM.clientHeight;
@@ -113,6 +158,7 @@ function yamlPathPanel(view: EditorView) {
     },
     update(update: ViewUpdate) {
       if (update.selectionSet || update.docChanged || update.geometryChanged ||
+          foldedRanges(update.startState) !== foldedRanges(update.state) ||
           syntaxTree(update.startState) !== syntaxTree(update.state)) refresh();
     },
     destroy() {
@@ -125,6 +171,8 @@ export interface YamlEditorHandle {
   jumpTo: (line: number, column: number) => void;
   openSearch: () => void;
   openGoToLine: () => void;
+  foldTopLevel: () => void;
+  unfoldAll: () => void;
 }
 
 interface YamlEditorProps {
@@ -154,11 +202,13 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       parent: container.current,
       extensions: [
         lineNumbers(),
+        foldGutter(),
         history(),
-        keymap.of([...searchKeymap, ...defaultKeymap, ...historyKeymap]),
+        keymap.of([...searchKeymap, ...foldKeymap, ...defaultKeymap, ...historyKeymap]),
         search({ top: true, literal: true }),
         editorPhrases,
         yaml(),
+        yamlSectionFolding,
         showPanel.of(yamlPathPanel),
         yamlIndentGuides,
         indentUnit.of("  "),
@@ -217,6 +267,15 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
     },
     openGoToLine() {
       if (view.current) gotoLine(view.current);
+    },
+    foldTopLevel() {
+      const editor = view.current;
+      if (!editor) return;
+      forceParsing(editor, editor.state.doc.length, 50);
+      foldAll(editor);
+    },
+    unfoldAll() {
+      if (view.current) unfoldAll(view.current);
     },
     jumpTo(line, column) {
       const editor = view.current;

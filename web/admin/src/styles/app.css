@@ -1523,6 +1523,14 @@ button.timing-row {
   border-color: var(--line);
 }
 
+.config-yaml .cm-foldGutter .cm-gutterElement {
+  padding-inline: 5px;
+  color: var(--ink-secondary);
+}
+
+.config-yaml .cm-foldGutter span { display: block; }
+.config-yaml .cm-foldGutter span:hover { color: var(--accent); }
+
 .config-yaml .cm-panels {
   background: var(--surface);
   color: var(--ink);

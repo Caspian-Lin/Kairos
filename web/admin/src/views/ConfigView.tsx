@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Eye, ListOrdered, Maximize, Minimize, RefreshCw, Save, Search } from "lucide-react";
+import { ChevronsDownUp, ChevronsUpDown, Eye, ListOrdered, Maximize, Minimize, RefreshCw, Save, Search } from "lucide-react";
 import { YamlEditError, type ApiClient } from "../api";
 import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
 import { YamlFieldReference } from "../components/YamlFieldReference";
@@ -175,6 +175,12 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
             </button>
             <button type="button" onClick={() => yamlEditor.current?.openGoToLine()} disabled={!editor}>
               <ListOrdered size={14} aria-hidden="true" /> 跳到行
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.foldTopLevel()} disabled={!editor}>
+              <ChevronsDownUp size={14} aria-hidden="true" /> 折叠顶层
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.unfoldAll()} disabled={!editor}>
+              <ChevronsUpDown size={14} aria-hidden="true" /> 全部展开
             </button>
             <button type="button" onClick={readFromDisk} disabled={busy}>
               <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
