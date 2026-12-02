@@ -94,6 +94,13 @@ export interface PipelineOperation extends OperationTiming {
   completion_tokens?: number | null;
   attempts?: OperationTiming[];
   msg_id?: string;
+  retcode?: number;
+  group_message?: {
+    group_id: string;
+    segments: string[];
+    preview: string;
+    reply_to_msg_id: string | null;
+  };
 }
 
 export interface HistoryMessage {

@@ -114,7 +114,7 @@ export const STAGE_META: Record<
     band: 2,
   },
   archive: {
-    code: "PG", title: "归档与审计", subtitle: "保存已发送消息和决策记录", band: 2,
+    code: "PG", title: "归档与审计", subtitle: "从首笔进入归档队列到最后一笔完成，期间可并行发送", band: 2,
   },
   epoch_compact: { code: "Epoch", title: "生成上下文摘要", subtitle: "整理将离开当前纪元的消息", band: 2 },
   epoch_commit: { code: "M0", title: "写入新纪元", subtitle: "保存摘要并保留尾部消息", band: 2 },

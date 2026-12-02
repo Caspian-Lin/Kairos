@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
-import { OperationDetails, operationStageName } from "../components/OperationDetails";
+import { OperationDetails } from "../components/OperationDetails";
 import { StageDetailPanel } from "../components/StageDetailPanel";
 import type { PipelineStep, PipelineTrace, StatusPayload } from "../types";
 import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
@@ -13,6 +13,8 @@ interface TracesViewProps {
   authNonce: number;
   initialBotFilter?: string;
   initialTraceId?: string;
+  focused: boolean;
+  onFocusChange: (focused: boolean) => void;
   onError: (msg: string) => void;
   onCountChange?: (count: number) => void;
 }
@@ -53,6 +55,8 @@ export function TracesView({
   authNonce,
   initialBotFilter = "",
   initialTraceId = "",
+  focused,
+  onFocusChange,
   onError,
   onCountChange,
 }: TracesViewProps) {
@@ -60,7 +64,6 @@ export function TracesView({
   const [groupFilter, setGroupFilter] = useState("");
   const [outcomeFilter, setOutcomeFilter] = useState("");
   const [eventFilter, setEventFilter] = useState("");
-  const [focused, setFocused] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [paused, setPaused] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
@@ -73,11 +76,33 @@ export function TracesView({
   const [detailError, setDetailError] = useState("");
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [selectedStage, setSelectedStage] = useState<string>("L0_ingest");
+  const focusButton = useRef<HTMLButtonElement>(null);
+  const stageDetails = useRef<HTMLElement>(null);
   const detail = loadedDetail?.trace_id === selectedId ? loadedDetail : null;
 
   useEffect(() => {
     if (initialBotFilter) setBotFilter(initialBotFilter);
   }, [initialBotFilter]);
+
+  useEffect(() => {
+    if (!focused) return;
+    function exitOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        onFocusChange(false);
+        window.requestAnimationFrame(() => focusButton.current?.focus({ preventScroll: true }));
+      }
+    }
+    window.addEventListener("keydown", exitOnEscape);
+    return () => window.removeEventListener("keydown", exitOnEscape);
+  }, [focused, onFocusChange]);
+
+  useEffect(() => {
+    if (focused) window.scrollTo(0, 0);
+  }, [focused]);
+
+  useEffect(() => {
+    if (stageDetails.current) stageDetails.current.scrollTop = 0;
+  }, [detail?.trace_id, selectedStage]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -200,7 +225,7 @@ export function TracesView({
         t.input_preview.toLowerCase().includes(q) ||
         t.sender_alias.toLowerCase().includes(q) ||
         t.msg_id.toLowerCase().includes(q) ||
-      (EVENT_LABELS[t.event_type ?? "message"] ?? "").includes(q) ||
+        (EVENT_LABELS[t.event_type ?? "message"] ?? "").includes(q) ||
         t.outcome.toLowerCase().includes(q)
     );
   }, [items, detail, pinnedId, searchText]);
@@ -220,33 +245,46 @@ export function TracesView({
     setSelectedId(null);
   };
   const operations = detail?.operations ?? [];
-  const stagesWithOperations = [...new Set(operations.map((operation) => operation.stage))];
   const activeOperations = operations.filter((operation) => operation.stage === activeStep?.stage);
+  const isMain = activeStep?.stage === "main_llm";
+  const showLegacyMain = isMain && activeStep.status === "ok" &&
+    !activeOperations.some((operation) => operation.kind === "llm");
   const special = detail?.event_type !== undefined && detail.event_type !== "message";
+  const group = detail ? exactGroupId(detail) : null;
 
   return (
-    <section>
-      <div className="view-header">
-        <div>
-          <h1>消息决策流水线</h1>
-        </div>
-        <div className="actions-row">
-          <button type="button" onClick={() => setPaused((p) => !p)}>
-            {paused ? <Play size={14} /> : <Pause size={14} />}
-            {paused ? "恢复实时流" : "暂停实时流"}
-          </button>
-          <button type="button" onClick={() => setReloadTick((t) => t + 1)}>
-            <RefreshCw size={14} />
-            刷新
-          </button>
-          <button type="button" aria-pressed={focused} onClick={() => setFocused((value) => !value)}>
-            {focused ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
-            {focused ? "显示记录列表" : "专注详情"}
-          </button>
-        </div>
+    <section className="trace-screen" data-focused={focused}>
+      <div className={focused ? "trace-focus-toolbar" : "view-header"}>
+        <h1>消息决策流水线</h1>
+        {focused ? null : (
+          <div className="actions-row">
+            <button type="button" onClick={() => setPaused((p) => !p)}>
+              {paused ? <Play size={14} /> : <Pause size={14} />}
+              {paused ? "恢复实时流" : "暂停实时流"}
+            </button>
+            <button type="button" onClick={() => setReloadTick((t) => t + 1)}>
+              <RefreshCw size={14} />
+              刷新
+            </button>
+          </div>
+        )}
+        <button
+          ref={focusButton}
+          type="button"
+          className={focused ? "trace-exit-focus" : ""}
+          aria-pressed={focused}
+          onClick={() => {
+            onFocusChange(!focused);
+            window.requestAnimationFrame(() => focusButton.current?.focus({ preventScroll: true }));
+          }}
+        >
+          {focused ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+          {focused ? "退出专注" : "专注详情"}
+          {focused && <kbd>Esc</kbd>}
+        </button>
       </div>
 
-      <div className="filter-bar">
+      {!focused && <div className="filter-bar" aria-label="流水线筛选">
         <label className="field">
           <span>Bot ID</span>
           <select value={botFilter} onChange={(e) => {
@@ -300,7 +338,7 @@ export function TracesView({
             placeholder="搜索消息正文、发言人、消息 ID…"
           />
         </label>
-      </div>
+      </div>}
 
       <div className="trace-layout" data-focused={focused}>
         {!focused && <div className="panel trace-list" aria-label="流水线执行记录">
@@ -357,41 +395,27 @@ export function TracesView({
           )}
         </div>}
 
-        <div className="trace-detail-stack">
-          <div className="panel">
+        <div className="trace-workspace">
+          <div className="trace-flow-column">
             {detail && (
-              <>
-                <div className="trace-summary-bar">
-                  <div>
-                    <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-                      <strong className="mono" style={{ fontSize: "1.02rem" }}>
-                        {special ? EVENT_LABELS[detail.event_type ?? ""] ?? detail.event_type : `消息 ${detail.msg_id}`}
-                      </strong>
-                      <span className={`badge ${detail.outcome}`}>{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}</span>
-                      <span className="badge mono">总耗时 {formatMs(detail.total_latency_ms)}</span>
-                    </div>
-                    <div style={{ fontSize: "0.82rem", color: "var(--ink-secondary)", marginTop: 3 }}>
-                      Bot <span className="mono">{detail.bot_id}</span>
-                      {exactGroupId(detail) && <span className="mono"> · 群 {exactGroupId(detail)}</span>}
-                      {detail.sender_alias && <strong> · {detail.sender_alias}</strong>}
-                      {special && detail.msg_id && <span className="mono"> · 来源消息 {detail.msg_id}</span>}
-                      {" · "}
-                      <span className="mono">{formatTime(detail.started_at)}</span>
-                    </div>
-                  </div>
+              <section className="panel trace-overview" aria-label="本次执行">
+                <div className="trace-overview-title">
+                  <h2>{special ? EVENT_LABELS[detail.event_type ?? ""] ?? detail.event_type : `消息 ${detail.msg_id}`}</h2>
+                  <span className={`badge ${detail.outcome}`}>{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}</span>
+                  {focused && activeStep && <a className="trace-jump-details" href="#trace-stage-details">阶段详情</a>}
                 </div>
-
-                <div className="trace-input-quote">
-                  <span style={{ color: "var(--ink-muted)", fontSize: "0.78rem", marginRight: 6 }}>
-                    {special ? "触发事件" : "触发输入"}
-                  </span>
-                  {detail.input_preview || "（空内容）"}
+                <div className="trace-overview-meta tabular">
+                  <span>Bot {detail.bot_id}</span>
+                  {group && <span>群 {group}</span>}
+                  {detail.sender_alias && <span>{detail.sender_alias}</span>}
+                  {special && detail.msg_id && <span>来源消息 {detail.msg_id}</span>}
+                  <time dateTime={detail.started_at}>{formatTime(detail.started_at)}</time>
                 </div>
-
-              </>
+                <p className="trace-overview-input">{detail.input_preview || "（空内容）"}</p>
+              </section>
             )}
             {(detailError || (selectedId && loadingDetail)) && (
-              <div className="panel-pad" role="status">{detailError || "正在加载执行详情…"}</div>
+              <div className="panel panel-pad" role="status">{detailError || "正在加载执行详情…"}</div>
             )}
             <PipelineFlowchart
               trace={detail}
@@ -400,27 +424,18 @@ export function TracesView({
             />
           </div>
 
-          {detail && (
-            <>
-              {stagesWithOperations.length > 0 && (
-                <div className="panel operation-nav">
-                  <strong>请求与写入</strong>
-                  {stagesWithOperations.map((stage) => (
-                    <button key={stage} type="button" aria-pressed={activeStep?.stage === stage}
-                      onClick={() => setSelectedStage(stage)}>
-                      {operationStageName(stage)}
-                    </button>
-                  ))}
-                </div>
-              )}
-              {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
+          {detail && activeStep && (
+            <section ref={stageDetails} className="trace-selection" id="trace-stage-details" aria-label="阶段详情">
+              <StageDetailPanel key={`detail:${activeStep.stage}`} step={activeStep} api={api} trace={detail}
+                hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)} />
               {activeOperations.length > 0 && (
-                <OperationDetails key={activeStep?.stage} operations={activeOperations} mainContext={detail.request_context} />
+                <OperationDetails key={`operations:${activeStep.stage}`} operations={activeOperations}
+                  mainContext={isMain ? detail.request_context : undefined} />
               )}
-              {detail.request_context && !activeOperations.some((operation) => operation.stage === "main_llm") && (
+              {showLegacyMain && detail.request_context && (
                 <ContextInspector context={detail.request_context} title="本轮主模型请求" />
               )}
-            </>
+            </section>
           )}
         </div>
       </div>

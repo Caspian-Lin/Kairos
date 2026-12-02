@@ -1,11 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   Eye,
   FolderOpen,
   Network,
   GitBranch,
   History,
+  PanelLeftClose,
+  PanelLeftOpen,
   ScrollText,
   Server,
   SlidersHorizontal,
@@ -32,6 +33,9 @@ export function App() {
   const [globalError, setGlobalError] = useState("");
   const [view, setView] = useState<ViewKey>("traces");
   const [configVisited, setConfigVisited] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [traceFocused, setTraceFocused] = useState(false);
+  const focused = view === "traces" && traceFocused;
 
   const [selectedBot, setSelectedBot] = useState("");
   const [traceBotFilter, setTraceBotFilter] = useState("");
@@ -108,13 +112,23 @@ export function App() {
 
   return (
     <>
-      <header className="topbar">
+      {!focused && <header className="topbar">
         <div className="brand">
+          <button
+            className="ghost sidebar-toggle"
+            type="button"
+            aria-label={sidebarCollapsed ? "展开主侧栏" : "收起主侧栏"}
+            aria-expanded={!sidebarCollapsed}
+            aria-controls="admin-sidebar"
+            title={sidebarCollapsed ? "展开主侧栏" : "收起主侧栏"}
+            onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
           <span className="brand-mark" aria-hidden="true">
             K
           </span>
           <span>Kairos 管理台</span>
-          <span className="brand-sub">消息流水线与运行配置</span>
         </div>
         <div className="topbar-right">
           <span className="conn-pill" data-state={connState} role="status">
@@ -122,34 +136,29 @@ export function App() {
             {connLabel}
           </span>
         </div>
-      </header>
+      </header>}
 
-      <div className="shell">
-        <nav className="sidebar" aria-label="管理功能">
+      <div className="shell" data-sidebar-collapsed={sidebarCollapsed} data-focused={focused}>
+        {!focused && <nav id="admin-sidebar" className="sidebar" aria-label="管理功能">
           {navItems.map((item) => (
             <button
               key={item.key}
               type="button"
               className="nav-btn"
+              aria-label={item.label}
               aria-pressed={view === item.key}
+              title={sidebarCollapsed ? item.label : undefined}
               onClick={() => {
                 setGlobalError("");
                 setView(item.key);
               }}
             >
               {item.icon}
-              <span>{item.label}</span>
-              {item.count !== undefined && <span className="nav-count mono">{item.count}</span>}
+              <span className="nav-label">{item.label}</span>
+              {item.count !== undefined && <span className="nav-count tabular">{item.count}</span>}
             </button>
           ))}
-          <div className="sidebar-foot">
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <Activity size={13} />
-              <span>仅绑定 127.0.0.1</span>
-            </div>
-            <div>静态构建 · 生产部署可关闭</div>
-          </div>
-        </nav>
+        </nav>}
 
         <main className="main-area">
           {connState === "auth" && (
@@ -186,6 +195,8 @@ export function App() {
               authNonce={authNonce}
               initialBotFilter={traceBotFilter}
               initialTraceId={traceFocus}
+              focused={focused}
+              onFocusChange={setTraceFocused}
               onError={handleError}
               onCountChange={setTraceCount}
             />
