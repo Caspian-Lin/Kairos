@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 _ENV_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -75,6 +76,7 @@ class LLMModelConfig(_ConfigModel):
     timeout_read: float = Field(default=20.0, gt=0)
     max_retries: int = Field(default=2, ge=0)
     max_concurrency: int = Field(default=5, gt=0)
+    rpm_limit: int | None = Field(default=None, gt=0)
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
     thinking_level: LLMThinkingLevel | None = None
@@ -161,6 +163,51 @@ class DebounceConfig(_ConfigModel):
     mention_seconds: float = Field(default=0.5, ge=0)
 
 
+class CoalesceConfig(_ConfigModel):
+    calm_rate_max: int = Field(default=8, gt=0)
+    active_rate_max: int = Field(default=25, gt=0)
+    calm_quiet_seconds: float = Field(default=2.0, ge=0)
+    calm_max_seconds: float = Field(default=5.0, gt=0)
+    calm_max_batch: int = Field(default=4, gt=0)
+    active_quiet_seconds: float = Field(default=4.0, ge=0)
+    active_max_seconds: float = Field(default=12.0, gt=0)
+    active_max_batch: int = Field(default=8, gt=0)
+    burst_quiet_seconds: float = Field(default=8.0, ge=0)
+    burst_max_seconds: float = Field(default=25.0, gt=0)
+    burst_max_batch: int = Field(default=15, gt=0)
+    fast_quiet_seconds: float = Field(default=0.5, ge=0)
+    fast_max_seconds: float = Field(default=1.5, gt=0)
+    hysteresis_down_seconds: float = Field(default=60.0, ge=0)
+    rpm_soft_ratio: float = Field(default=0.70, gt=0, lt=1)
+    rpm_hard_ratio: float = Field(default=0.90, gt=0, le=1)
+
+    @model_validator(mode="after")
+    def validate_tiers(self) -> Self:
+        if self.calm_rate_max >= self.active_rate_max:
+            raise ValueError("calm_rate_max must be less than active_rate_max")
+        if self.rpm_soft_ratio >= self.rpm_hard_ratio:
+            raise ValueError("rpm_soft_ratio must be less than rpm_hard_ratio")
+        for tier, quiet, maximum in (
+            ("calm", self.calm_quiet_seconds, self.calm_max_seconds),
+            ("active", self.active_quiet_seconds, self.active_max_seconds),
+            ("burst", self.burst_quiet_seconds, self.burst_max_seconds),
+            ("fast", self.fast_quiet_seconds, self.fast_max_seconds),
+        ):
+            if quiet > maximum:
+                raise ValueError(
+                    f"{tier}_quiet_seconds must be less than or equal to {tier}_max_seconds"
+                )
+        return self
+
+
+class EmojiCatalogConfig(_ConfigModel):
+    qface_index_path: str = Field(default="data/emoji/qface_index_v2.json", min_length=1)
+    refresh_interval_hours: int = Field(default=6, gt=0)
+    inject_limit: int = Field(default=20, ge=15, le=25)
+    fail_cooldown_days: int = Field(default=7, gt=0)
+    debug_probe_enabled: bool = False
+
+
 class RateLimitConfig(_ConfigModel):
     cooldown_seconds: float = Field(default=3.0, ge=0)
     peer_bot_max_turns: int = Field(default=2, ge=0)
@@ -178,9 +225,9 @@ class StaleCheckConfig(_ConfigModel):
 
 
 _DEFAULT_GATE_DECISION_PROMPT = (
-    "话题完全无关或很不感兴趣时，选择 silent 保持沉默。\n"
-    "一句表情就能清楚回应时，选择 react。收到本轮反馈回执后，根据上下文决定继续反馈、放行或结束。\n"
-    "话题让我感兴趣，或对方明确回应了我之前的话，应当回复时，选择 pass。"
+    "话题无关且无需接话时保持沉默。\n"
+    "适合用表情表达简短反馈时，可以给出贴表情意图。\n"
+    "话题让我感兴趣，或对方明确回应了我之前的话且需要接话时，发出回复。"
 )
 
 
@@ -193,10 +240,20 @@ class GateConfig(_ConfigModel):
     recent_messages_limit: int = Field(default=12, gt=0)
     timeout_seconds: float = Field(default=6.0, gt=0)
     fail_open: bool = False
-    energy_max: float = Field(default=100.0, gt=0)
-    energy_recover_per_min: float = Field(default=5.0, ge=0)
-    energy_cost_reply: float = Field(default=25.0, ge=0)
-    energy_cost_react: float = Field(default=5.0, ge=0)
+    temperature: float = Field(default=0.3, ge=0, le=2)
+    pass_reason_to_main: bool = True
+    memory_snapshot_enabled: bool = True
+
+
+class _LegacyRuntimeGateConfig(GateConfig):
+    """Bridge older callers until the runtime switches to dynamic coalescing."""
+
+    energy_max: SkipJsonSchema[float] = Field(default=100.0, gt=0, exclude=True, repr=False)
+    energy_recover_per_min: SkipJsonSchema[float] = Field(
+        default=5.0, ge=0, exclude=True, repr=False
+    )
+    energy_cost_reply: SkipJsonSchema[float] = Field(default=25.0, ge=0, exclude=True, repr=False)
+    energy_cost_react: SkipJsonSchema[float] = Field(default=5.0, ge=0, exclude=True, repr=False)
 
 
 class CompactionConfig(_ConfigModel):
@@ -209,6 +266,8 @@ class CompactionConfig(_ConfigModel):
     keep_recent_messages: int = Field(default=16, gt=0)
     summary_max_tokens: int = Field(default=300, gt=0)
     max_persisted_summaries: int = Field(default=3, gt=0)
+    epoch_soft_messages: int = Field(default=30, gt=0)
+    epoch_trigger_messages: int = Field(default=65, gt=0)
 
     @model_validator(mode="after")
     def validate_compaction_target(self) -> Self:
@@ -217,7 +276,13 @@ class CompactionConfig(_ConfigModel):
             "trigger_tokens",
         } <= self.model_fields_set and self.target_summary_tokens >= self.trigger_tokens:
             raise ValueError("target_summary_tokens must be less than trigger_tokens")
+        if self.epoch_soft_messages >= self.epoch_trigger_messages:
+            raise ValueError("epoch_soft_messages must be less than epoch_trigger_messages")
         return self
+
+
+type ClockHour = Annotated[int, Field(ge=0, le=23)]
+type NonNegativeMinutes = Annotated[int, Field(ge=0)]
 
 
 class MemoryConfig(_ConfigModel):
@@ -226,10 +291,25 @@ class MemoryConfig(_ConfigModel):
     max_notes_recalled: int = Field(default=5, ge=0)
     max_impressions_recalled: int = Field(default=10, ge=0)
     note_extract_interval_messages: int = Field(default=12, gt=0)
+    m1_max_items: int = Field(default=12, ge=1, le=12)
+    m1_max_notes: int = Field(default=3, ge=0, le=3)
+    m1_note_ttl_hours: float = Field(default=4.0, gt=0)
+    memory_snapshot_max_tokens: int = Field(default=600, ge=1, le=600)
+    normal_budget: float = Field(default=10.0, gt=0)
+    deep_budget: float = Field(default=30.0, gt=0)
+    associative_auto_enabled: bool = False
+    associative_cooldown_seconds: float = Field(default=60.0, gt=0)
+    associative_timeout_seconds: float = Field(default=6.0, gt=0, le=6)
+    dreaming_mode: Literal["off", "dry_run", "active"] = "dry_run"
+    dreaming_hour_local: ClockHour = 4
 
-
-type ClockHour = Annotated[int, Field(ge=0, le=23)]
-type NonNegativeMinutes = Annotated[int, Field(ge=0)]
+    @model_validator(mode="after")
+    def validate_memory_limits(self) -> Self:
+        if self.m1_max_notes > self.m1_max_items:
+            raise ValueError("m1_max_notes must be less than or equal to m1_max_items")
+        if self.normal_budget > self.deep_budget:
+            raise ValueError("normal_budget must be less than or equal to deep_budget")
+        return self
 
 
 class ScheduleConfig(_ConfigModel):
@@ -320,11 +400,13 @@ class BotBehaviorConfig(_ConfigModel):
     trigger_mode: Literal["mention_only", "all_with_veto"] | None = Field(default=None, repr=False)
     debug_groups: list[int] = Field(default_factory=list)
     debounce: DebounceConfig = Field(default_factory=DebounceConfig)
+    coalesce: CoalesceConfig = Field(default_factory=CoalesceConfig)
+    emoji_catalog: EmojiCatalogConfig = Field(default_factory=EmojiCatalogConfig)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     stale_check: StaleCheckConfig = Field(default_factory=StaleCheckConfig)
     poke_reply: str = Field(default="QAQ", max_length=80)
     ring_buffer_size: int = Field(default=40, gt=0)
-    gate: GateConfig = Field(default_factory=GateConfig)
+    gate: _LegacyRuntimeGateConfig = Field(default_factory=_LegacyRuntimeGateConfig)
     compaction: CompactionConfig = Field(default_factory=CompactionConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
@@ -347,6 +429,8 @@ class BotBehaviorConfig(_ConfigModel):
 
     @field_validator(
         "debounce",
+        "coalesce",
+        "emoji_catalog",
         "rate_limit",
         "stale_check",
         "gate",
@@ -361,6 +445,13 @@ class BotBehaviorConfig(_ConfigModel):
     @classmethod
     def default_empty_block(cls, value: Any) -> Any:
         return {} if value is None else value
+
+    @field_validator("gate", mode="before")
+    @classmethod
+    def accept_gate_config(cls, value: Any) -> Any:
+        if isinstance(value, GateConfig) and not isinstance(value, _LegacyRuntimeGateConfig):
+            return value.model_dump()
+        return value
 
 
 class BotProfile(BotBehaviorConfig):
@@ -614,18 +705,12 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
                 f"{section}.{field} references missing llm_models slot {key!r}",
                 f"{section}.{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",
             )
-    # Keep the stored settings available while the preset uses the foreground pipeline.
     settings = dict(behavior)
     settings.update(
-        gate=behavior.gate.model_copy(update={"enabled": True}),
+        gate={**behavior.gate.model_dump(), "enabled": True},
         gate_model_key=gate_slot,
         reaction_model_key=reaction_slot,
         trigger_mode="all_with_veto",
-        enabled_tools=[],
-        schedule=behavior.schedule.model_copy(update={"enabled": False}),
-        memory=behavior.memory.model_copy(update={"enabled": False}),
-        activity=behavior.activity.model_copy(update={"enabled": False}),
-        image_gen=behavior.image_gen.model_copy(update={"enabled": False}),
     )
     return BotProfile(
         **settings,
