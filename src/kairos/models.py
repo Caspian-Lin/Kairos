@@ -157,6 +157,7 @@ class GateDecision(BaseModel):
     latency_ms: int = 0
     need_tools: list[str] = Field(default_factory=list)
     error_type: str | None = None
+    error_detail: str | None = None
 
     @model_validator(mode="after")
     def derive_action(self) -> Self:
@@ -172,6 +173,8 @@ class GateDecision(BaseModel):
     @model_serializer(mode="wrap")
     def serialize_legacy_reaction(self, serialize: SerializerFunctionWrapHandler) -> dict[str, Any]:
         payload = serialize(self)
+        if self.error_detail is None:
+            payload.pop("error_detail", None)
         if self.action is GateAction.REACT and self.model_fields_set.isdisjoint(
             {"speak", "react_intents"}
         ):

@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
-from kairos.config import BotProfile
+from kairos.config import GATE_FIRST_TOKEN_TIMEOUT_SECONDS, BotProfile
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError
 from kairos.harness.compactor import DefaultContextCompactor, estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, ContextSnapshot
@@ -1648,7 +1648,10 @@ class BotRuntime:
             react_intents=[intent.model_dump() for intent in decision.react_intents],
             reason=decision.reason,
             error_type=decision.error_type,
+            error_detail=decision.error_detail,
             timeout_seconds=self.profile.gate.timeout_seconds,
+            response_headers_retries=self.profile.gate.response_headers_retries,
+            first_text_timeout_seconds=GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
             model_slot=self.profile.gate_model_key or self.profile.chat_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
         )

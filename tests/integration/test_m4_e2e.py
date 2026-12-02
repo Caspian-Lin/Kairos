@@ -750,6 +750,41 @@ async def test_gate_silence_writes_audit_trace_and_log_but_no_m0_action(replay_s
         await case.peer.expect_no_send()
 
 
+async def test_gate_header_timeout_keeps_new_arrivals_for_the_next_turn(replay_store, monkeypatch):
+    first_request = asyncio.Event()
+    complete = Models.complete
+
+    async def delay_first_round(self, request):
+        body = await request.json()
+        context = " ".join(message["content"] for message in body["messages"])
+        if "第一轮等待响应头" in context and "留到下一轮处理" not in context:
+            first_request.set()
+            await asyncio.sleep(0.6)
+        return await complete(self, request)
+
+    monkeypatch.setattr(Models, "complete", delay_first_round)
+    async with _replay(
+        *replay_store,
+        gate={"enabled": True, "timeout_seconds": 0.12, "fail_open": True},
+    ) as case:
+        await case.peer.message(101, "第一轮等待响应头")
+        await asyncio.wait_for(first_request.wait(), _TIMEOUT)
+        await case.peer.message(102, "留到下一轮处理")
+        first = await case.trace(101, "GATE_SILENT")
+        second = await case.trace(102, "GATE_SILENT")
+        first_gate = next(s for s in first.steps if s.stage == "L1b_model_gate")
+        assert first_gate.detail["error_type"] == "response_headers_timeout"
+        assert first_gate.detail["first_text_timeout_seconds"] == 10
+        assert first_gate.detail["reason"] == "gate_fallback_closed"
+        attempts = next(op["attempts"] for op in first.operations if op["kind"] == "llm")
+        assert len(attempts) == 3
+        assert all("留到下一轮处理" not in str(item["request_json"]) for item in attempts)
+        [next_attempt] = next(op["attempts"] for op in second.operations if op["kind"] == "llm")
+        assert "留到下一轮处理" in str(next_attempt["request_json"])
+        assert next_attempt["http_status"] == 200
+        await case.peer.expect_no_send()
+
+
 async def test_passive_emoji_discovery_then_two_failures_cool_down(replay_store):
     async with _replay(*replay_store) as case:
         await case.peer.notice("444")

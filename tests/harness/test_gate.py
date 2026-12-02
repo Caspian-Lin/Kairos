@@ -11,6 +11,7 @@ import pytest
 from kairos.config import BotProfile, EmojiCatalogConfig, GateConfig
 from kairos.harness.emoji_catalog import EmojiCatalogManager, load_emoji_index, parse_emoji_index
 from kairos.harness.gate import ModelGate
+from kairos.llm.router import CompletionDeadlines
 from kairos.models import (
     ChatMessage,
     EmojiCatalogEntry,
@@ -99,6 +100,7 @@ async def test_prepared_gate_keeps_shared_context_and_routes_the_quote_in_one_re
         session_id="shared",
         response_format={"type": "json_object"},
         temperature=0.45,
+        deadlines=CompletionDeadlines(0.01, 2, 10.0),
     )
     passed = client.chat_completion.await_args.args[1]
     assert all(actual is expected for actual, expected in zip(passed, prepared, strict=True))
@@ -140,6 +142,7 @@ async def test_prepared_gate_rejects_invalid_json_plans(response: str) -> None:
     )
     assert plan.speak and not plan.react_intents
     assert plan.reason == "gate_fallback_open" and plan.error_type == "invalid_json"
+    assert plan.error_detail
 
 
 async def test_reaction_plan_maps_both_approved_targets_in_a_single_call() -> None:

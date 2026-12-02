@@ -55,6 +55,7 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "persona_card": "",
         "recent_messages_limit": 12,
         "timeout_seconds": 6.0,
+        "response_headers_retries": 2,
         "fail_open": False,
         "temperature": 0.3,
         "pass_reason_to_main": True,

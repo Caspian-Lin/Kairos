@@ -4,13 +4,14 @@ import json
 import logging
 import random
 import time
-from asyncio import CancelledError, Semaphore, sleep
+from asyncio import CancelledError, Semaphore, get_running_loop, sleep, timeout_at
 from asyncio import timeout as time_limit
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from time import monotonic
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -37,6 +38,13 @@ _WIRE_MARKS = {
     "send_request_body.complete": "request_sent",
     "receive_response_headers.started": "response_wait_started",
 }
+
+
+def _exception_details(exc: Exception, secret: str) -> dict[str, str]:
+    return {
+        "exception_type": type(exc).__name__,
+        "error_detail": redact_payload(str(exc), secrets=(secret,), max_chars=2048),
+    }
 
 
 async def _read_error_json(response: httpx.Response) -> object:
@@ -115,6 +123,27 @@ class LLMResponseError(LLMError):
     """A successful HTTP response did not contain a usable completion."""
 
 
+@dataclass(frozen=True, slots=True)
+class CompletionDeadlines:
+    headers_seconds: float
+    headers_retries: int
+    first_token_seconds: float
+
+
+type TimeoutPhase = Literal[
+    "preparation_timeout",
+    "response_headers_timeout",
+    "first_token_timeout",
+    "response_body_timeout",
+]
+
+
+class CompletionTimeout(TimeoutError):
+    def __init__(self, phase: TimeoutPhase) -> None:
+        super().__init__(phase)
+        self.phase = phase
+
+
 class LLMRouter:
     """Route model slots through one client with per-slot concurrency limits."""
 
@@ -172,6 +201,7 @@ class LLMRouter:
         messages: list[ChatMessage],
         *,
         session_id: str | None = None,
+        deadlines: CompletionDeadlines | None = None,
         **overrides: Any,
     ) -> LLMResult:
         cfg = self._models.get(model_key)
@@ -194,7 +224,7 @@ class LLMRouter:
             )
         try:
             result = await self._complete(
-                model_key, cfg, messages, session_id, overrides, operation
+                model_key, cfg, messages, session_id, overrides, operation, deadlines
             )
         except CancelledError:
             if operation:
@@ -202,7 +232,14 @@ class LLMRouter:
             raise
         except Exception as exc:
             if operation:
-                operation.finish("error", error_type=type(exc).__name__)
+                if isinstance(exc, CompletionTimeout):
+                    operation.finish("error", error_type=exc.phase)
+                else:
+                    operation.finish(
+                        "error",
+                        error_type=type(exc).__name__,
+                        **_exception_details(exc, cfg.api_key),
+                    )
             raise
         if operation:
             operation.finish(
@@ -221,33 +258,41 @@ class LLMRouter:
         session_id: str | None,
         overrides: dict[str, Any],
         operation: Operation | None,
+        deadlines: CompletionDeadlines | None,
     ) -> LLMResult:
         started = time.perf_counter()
-        async with self._slots[model_key]:
-            if operation:
-                operation.mark("slot_acquired")
-            images = await prepare_images(self._client, cfg, messages, self._image_slots)
-            if operation:
-                for index, turn in enumerate(operation.data["request_context"]["turns"]):
-                    turn["image_count"] = len(images.get(index, []))
-                operation.data["request_options"] = {
-                    key: value for key, value in overrides.items() if key != "tools"
-                }
-            try:
-                request = build_request(
-                    cfg,
-                    messages,
-                    overrides,
-                    session_id=session_id or self._go_sessions.get(model_key),
-                    images=images,
+        preparation = time_limit(deadlines.headers_seconds if deadlines else None)
+        try:
+            async with preparation, self._slots[model_key]:
+                if operation:
+                    operation.mark("slot_acquired")
+                images = await prepare_images(self._client, cfg, messages, self._image_slots)
+                if operation:
+                    for index, turn in enumerate(operation.data["request_context"]["turns"]):
+                        turn["image_count"] = len(images.get(index, []))
+                    operation.data["request_options"] = {
+                        key: value for key, value in overrides.items() if key != "tools"
+                    }
+                try:
+                    request = build_request(
+                        cfg,
+                        messages,
+                        overrides,
+                        session_id=session_id or self._go_sessions.get(model_key),
+                        images=images,
+                    )
+                except ValueError as exc:
+                    raise LLMConfigError(str(exc)) from None
+                if operation:
+                    operation.mark("request_ready")
+                preparation.reschedule(None)
+                body = await self._request_completion(
+                    cfg, request, self._request_windows[model_key], operation, deadlines
                 )
-            except ValueError as exc:
-                raise LLMConfigError(str(exc)) from None
-            if operation:
-                operation.mark("request_ready")
-            body = await self._request_completion(
-                cfg, request, self._request_windows[model_key], operation
-            )
+        except TimeoutError:
+            if preparation.expired():
+                raise CompletionTimeout("preparation_timeout") from None
+            raise
         try:
             return parse_response(body, cfg, int((time.perf_counter() - started) * 1000))
         except (ValueError, TypeError) as exc:
@@ -259,9 +304,11 @@ class LLMRouter:
         request: CompletionRequest,
         window: _RequestWindow,
         operation: Operation | None,
+        deadlines: CompletionDeadlines | None,
     ) -> object:
         timeout = httpx.Timeout(cfg.timeout_read, connect=cfg.timeout_connect)
         retries_remaining = cfg.max_retries
+        header_retries = deadlines.headers_retries if deadlines else 0
         backoff = 0.5
         stream = cfg.stream if cfg.stream is not None else cfg.provider == "google_ai_studio"
 
@@ -273,19 +320,33 @@ class LLMRouter:
                 operation.data["attempts"].append(attempt.data)
             try:
                 window.record(monotonic())
-                status_code, body = await self._exchange(cfg, request, timeout, stream, attempt)
+                status_code, body = await self._exchange(
+                    cfg, request, timeout, stream, attempt, deadlines
+                )
             except CancelledError:
                 if attempt:
                     attempt.finish("cancelled")
                 raise
+            except CompletionTimeout as exc:
+                retry = exc.phase == "response_headers_timeout" and header_retries > 0
+                if attempt:
+                    attempt.finish("error", error_type=exc.phase, retry_scheduled=retry)
+                if not retry:
+                    raise
+                header_retries -= 1
+                continue
             except httpx.TimeoutException as exc:
                 message = "LLM request timed out"
                 if attempt:
-                    attempt.data["error_type"] = type(exc).__name__
+                    attempt.data.update(
+                        error_type=type(exc).__name__, **_exception_details(exc, cfg.api_key)
+                    )
             except httpx.ConnectError as exc:
                 message = "Could not connect to the LLM provider"
                 if attempt:
-                    attempt.data["error_type"] = type(exc).__name__
+                    attempt.data.update(
+                        error_type=type(exc).__name__, **_exception_details(exc, cfg.api_key)
+                    )
             except (
                 httpx.HTTPError,
                 httpx.InvalidURL,
@@ -297,7 +358,9 @@ class LLMRouter:
                 retryable = False
                 message = "Could not complete the LLM request"
                 if attempt:
-                    attempt.data["error_type"] = type(exc).__name__
+                    attempt.data.update(
+                        error_type=type(exc).__name__, **_exception_details(exc, cfg.api_key)
+                    )
             else:
                 if 200 <= status_code < 300:
                     return body
@@ -323,6 +386,7 @@ class LLMRouter:
         timeout: httpx.Timeout,
         stream: bool,
         attempt: Operation | None,
+        deadlines: CompletionDeadlines | None,
     ) -> tuple[int, object]:
         url, payload = request.url, request.body
         if stream and cfg.request_format == "gemini_generate_content":
@@ -342,53 +406,99 @@ class LLMRouter:
                 payload, secrets=(cfg.api_key,), max_chars=_WIRE_JSON_LIMIT, omit_images=True
             )
             attempt.mark("request_dispatched")
-        async with self._client.stream(
+        loop = get_running_loop()
+        started = loop.time()
+        headers_due = (
+            started + min(deadlines.headers_seconds, deadlines.first_token_seconds)
+            if deadlines
+            else None
+        )
+        first_token_due = started + deadlines.first_token_seconds if deadlines else None
+        deadline = timeout_at(headers_due)
+        phase: TimeoutPhase = "response_headers_timeout"
+
+        def first_token_received() -> None:
+            nonlocal phase
+            if first_token_due is not None and loop.time() >= first_token_due:
+                raise CompletionTimeout("first_token_timeout")
+            phase = "response_body_timeout"
+            deadline.reschedule(loop.time() + cfg.timeout_read)
+
+        client_stream = self._client.stream(
             "POST",
             url,
             json=payload,
             headers=request.headers,
             timeout=timeout,
             extensions={"trace": wire_trace} if attempt else None,
-        ) as response:
-            streaming = "text/event-stream" in response.headers.get("content-type", "").lower()
-            if attempt:
-                attempt.mark("response_headers")
-                attempt.data.update(http_status=response.status_code, streaming=streaming)
-            body: object = None
-            if response.is_success and streaming:
-                body = await read_completion_stream(
-                    response, cfg.request_format, attempt, secret=cfg.api_key
+        )
+        try:
+            async with deadline, client_stream as response:
+                if deadlines:
+                    phase = "first_token_timeout"
+                    deadline.reschedule(first_token_due if response.is_success else None)
+                return await self._read_response(
+                    response, cfg, attempt, first_token_received if deadlines else None
                 )
-            elif response.is_success:
-                await response.aread()
-                try:
-                    body = response.json()
-                except (ValueError, RecursionError):
-                    if attempt:
-                        attempt.data["response_json"] = redact_payload(
-                            {
-                                "_non_json_body": response.content[:_WIRE_JSON_LIMIT].decode(
-                                    "utf-8", errors="replace"
-                                )
-                            },
-                            secrets=(cfg.api_key,),
-                            max_chars=_WIRE_JSON_LIMIT,
-                        )
-                else:
-                    if attempt:
-                        attempt.data["response_json"] = redact_payload(
-                            body,
-                            secrets=(cfg.api_key,),
-                            max_chars=_WIRE_JSON_LIMIT,
-                            omit_images=True,
-                        )
-            elif attempt:
-                body = await _read_error_json(response)
-                if body is not None:
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            if deadlines and not isinstance(exc, CompletionTimeout):
+                if attempt:
+                    attempt.data.update(_exception_details(exc, cfg.api_key))
+                raise CompletionTimeout(phase) from None
+            raise
+
+    async def _read_response(
+        self,
+        response: httpx.Response,
+        cfg: LLMModelConfig,
+        attempt: Operation | None,
+        on_first_token: Callable[[], None] | None,
+    ) -> tuple[int, object]:
+        streaming = "text/event-stream" in response.headers.get("content-type", "").lower()
+        if attempt:
+            attempt.mark("response_headers")
+            attempt.data.update(http_status=response.status_code, streaming=streaming)
+        body: object = None
+        if response.is_success and streaming:
+            body = await read_completion_stream(
+                response,
+                cfg.request_format,
+                attempt,
+                secret=cfg.api_key,
+                on_first_token=on_first_token,
+            )
+        elif response.is_success:
+            await response.aread()
+            if on_first_token:
+                on_first_token()
+            try:
+                body = response.json()
+            except (ValueError, RecursionError):
+                if attempt:
                     attempt.data["response_json"] = redact_payload(
-                        body, secrets=(cfg.api_key,), max_chars=_WIRE_JSON_LIMIT, omit_images=True
+                        {
+                            "_non_json_body": response.content[:_WIRE_JSON_LIMIT].decode(
+                                "utf-8", errors="replace"
+                            )
+                        },
+                        secrets=(cfg.api_key,),
+                        max_chars=_WIRE_JSON_LIMIT,
                     )
-            if attempt:
-                attempt.mark("response_complete")
-                attempt.finish("ok" if response.is_success else "error")
-            return response.status_code, body
+            else:
+                if attempt:
+                    attempt.data["response_json"] = redact_payload(
+                        body,
+                        secrets=(cfg.api_key,),
+                        max_chars=_WIRE_JSON_LIMIT,
+                        omit_images=True,
+                    )
+        elif attempt:
+            body = await _read_error_json(response)
+            if body is not None:
+                attempt.data["response_json"] = redact_payload(
+                    body, secrets=(cfg.api_key,), max_chars=_WIRE_JSON_LIMIT, omit_images=True
+                )
+        if attempt:
+            attempt.mark("response_complete")
+            attempt.finish("ok" if response.is_success else "error")
+        return response.status_code, body

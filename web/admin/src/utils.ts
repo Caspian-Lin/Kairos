@@ -330,9 +330,17 @@ export function summarizeStep(step: PipelineStep): string {
   }
 }
 
+export const MODEL_TIMEOUT_LABELS: Record<string, string> = {
+  timeout: "模型请求超时",
+  preparation_timeout: "模型请求准备超时",
+  response_headers_timeout: "等待 HTTP 响应头超时",
+  first_token_timeout: "等待首段模型文本超时",
+  response_body_timeout: "等待模型响应结束超时",
+};
+
 export function errorLabel(error: unknown): string {
   const labels: Record<string, string> = {
-    timeout: "模型请求超时",
+    ...MODEL_TIMEOUT_LABELS,
     TimeoutError: "请求等待超时",
     provider_error: "模型服务请求失败",
     invalid_json: "模型输出没有通过 JSON 校验",
@@ -356,8 +364,9 @@ export function stepErrorSummary(step: PipelineStep): string {
     const status = error === "timeout" && typeof timeout === "number"
       ? `门控模型未在 ${timeout} 秒内返回`
       : errorLabel(error);
-    const fallback = detail.reason === "gate_fallback_closed" ? "本轮已按配置沉默"
-      : detail.reason === "gate_fallback_open" ? "本轮已按配置放行" : "";
+    const fallback = detail.reason === "gate_fallback_open" ? "本轮已按配置放行"
+      : detail.reason === "gate_fallback_closed" && typeof error === "string" && MODEL_TIMEOUT_LABELS[error]
+        ? "本轮已沉默" : detail.reason === "gate_fallback_closed" ? "本轮已按配置沉默" : "";
     return [status, fallback].filter(Boolean).join(" · ");
   }
   if (step.stage === "L1c_reaction" && !error) return "没有表情反馈发送成功，请查看批量派发回执";

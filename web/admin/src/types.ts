@@ -77,9 +77,12 @@ export interface OperationTiming {
   text_chunks?: number;
   error_type?: string;
   error?: string;
+  exception_type?: string;
+  error_detail?: string;
 }
 
 export interface ModelAttempt extends OperationTiming {
+  retry_scheduled?: boolean;
   request_json?: unknown;
   response_json?: unknown;
   response_events?: unknown[];
@@ -258,6 +261,8 @@ export interface ActiveBotConfig {
     decision_prompt: string;
     recent_messages_limit: number;
     timeout_seconds: number;
+    response_headers_retries?: number;
+    first_text_timeout_seconds?: number;
     fail_open: boolean;
   };
   model_roles: { chat: string; gate: string | null; reaction: string | null; worker: string | null };

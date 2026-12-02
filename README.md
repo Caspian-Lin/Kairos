@@ -63,8 +63,9 @@ bot:  # 账号、群白名单和当前预设。
     trigger_names: [Anya, 安雅]  # 触发词命中后直达 L2，英文忽略大小写。
     gate_model_key: gate  # 引用 llm_models 下的模型槽名称。
     gate:  # 普通群消息的门控设置。
-      timeout_seconds: 6.0  # 单次请求的总时限，单位秒。
-      fail_open: false  # 门控失败时 false 沉默，true 放行。
+      timeout_seconds: 6.0  # 每次等待 HTTP 响应头的时限，也是表情模型的单次请求时限。
+      response_headers_retries: 2  # 未收到 HTTP 响应头时额外重试的次数。
+      fail_open: false  # 其他门控错误发生时，false 沉默，true 放行。
       decision_prompt: 话题无关时沉默。适合简短反馈时贴表情。感兴趣或对方明确回应我时放行。  # 门控判定标准。
 ```
 
@@ -124,14 +125,14 @@ NapCat 连接 Kairos 后，Kairos 会查询 QQ 账号的在线状态。在线时
 允许接入的群消息先经过 L0 规范化、去重和防抖。每个 Bot 在每个群默认保留最近 40 个消息块，逐条收发消息进入 PostgreSQL。管理台的「消息流水线」可按群查看每次执行。
 
 1. **L1-a 规则门控**。真正的 QQ @ 或匹配 `trigger_names` 直接进入 L2。英文触发词忽略大小写，并按词边界匹配。仅引用 Bot 的消息进入 L1-b，供模型判断是否在回应。
-2. **L1-b 模型门控**。把近期群消息和 `gate.decision_prompt` 发给门控模型。输出一个 JSON 对象，`action` 取 `silent`、`react` 或 `pass`。请求超时、失败或 JSON 无效时，`gate.fail_open: false` 记录后沉默，`true` 放行。
+2. **L1-b 模型门控**。把近期群消息和 `gate.decision_prompt` 发给门控模型。门控输出是否发言及表情意图。超时后本轮沉默，等待期间收到的新消息由下一轮处理。`gate.fail_open` 控制其他请求失败或 JSON 无效时的行为。
 3. **L1-c 表情反馈**。模型从当前群的候选消息和支持的 QQ 表情中选择。Kairos 执行反馈后把目标、表情预览和回执交还 L1-b。每轮最多尝试三次反馈，之后模型决定放行或结束。
 4. **L2 主模型**。上下文包含本轮成功的表情反馈。最后一个用户轮次的 reminder 标记来源。L1-b 放行后允许输出 `<|act:silent|>`。L1-a 直达须给出正文，模型返回沉默或空文本时重试一次，再用短句兜底。
 5. **L3 和派发**。校验过期与回复引用。多行聊天正文会分气泡发送，最多三条，代码块和 JSON 保持完整。每条气泡都记录独立的 OneBot 回执。
 
 `chat_model_key`、`gate_model_key` 和 `reaction_model_key` 引用 `config/global.yaml` 里的 `llm_models`。省略门控槽时优先使用 `gate`，其次使用主聊天槽。表情选择默认复用门控槽。管理台「Bot 配置」提供字段说明和合法选项。 [本地 Admin 管理台](#本地-admin-管理台)
 
-`gate.timeout_seconds` 是 L1-b 或 L1-c 单次请求的总时限，默认 6 秒。普通群消息门控失败时按 `gate.fail_open` 处理，管理台会显示实际失败原因和兜底结果。
+`gate.timeout_seconds` 默认 6 秒，用于限制 L1-b 每次等待 HTTP 响应头的时间，也是 L1-c 的单次请求总时限。L1-b 在响应头超时后最多额外重试 `gate.response_headers_retries` 次，默认 2 次，设为 `0` 可关闭。每次请求从提交到首段模型文本最多等待 10 秒。整包响应按读完响应体计时。管理台可查看各次尝试、超时阶段和脱敏后的原始错误。
 
 支持视觉输入的模型可以读取 QQ 图片和表情包。门控读取触发消息的最后一张图，主模型最多读取上下文里最近四张图。图片保持比例缩到最长边 768 像素以内，以 JPEG 附在模型请求中。GIF 等动态图片取第一帧。纯文本模型继续收到 `[图片]` 或 `[表情]` 标记。图片引用保留在运行中的会话缓冲。 [Gemini 图片格式](https://ai.google.dev/gemini-api/docs/image-understanding#supported-formats)
 

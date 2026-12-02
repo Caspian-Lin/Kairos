@@ -11,7 +11,8 @@ from typing import Any, Literal
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
-from kairos.config import BotProfile
+from kairos.config import GATE_FIRST_TOKEN_TIMEOUT_SECONDS, BotProfile
+from kairos.llm.router import CompletionDeadlines, CompletionTimeout
 from kairos.models import (
     ChatMessage,
     EmojiCatalogEntry,
@@ -25,6 +26,7 @@ from kairos.models import (
     ToolDefinition,
 )
 from kairos.protocols import LLMClient, PreparedGateHook
+from kairos.telemetry.log_buffer import redact_payload
 
 _log = structlog.get_logger()
 _TARGET_ID = re.compile(r"m?(-?[0-9]+)")
@@ -262,6 +264,7 @@ class ModelGate(PreparedGateHook):
         *,
         temperature: float | None = None,
         tools: Sequence[ToolDefinition] = (),
+        deadlines: CompletionDeadlines | None = None,
     ) -> str:
         response_format: dict[str, Any] = {"type": "json_object"}
         model = profile.llm.get(model_key)
@@ -272,7 +275,9 @@ class ModelGate(PreparedGateHook):
             overrides["temperature"] = temperature
         if tools:
             overrides.update(tools=tools, tool_choice="none")
-        async with asyncio.timeout(profile.gate.timeout_seconds):
+        if deadlines:
+            overrides["deadlines"] = deadlines
+        async with asyncio.timeout(None if deadlines else profile.gate.timeout_seconds):
             reply = await self._llm.chat_completion(
                 model_key,
                 messages,
@@ -498,6 +503,8 @@ class ModelGate(PreparedGateHook):
             return decision
 
         started = perf_counter()
+        failure: Exception | None = None
+        error_type: str
         try:
             content = await self._complete_json(
                 profile,
@@ -507,15 +514,25 @@ class ModelGate(PreparedGateHook):
                 _GatePlanOutput,
                 temperature=profile.gate.temperature,
                 tools=tools,
+                deadlines=CompletionDeadlines(
+                    profile.gate.timeout_seconds,
+                    profile.gate.response_headers_retries,
+                    GATE_FIRST_TOKEN_TIMEOUT_SECONDS,
+                ),
             )
-        except TimeoutError:
+        except CompletionTimeout as exc:
+            error_type = exc.phase
+        except TimeoutError as exc:
+            failure = exc
             error_type = "timeout"
-        except Exception:  # noqa: BLE001 - Provider failures use the configured gate fallback.
+        except Exception as exc:  # noqa: BLE001 - Provider failures use the configured gate fallback.
+            failure = exc
             error_type = "provider_error"
         else:
             try:
                 plan = _parse_output(content, _GatePlanOutput)
-            except (ValueError, RecursionError):
+            except (ValueError, RecursionError) as exc:
+                failure = exc
                 error_type = "invalid_json"
             else:
                 allowed = (
@@ -550,12 +567,30 @@ class ModelGate(PreparedGateHook):
                 self._record(profile.bot_id, decision)
                 return decision
 
-        _log.warning("model_gate_failed", bot_id=profile.bot_id, error_type=error_type)
+        error_detail = None
+        if failure is not None:
+            exception_type = type(failure).__name__
+            message = str(failure)
+            error_detail = redact_payload(
+                f"{exception_type}: {message}" if message else exception_type,
+                secrets=(model.api_key for model in profile.llm.values()),
+                max_chars=2048,
+            )
+        _log.warning(
+            "model_gate_failed",
+            bot_id=profile.bot_id,
+            group_id=latest.group_id if latest else None,
+            msg_id=latest.last_msg_id if latest else None,
+            error_type=error_type,
+            error_detail=error_detail,
+        )
+        speak = profile.gate.fail_open and not error_type.endswith("timeout")
         decision = GateDecision(
-            speak=profile.gate.fail_open,
-            reason="gate_fallback_open" if profile.gate.fail_open else "gate_fallback_closed",
+            speak=speak,
+            reason="gate_fallback_open" if speak else "gate_fallback_closed",
             latency_ms=int((perf_counter() - started) * 1000),
             error_type=error_type,
+            error_detail=error_detail,
         )
         self._record(profile.bot_id, decision, fallback=True)
         return decision

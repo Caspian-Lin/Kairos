@@ -10,6 +10,7 @@ from hpack import Encoder
 
 from kairos.config import LLMAPIFormat, LLMModelConfig, LLMProvider
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError, LLMRouter, router
+from kairos.llm.router import CompletionDeadlines, CompletionTimeout
 from kairos.models import ChatMessage, ToolCall, ToolDefinition
 from kairos.telemetry.operations import capture_operations, set_operation_stage
 
@@ -488,6 +489,112 @@ async def test_cancelled_model_request_preserves_the_sent_body_without_a_fake_re
     assert "request_sent" in attempt["marks"]
     assert "response_headers" not in attempt["marks"]
     assert "response_json" not in attempt
+
+
+@pytest.mark.parametrize("retries", [0, 2])
+async def test_missing_response_headers_retries_only_the_configured_number(
+    make_router: RouterFactory, retries: int
+) -> None:
+    async def handle(request: httpx.Request) -> httpx.Response:
+        await request.extensions["trace"]("http2.send_request_body.complete", {})
+        await asyncio.Future()
+        raise AssertionError("The response headers deadline should cancel each attempt")
+
+    operations = []
+    client = make_router(handle)
+    with capture_operations(operations), pytest.raises(CompletionTimeout) as exc:
+        await client.chat_completion(
+            "chat_model", _MESSAGES, deadlines=CompletionDeadlines(0.02, retries, 0.15)
+        )
+    assert exc.value.phase == "response_headers_timeout"
+    [operation] = operations
+    assert len(operation["attempts"]) == retries + 1
+    for index, attempt in enumerate(operation["attempts"]):
+        assert attempt["error_type"] == "response_headers_timeout"
+        assert attempt["retry_scheduled"] == (index < retries)
+        assert "request_sent" in attempt["marks"]
+        assert "response_headers" not in attempt["marks"]
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_first_token_deadline_includes_time_waiting_for_headers_and_never_retries(
+    make_router: RouterFactory, streaming: bool
+) -> None:
+    class DelayedBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            await asyncio.sleep(0.13)
+            if streaming:
+                yield b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n'
+            else:
+                yield b'{"choices":[{"message":{"content":"ok"}}]}'
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        await request.extensions["trace"]("http2.send_request_body.complete", {})
+        await asyncio.sleep(0.13)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream" if streaming else "application/json"},
+            stream=DelayedBody(),
+        )
+
+    operations = []
+    client = make_router(handle)
+    with capture_operations(operations), pytest.raises(CompletionTimeout) as exc:
+        await client.chat_completion(
+            "chat_model", _MESSAGES, deadlines=CompletionDeadlines(0.18, 2, 0.21)
+        )
+    assert exc.value.phase == "first_token_timeout"
+    [operation] = operations
+    [attempt] = operation["attempts"]
+    assert "response_headers" in attempt["marks"] and "first_text" not in attempt["marks"]
+    assert not attempt["retry_scheduled"]
+
+
+async def test_original_provider_error_is_preserved_without_credentials(
+    make_router: RouterFactory,
+) -> None:
+    async def handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": f"unsupported input: {_API_KEY}"}})
+
+    operations = []
+    with capture_operations(operations), pytest.raises(LLMRequestError):
+        await make_router(handle).chat_completion(
+            "chat_model", _MESSAGES, deadlines=CompletionDeadlines(0.5, 2, 1)
+        )
+    [operation] = operations
+    [attempt] = operation["attempts"]
+    assert attempt["http_status"] == 400
+    assert attempt["response_json"] == {"error": {"message": "unsupported input: [REDACTED]"}}
+
+
+async def test_header_retry_can_succeed_and_first_token_ends_the_initial_deadline(
+    make_router: RouterFactory,
+) -> None:
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+            await asyncio.sleep(0.17)
+            yield b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+
+    calls = 0
+
+    async def handle(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Future()
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Stream())
+
+    operations = []
+    with capture_operations(operations):
+        result = await make_router(handle).chat_completion(
+            "chat_model", _MESSAGES, deadlines=CompletionDeadlines(0.05, 2, 0.12)
+        )
+    assert result.content == "ok"
+    [operation] = operations
+    failed, succeeded = operation["attempts"]
+    assert failed["retry_scheduled"] and succeeded["status"] == "ok"
+    assert succeeded["marks"]["response_complete"] >= 120
 
 
 @pytest.mark.parametrize(

@@ -239,10 +239,14 @@ class GateConfig(_ConfigModel):
     )
     recent_messages_limit: int = Field(default=12, gt=0)
     timeout_seconds: float = Field(default=6.0, gt=0)
+    response_headers_retries: int = Field(default=2, ge=0)
     fail_open: bool = False
     temperature: float = Field(default=0.3, ge=0, le=2)
     pass_reason_to_main: bool = True
     memory_snapshot_enabled: bool = True
+
+
+GATE_FIRST_TOKEN_TIMEOUT_SECONDS = 10.0
 
 
 class CompactionConfig(_ConfigModel):
