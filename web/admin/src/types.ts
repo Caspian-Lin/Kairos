@@ -147,11 +147,15 @@ export interface BotGroupStatus {
   group_id: number;
   group_id_text?: string;
   coalesce_tier?: "calm" | "active" | "burst" | "fast";
+  coalesce_pending?: boolean;
+  quiet_wait_seconds?: number;
+  max_wait_seconds?: number;
   inbound_rate_per_min?: number;
   rpm_utilization?: number;
   gate_deferred?: boolean;
   buffered_messages: number;
   estimated_tokens: number;
+  estimated_input_tokens?: number;
 }
 
 export interface GateStats {

@@ -96,9 +96,13 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
       case "L0_coalesce": {
         if (step.status === "skipped") return <p className="stage-status-note">该阶段未执行。</p>;
         const tiers: Record<string, string> = { calm: "平稳", active: "活跃", burst: "突发", fast: "快速通道" };
+        const quiet = asNumber(d.quiet_wait_seconds);
+        const maximum = asNumber(d.max_wait_seconds);
         return <div className="kv-grid">
           <Kv label="窗口档位" value={tiers[asString(d.tier)] ?? asString(d.tier)} />
-          <Kv label="入站速率" value={`${asNumber(d.inbound_rate_per_min) ?? "—"} 条/分`} />
+          {quiet !== null && <Kv label="静默等待" value={`${quiet} s`} />}
+          {maximum !== null && <Kv label="最长等待" value={`${maximum} s`} />}
+          <Kv label="近 60 秒入站" value={`${asNumber(d.inbound_rate_per_min) ?? "—"} 条`} />
         </div>;
       }
       case "shared_context":

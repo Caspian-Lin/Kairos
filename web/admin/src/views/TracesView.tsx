@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
+import { GroupRuntimeStatus } from "../components/GroupRuntimeStatus";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
 import { OperationDetails, OperationTimings } from "../components/OperationDetails";
 import { StageDetailPanel } from "../components/StageDetailPanel";
-import type { PipelineStep, PipelineTrace, StatusPayload } from "../types";
+import type { PipelineStep, PipelineTrace } from "../types";
+import { useLiveStatus } from "../useLiveStatus";
 import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
 
 interface TracesViewProps {
@@ -67,7 +69,7 @@ export function TracesView({
   const [searchText, setSearchText] = useState("");
   const [paused, setPaused] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
-  const [status, setStatus] = useState<StatusPayload | null>(null);
+  const status = useLiveStatus(api, authNonce, reloadTick, onError);
 
   const [items, setItems] = useState<PipelineTrace[]>([]);
   const [pinnedId, setPinnedId] = useState(initialTraceId);
@@ -103,16 +105,6 @@ export function TracesView({
   useEffect(() => {
     if (stageDetails.current) stageDetails.current.scrollTop = 0;
   }, [detail?.trace_id, selectedStage]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void api.getStatus(controller.signal).then((data) => {
-      if (!controller.signal.aborted) setStatus(data);
-    }).catch((err: Error) => {
-      if (!controller.signal.aborted) onError(err.message);
-    });
-    return () => controller.abort();
-  }, [api, authNonce, reloadTick, botFilter, groupFilter, onError]);
 
   const [botOptions, groupOptions] = useMemo(() => {
     const bots = new Map<string, string>();
@@ -251,6 +243,8 @@ export function TracesView({
     !activeOperations.some((operation) => operation.kind === "llm");
   const special = detail?.event_type !== undefined && detail.event_type !== "message";
   const group = detail ? exactGroupId(detail) : null;
+  const groupStatus = group && status?.bots.find((bot) => bot.bot_id === detail?.bot_id)
+    ?.groups.find((item) => exactGroupId(item) === group);
 
   return (
     <section className="trace-screen" data-focused={focused}>
@@ -411,6 +405,8 @@ export function TracesView({
                   {special && detail.msg_id && <span>来源消息 {detail.msg_id}</span>}
                   <time dateTime={detail.started_at}>{formatTime(detail.started_at)}</time>
                 </div>
+                {groupStatus ? <GroupRuntimeStatus group={groupStatus} />
+                  : status && group && <div className="group-runtime-status">当前无活跃会话</div>}
                 <p className="trace-overview-input">{detail.input_preview || "（空内容）"}</p>
               </section>
             )}

@@ -137,7 +137,9 @@ export function ContextPreviewView({
           <div className="chips-row" aria-label="活动群上下文状态">
             <strong>群 {requestedGroup}</strong>
             <span>{group.buffered_messages} 条缓存消息</span>
-            <span>≈ {group.estimated_tokens.toLocaleString()} Token</span>
+            <span>{result?.total_tokens != null || group.estimated_input_tokens != null ? "主模型输入" : "缓冲"}
+              约 {(result?.total_tokens ?? group.estimated_input_tokens ?? group.estimated_tokens).toLocaleString()} tok
+            </span>
           </div>
           <ContextActions key={`${bot.bot_id}:${requestedGroup}`} api={api} botId={bot.bot_id} groupId={requestedGroup} onUpdated={refresh} />
         </div>

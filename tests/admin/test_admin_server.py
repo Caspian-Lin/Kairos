@@ -264,6 +264,15 @@ async def test_context_preview_uses_the_active_profile_and_real_group_session(ad
                 part["name"] for part in preview["system_sections"]
             }
             assert _TOKEN not in json.dumps(preview)
+        async with client.get(f"{url}/api/status?workspace=0") as response:
+            (bot,) = (await response.json())["bots"]
+            (group,) = bot["groups"]
+            assert group["group_id_text"] == "42"
+            assert group["estimated_input_tokens"] == preview["total_tokens"]
+            assert group["estimated_tokens"] < group["estimated_input_tokens"]
+            assert (group["quiet_wait_seconds"], group["max_wait_seconds"]) == (2, 5)
+            assert group["inbound_rate_per_min"] == 0
+            assert bot["workspace_usage"] is None
         async with client.post(
             endpoint, json={"group_id": 42, "patch": {"instruction_reminder": "草稿"}}
         ) as response:

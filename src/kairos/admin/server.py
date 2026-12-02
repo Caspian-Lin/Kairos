@@ -226,13 +226,14 @@ class AdminServer:
             raise web.HTTPNotFound()
         return web.FileResponse(candidate)
 
-    async def _status(self, _request: web.Request) -> web.Response:
+    async def _status(self, request: web.Request) -> web.Response:
         online = self.gateway.connected_self_ids
+        include_workspace = request.query.get("workspace") != "0"
         bots = []
         for runtime in self.manager.runtimes.values():
             profile = runtime.profile
             workspace_usage = None
-            if runtime.workspace is not None:
+            if include_workspace and runtime.workspace is not None:
                 try:
                     workspace_usage = await asyncio.to_thread(runtime.workspace.usage)
                 except (OSError, ValueError):

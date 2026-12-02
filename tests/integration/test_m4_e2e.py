@@ -647,7 +647,11 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         ] == ["10", "11"]
         sent = await case.peer.next_send()
         assert "接上你的引用" in str(sent.segments)
-        await case.trace(11)
+        trace = await case.trace(11)
+        window = next(step.detail for step in trace.steps if step.stage == "L0_coalesce")
+        assert window["tier"] == "fast"
+        assert (window["quiet_wait_seconds"], window["max_wait_seconds"]) == (0.015, 1.5)
+        assert window["inbound_rate_per_min"] == 2
         roles = [role for role, _ in case.models.requests]
         assert roles == ["chat", "gate", "reaction", "chat"]
         _, gate = case.models.requests[1]
