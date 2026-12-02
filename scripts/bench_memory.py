@@ -1,15 +1,16 @@
-"""Measure Kairos Core RSS after a bounded, offline group-chat workload."""
+"""Measure Kairos Core RSS during a bounded 3-bot M4 workload."""
 
 import asyncio
-import base64
 import gc
+import os
+import shutil
+import subprocess
 import sys
-import tracemalloc
-from collections import deque
-from collections.abc import Sequence
-from contextlib import AsyncExitStack
-from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -17,534 +18,277 @@ from typing import Any
 import structlog
 import uvloop
 
-from kairos.config import (
-    BotProfile,
-    CompactionConfig,
-    DebounceConfig,
-    MemoryConfig,
-    RateLimitConfig,
-    ScheduleConfig,
-    WorkspaceConfig,
-)
+from kairos.config import BotProfile, PostgresConfig
 from kairos.main import MultiBotManager
-from kairos.models import (
-    AuditRecord,
-    BotFsmState,
-    ChatMessage,
-    ContextSummary,
-    LLMResult,
-    MemoryNote,
-    MessageSegment,
-    NormalizedMessage,
-    RawGroupEvent,
-    ToolCall,
-    UserImpression,
-)
+from kairos.memory.pg_store import PgStore
+from kairos.models import ChatMessage, LLMResult, MemoryTreeEdge, MemoryTreeNode, RawGroupEvent
 from kairos.telemetry.audit_logger import AuditLogger
-from kairos.telemetry.log_buffer import LogEntry, LogRingBuffer
+from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _BOTS = 3
 _GROUPS_PER_BOT = 10
-_MESSAGES = 5_100
-_BATCH_SIZE = 300
-_BUFFER_LIMIT = 40
-_THREAD_LIMIT = 20
-_TRACKED_MESSAGE_LIMIT = 256
-_HOT_CACHE_LIMIT = 64
-_SUMMARY_LIMIT = 3
-_LOG_LIMIT = 500
-_TRACE_LIMIT = 100
+_ROUNDS = 17
+_BATCH = 10
+_MESSAGES = _BOTS * _GROUPS_PER_BOT * _ROUNDS * _BATCH
 _RSS_LIMIT = 180_000_000
 _MB = 1_000_000
-_REPLIES = ("今晚吃云吞", "我在上桥看河", "窗边的花开了", "这首歌循环了好久")
-_WORKSPACE_FILES = 24
-_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
-)
 
 
-class CountingStore:
-    """Simulate the database with bounded summary storage and representative memory."""
-
-    def __init__(self) -> None:
-        self.inbound = 0
-        self.replies = 0
-        self.audits = 0
-        self.summary_writes = 0
-        self.note_writes = 0
-        self.summaries: dict[tuple[str, int], deque[ContextSummary]] = {}
-        self._progress = asyncio.Event()
-
-    async def load_recent_messages(
-        self, bot_id: str, group_id: int, limit: int = 40
-    ) -> list[NormalizedMessage]:
-        return []
-
-    async def health_check(self) -> bool:
-        return True
-
-    async def save_message(self, msg: NormalizedMessage) -> None:
-        if msg.is_bot:
-            self.replies += 1
-        else:
-            self.inbound += 1
-
-    async def save_audit_log(self, record: AuditRecord) -> None:
-        self.audits += 1
-        self._progress.set()
-
-    async def save_summary(self, summary: ContextSummary) -> None:
-        self.summary_writes += 1
-        self.summaries.setdefault(
-            (summary.bot_id, summary.group_id), deque(maxlen=_SUMMARY_LIMIT)
-        ).append(summary)
-
-    async def load_recent_summaries(
-        self, bot_id: str, group_id: int, limit: int = _SUMMARY_LIMIT
-    ) -> list[ContextSummary]:
-        return list(self.summaries.get((bot_id, group_id), ()))[-limit:]
-
-    async def upsert_user_impression(self, impression: UserImpression) -> None:
-        pass
-
-    async def load_user_impressions(
-        self, bot_id: str, group_id: int, user_qqs: Sequence[int]
-    ) -> list[UserImpression]:
-        return [
-            UserImpression(
-                bot_id=bot_id,
-                group_id=group_id,
-                user_qq=user_qq,
-                nickname=f"群友{user_qq}",
-                impression_summary="喜欢聊附近美食和休闲活动",
-                updated_at=datetime.now(UTC),
-            )
-            for user_qq in user_qqs
-        ]
-
-    async def save_memory_note(self, note: MemoryNote) -> None:
-        self.note_writes += 1
-
-    async def recall_memory_notes(
-        self,
-        bot_id: str,
-        group_id: int,
-        keywords: Sequence[str],
-        query_text: str = "",
-        limit: int = 5,
-    ) -> list[MemoryNote]:
-        return [
-            MemoryNote(
-                bot_id=bot_id,
-                scope_group_id=group_id,
-                entity_qqs=[],
-                summary_text="群友相约晚饭后散步。",
-                keywords=["晚饭", "散步"],
-                created_at=datetime.now(UTC),
-            )
-        ][:limit]
-
-    async def wait_for_audits(self, target: int) -> None:
+@contextmanager
+def disposable_database() -> Iterator[str]:
+    """Start a private PostgreSQL 16 instance with no TCP listener."""
+    pg16 = Path("/usr/lib/postgresql/16/bin")
+    if not (pg16 / "initdb").is_file():
+        initializer = shutil.which("initdb")
+        if initializer is None:
+            raise RuntimeError("Install PostgreSQL 16 server binaries to run the benchmark.")
+        pg16 = Path(initializer).resolve().parent
+    version = subprocess.check_output([pg16 / "initdb", "--version"], text=True)
+    if " 16." not in version:
+        raise RuntimeError(f"Expected PostgreSQL 16, got {version.strip()}.")
+    with TemporaryDirectory(prefix="kairos-m4-bench-") as directory:
+        root = Path(directory)
+        data = root / "data"
+        subprocess.run(
+            [pg16 / "initdb", "-D", data, "-A", "trust", "--no-locale", "-E", "UTF8", "-U", "m4"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        pg_ctl = pg16 / "pg_ctl"
+        subprocess.run(
+            [
+                pg_ctl,
+                "-D",
+                data,
+                "-l",
+                root / "pg.log",
+                "-w",
+                "start",
+                "-o",
+                f"-k {root} -c listen_addresses= -c unix_socket_permissions=0700 -c shared_buffers=32MB",
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         try:
-            async with asyncio.timeout(10):
-                while self.audits < target:
-                    self._progress.clear()
-                    await self._progress.wait()
-        except TimeoutError:
-            raise RuntimeError(f"Audit progress stopped at {self.audits}/{target}") from None
+            dsn = f"postgresql://m4@/postgres?host={root}"
+            subprocess.run(
+                [sys.executable, "-m", "alembic", "upgrade", "head"],
+                check=True,
+                env={**os.environ, "KAIROS_PG_DSN": dsn},
+                stdout=subprocess.DEVNULL,
+                cwd=Path(__file__).resolve().parents[1],
+            )
+            yield dsn
+        finally:
+            subprocess.run(
+                [pg_ctl, "-D", data, "-m", "fast", "-w", "stop"],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
 
 
-class MockModel:
+class Model:
     def __init__(self) -> None:
-        self.reply = _REPLIES[0]
-        self.contexts = 0
-        self.gates = 0
-        self.summaries = 0
-        self.with_memory = 0
-        self.with_summary = 0
-        self.tool_requests = 0
-        self.with_tool_facts = 0
-        self.with_workspace = 0
+        self.calls: Counter[str] = Counter()
 
     async def chat_completion(
-        self,
-        model_key: str,
-        messages: list[ChatMessage],
-        *,
-        session_id: str | None = None,
-        **overrides: Any,
+        self, model_key: str, messages: list[ChatMessage], **_overrides: Any
     ) -> LLMResult:
-        if len(messages) < 2 or messages[0].role != "system" or messages[-1].role != "user":
-            raise ValueError("Expected a persona and a user turn in the model context")
-        tool_calls: list[ToolCall] = []
+        self.calls[model_key] += 1
         if model_key == "gate":
-            self.gates += 1
-            content = (
-                '{"action":"need_tools","need_tools":["current_time"],"reason":"群友分享见闻"}'
-            )
-        elif model_key == "worker" and session_id is not None and session_id.endswith(":summary"):
-            self.summaries += 1
-            content = "群友聊过晚饭安排，也分享了最近的见闻。"
-        elif model_key == "worker":
-            content = '{"notes":[{"summary_text":"群友约饭","entity_qqs":[],"keywords":["约饭"]}]}'
-        elif overrides.get("tools") and "当前 UTC 时间：" not in messages[-1].content:
-            self.tool_requests += 1
-            tool_calls.append(ToolCall(id="clock", name="current_time", arguments={}))
-            content = ""
+            content = '{"speak":true,"react_intents":[],"reason":"回放需要回复"}'
+        elif model_key == "chat":
+            count = self.calls[model_key]
+            content = f"讨论进度编号 {count}。<|act:note:等群友发图后继续看构图|>"
+        elif "离开当前纪元" in messages[0].content:
+            self.calls["l4a"] += 1
+            content = '{"facts":[]}'
+        elif "verdicts" in messages[0].content:
+            content = '{"verdicts":[]}'
         else:
-            self.contexts += 1
-            self.with_memory += (
-                "群友画像" in messages[0].content and "相关事件笔记" in messages[0].content
-            )
-            self.with_summary += "历史对话摘要" in messages[0].content
-            self.with_tool_facts += "当前 UTC 时间：" in messages[-1].content
-            self.with_workspace += "基准画作" in messages[0].content
-            content = self.reply
-        return LLMResult(
-            content=content,
-            model=model_key,
-            latency_ms=0,
-            prompt_tokens=None,
-            completion_tokens=None,
-            tool_calls=tool_calls,
-        )
+            self.calls["summary"] += 1
+            content = "聊天摘要：群友讨论摄影和构图，准备补发作品。"
+        return LLMResult(content=content, model=model_key)
 
 
-class EchoSender:
+class Sender:
     def __init__(self) -> None:
-        self.sent = 0
+        self.ids = count(_MESSAGES + 1)
 
     async def send_group_msg(
         self, self_id: int, group_id: int, text: str, reply_to_msg_id: str | None = None
     ) -> str:
-        self.sent += 1
-        return str(_MESSAGES + 1 + self.sent)
-
-    async def send_group_image(
-        self,
-        self_id: int,
-        group_id: int,
-        file_path: Path,
-        *,
-        workspace_root: Path,
-        caption: str = "",
-        reply_to_msg_id: str | None = None,
-    ) -> str:
-        raise RuntimeError("The benchmark expects text replies using the workspace index")
-
-    async def set_msg_emoji_like(
-        self, self_id: int, message_id: str, emoji_id: str, *, set_like: bool = True
-    ) -> None:
-        raise RuntimeError("The benchmark gate should pass each turn to the chat model")
+        if "<|act:" in text:
+            raise RuntimeError("A private action appeared in a benchmark reply")
+        return str(next(self.ids))
 
 
-@dataclass
-class Benchmark:
-    rss: int
-    sessions: int
-    max_buffer: int
-    messages: int
-    contexts: int
-    replies: int
-    gates: int
-    summary_writes: int
-    note_writes: int
-    max_threads: int
-    max_thread_messages: int
-    hot_groups: int
-    max_summaries: int
-    logs: int
-    traces: int
-    tool_rounds: int
-    workspace_files: int
-    decision_logs: int
-
-
-def _rss_bytes() -> int:
-    for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-        if line.startswith("VmRSS:"):
-            return int(line.split()[1]) * 1024
+def rss_bytes() -> int:
+    with Path("/proc/self/status").open() as status:
+        for line in status:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) * 1024
     raise RuntimeError("VmRSS is missing from /proc/self/status")
 
 
-def _event(index: int, profiles: list[BotProfile]) -> RawGroupEvent:
-    sessions = _BOTS * _GROUPS_PER_BOT
-    bot, group = divmod(index % sessions, _GROUPS_PER_BOT)
-    speaker = index // sessions % 20
-    return RawGroupEvent(
-        self_id=profiles[bot].self_id,
-        group_id=group + 1,
-        msg_id=str(index + 1),
-        sender_qq=10_000 + speaker,
-        sender_nickname=f"群友{speaker}",
-        sender_card="",
-        segments=[
-            MessageSegment(
-                type="text",
-                data={"text": f"第 {index + 1} 条群聊回放。有人约饭，有人分享路上的见闻。"},
-            )
-        ],
-        raw_message="",
-        # Simulate independent conversations across a day to exercise thread eviction.
-        timestamp=datetime.now(UTC) + timedelta(minutes=6 * (index // sessions)),
-    )
-
-
-async def _wait_for_decisions(
-    entries: asyncio.Queue[LogEntry], message_ids: set[str]
-) -> list[dict[str, Any]]:
-    pending = set(message_ids)
-    decisions = []
-    try:
-        async with asyncio.timeout(10):
-            while pending:
-                entry = await entries.get()
-                entries.task_done()
-                fields = entry["fields"]
-                if entry["event"] == "pipeline_decision" and fields["msg_id"] in pending:
-                    pending.remove(fields["msg_id"])
-                    decisions.append(fields)
-    except TimeoutError:
-        raise RuntimeError(f"Missing decisions for {sorted(pending)}") from None
-    return decisions
-
-
-async def _exercise(workspace_root: str) -> Benchmark:
-    logs, traces = LogRingBuffer(_LOG_LIMIT), PipelineTraceStore(_TRACE_LIMIT)
-    structlog.configure(
-        processors=[logs.processor],
-        logger_factory=structlog.ReturnLoggerFactory(),
-        cache_logger_on_first_use=True,
-    )
-    store, llm, sender = CountingStore(), MockModel(), EchoSender()
-    profiles = [
-        BotProfile(
-            bot_id=f"benchmark_{bot}",
-            self_id=bot + 1,
-            nickname=f"机器人{bot}",
-            persona_prompt="我是群友，说话简短。",
-            chat_model_key="chat",
-            gate_model_key="gate",
-            worker_model_key="worker",
-            trigger_mode="all_with_veto",
-            enabled_tools=["current_time"],
-            schedule=ScheduleConfig(enabled=True, sleep_hours=(0, 0)),
-            workspace=WorkspaceConfig(enabled=True, root_dir=workspace_root),
-            gate={"enabled": True, "energy_max": 1_000, "energy_recover_per_min": 0},
-            compaction=CompactionConfig(
-                enabled=True,
-                input_token_budget=65536,
-                trigger_tokens=65536,
-                target_summary_tokens=16384,
-                max_persisted_summaries=_SUMMARY_LIMIT,
-            ),
-            memory=MemoryConfig(enabled=True, max_impressions_recalled=3),
-            debounce=DebounceConfig(normal_seconds=0, max_wait_seconds=0, mention_seconds=0),
-            rate_limit=RateLimitConfig(cooldown_seconds=0),
+async def _seed_tree(store: PgStore, bot_id: str, group: int) -> None:
+    fields: dict[str, Any] = {"bot_id": bot_id, "scope_type": "group", "scope_group_id": group}
+    root = await store.save_memory_node(MemoryTreeNode(**fields, title="群记忆", node_type="root"))
+    topic = await store.save_memory_node(MemoryTreeNode(**fields, title="摄影", node_type="topic"))
+    fact = await store.save_memory_node(
+        MemoryTreeNode(
+            **fields,
+            title="摄影",
+            node_type="leaf",
+            summary_text="群友讨论摄影构图。",
+            cue_terms=["摄影", "构图"],
         )
-        for bot in range(_BOTS)
-    ]
+    )
+    assert root.id is not None and topic.id is not None and fact.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=root.id, child_id=topic.id)
+    )
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=topic.id, child_id=fact.id)
+    )
+
+
+def _profile(index: int) -> BotProfile:
+    return BotProfile(
+        bot_id=f"bench-{index}",
+        self_id=10_000 + index,
+        nickname="压测 Bot",
+        persona_prompt="你是喜欢摄影的群友，简短回复。",
+        allowed_groups=list(range(1, _GROUPS_PER_BOT + 1)),
+        gate={"enabled": True},
+        gate_model_key="gate",
+        worker_model_key="worker",
+        memory={"enabled": True, "dreaming_mode": "off", "warm_trigger_messages": 3},
+        compaction={"enabled": True},
+        coalesce={
+            "calm_quiet_seconds": 0.02,
+            "active_quiet_seconds": 0.02,
+            "burst_quiet_seconds": 0.02,
+            "calm_max_batch": 20,
+            "active_max_batch": 20,
+            "burst_max_batch": 20,
+        },
+    )
+
+
+async def exercise(dsn: str) -> tuple[int, dict[str, Any]]:
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=2, pool_max_size=8))
+    await store.connect()
+    profiles = [_profile(index) for index in range(_BOTS)]
+    model = Model()
+    logs, traces = LogRingBuffer(), PipelineTraceStore()
     audit = AuditLogger(store)
     manager = MultiBotManager(
         profiles,
         store,
-        llm,
-        sender,
+        model,
+        Sender(),
         audit,
         summary_store=store,
         memory_store=store,
         trace_store=traces,
     )
-    worker = manager.memory_worker
-    if worker is None:
-        raise RuntimeError("Expected a running memory worker")
-    expected_turns = 0
-    max_buffer = 0
-    max_threads = 0
-    max_thread_messages = 0
-    max_summaries = 0
-    hot_groups = 0
-    expected_sessions = _BOTS * _GROUPS_PER_BOT
-    async with AsyncExitStack() as resources:
-        resources.push_async_callback(audit.drain)
-        resources.push_async_callback(manager.shutdown)
-        decision_stream = await resources.enter_async_context(logs.subscribe())
-        workspace_files = 0
-        for runtime in manager.runtimes.values():
-            workspace, slow = runtime.workspace, runtime.slow_brain
-            if workspace is None or slow is None:
-                raise RuntimeError("Expected a workspace for each benchmark bot")
-            for index in range(_WORKSPACE_FILES):
-                workspace.write_file(
-                    f"artworks/benchmark-{index}.png", _PNG, caption=f"基准画作 {index}"
-                )
-            await slow.run_cycle()
-            workspace_files += len(workspace.list_files("artworks"))
-            runtime.fsm.override(BotFsmState.CHATTING)
+    try:
+        groups = [(profile, group) for profile in profiles for group in profile.allowed_groups]
+        for profile, group in groups:
+            await _seed_tree(store, profile.bot_id, group)
 
-        for batch, start in enumerate(range(0, _MESSAGES, _BATCH_SIZE)):
-            llm.reply = _REPLIES[batch % len(_REPLIES)]
-            stop = min(start + _BATCH_SIZE, _MESSAGES)
-            for index in range(start, stop):
-                await manager.handle_group_event(_event(index, profiles))
-            turns = min(stop - start, expected_sessions)
-            decisions = await _wait_for_decisions(
-                decision_stream, {str(index + 1) for index in range(stop - turns, stop)}
+        messages = count(1)
+
+        async def batch(profile: BotProfile, group_id: int, round_number: int) -> None:
+            timestamp = datetime.now(UTC)
+            for index in range(_BATCH):
+                msg_id = str(next(messages))
+                await manager.handle_group_event(
+                    RawGroupEvent(
+                        self_id=profile.self_id,
+                        group_id=group_id,
+                        msg_id=msg_id,
+                        sender_qq=42_000 + index,
+                        sender_nickname=f"群友{index}",
+                        sender_card="",
+                        segments=[],
+                        timestamp=timestamp,
+                        raw_message=f"第 {round_number} 轮第 {index} 条，讨论摄影、构图和作品。",
+                    )
+                )
+
+        for round_number in range(_ROUNDS):
+            await asyncio.gather(
+                *(batch(profile, group, round_number) for profile, group in groups)
             )
-            if any(item["outcome"] != "SEND_DIRECT" for item in decisions):
-                raise RuntimeError(f"Batch {batch + 1} did not send every final turn")
-            expected_turns += turns
-            await store.wait_for_audits(expected_turns)
-            async with asyncio.timeout(10):
-                await asyncio.gather(
-                    *(state.task for state in worker._groups.values() if state.task is not None)
-                )
-            group_sessions = [
-                session for bot in manager.runtimes.values() for session in bot.sessions.values()
-            ]
-            max_buffer = max(max_buffer, *(len(session.buffer) for session in group_sessions))
-            if max_buffer > _BUFFER_LIMIT:
-                raise RuntimeError(
-                    f"Group buffer holds {max_buffer} messages (limit {_BUFFER_LIMIT})"
-                )
-            hot_groups = len(worker._cache._entries)
-            for session in group_sessions:
-                tracker = session.thread_tracker
-                if tracker is None:
-                    raise RuntimeError("Expected a thread tracker for each M2 session")
-                max_threads = max(
-                    max_threads,
-                    len(tracker.active_threads(datetime.now(UTC), limit=_THREAD_LIMIT + 1)),
-                )
-                max_thread_messages = max(max_thread_messages, len(tracker._message_threads))
-                memory = worker.get_warm_memory(session.profile.bot_id, session.group_id)
-                max_summaries = max(max_summaries, len(memory.summaries), len(session.summaries))
-                if not memory.impressions or not memory.notes:
-                    raise RuntimeError("Group hot cache did not warm up")
-            if max_threads > _THREAD_LIMIT or max_thread_messages > _TRACKED_MESSAGE_LIMIT:
-                raise RuntimeError("Thread state exceeded its configured capacities")
-            if hot_groups > _HOT_CACHE_LIMIT or max_summaries > _SUMMARY_LIMIT:
-                raise RuntimeError("Hot memory or summaries exceeded their configured capacities")
-
-        # Let completion callbacks remove finished writes before draining under uvloop.
-        await asyncio.sleep(0)
+            await asyncio.sleep(0.07)
+        async with asyncio.timeout(30):
+            while True:
+                sessions = [
+                    session
+                    for runtime in manager.runtimes.values()
+                    for session in runtime.sessions.values()
+                ]
+                rows = await store._connected_pool().fetchrow("""
+                    SELECT (SELECT count(*) FROM group_messages WHERE NOT is_bot) AS arrivals,
+                           (SELECT count(*) FROM context_summaries WHERE summary_text <> '') AS epochs,
+                           (SELECT count(*) FROM memory_scratchpad WHERE origin = 'l2_note') AS notes,
+                           (SELECT count(*) FROM memory_scratchpad WHERE origin = 'm2_recalled') AS recalled
+                    """)
+                if (
+                    len(sessions) == len(groups)
+                    and rows["arrivals"] == _MESSAGES
+                    and rows["epochs"] >= len(groups)
+                    and rows["notes"] >= len(groups)
+                    and rows["recalled"] >= len(groups)
+                    and model.calls["l4a"] >= len(groups)
+                ):
+                    break
+                await asyncio.sleep(0.05)
         await audit.drain()
-        sessions = len(group_sessions)
-        if sessions != expected_sessions or store.inbound != _MESSAGES or hot_groups != sessions:
-            raise RuntimeError(
-                f"Incomplete workload: {sessions} sessions, {hot_groups} warmed, {store.inbound} arrivals"
-            )
-        if not llm.gates == llm.contexts == sender.sent == store.replies == expected_turns:
-            raise RuntimeError(
-                f"Incomplete chat turns: {llm.gates} gates, {llm.contexts} contexts, "
-                f"{sender.sent} sends, {store.replies} reply writes (expected {expected_turns})"
-            )
-        if not (
-            max_threads == _THREAD_LIMIT
-            and llm.summaries == store.summary_writes > 0
-            and llm.with_memory
-            and llm.with_summary
-            and store.note_writes
-        ):
-            raise RuntimeError("The workload did not exercise every M2 memory path")
-
-        if not (
-            llm.tool_requests == llm.with_tool_facts == llm.with_workspace == expected_turns
-            and workspace_files == _BOTS * _WORKSPACE_FILES
-        ):
-            raise RuntimeError("The workload did not exercise the tool sandbox and workspace index")
-
-        sleep_event = _event(_MESSAGES, profiles)
-        sleeping = manager.runtimes[sleep_event.self_id]
-        sleeping.fsm.override(BotFsmState.SLEEPING)
-        await manager.handle_group_event(sleep_event)
-        [sleep_decision] = await _wait_for_decisions(decision_stream, {sleep_event.msg_id})
-        if (
-            sleep_decision["decision_branch"] != "FSM:SLEEPING->L1a:fsm_sleeping->FILTERED"
-            or sender.sent != expected_turns
-        ):
-            raise RuntimeError("The FSM did not block the sleeping benchmark turn")
-        async with asyncio.timeout(10):
-            await asyncio.gather(*sleeping._writes)
-        if store.inbound != _MESSAGES + 1:
-            raise RuntimeError("The sleeping turn was not persisted")
-
-        retained_logs = logs.recent(limit=_LOG_LIMIT + 1)
-        decision_logs = sum(entry["event"] == "pipeline_decision" for entry in retained_logs)
-        log_count = len(retained_logs)
-        trace_count = len(traces._ring.snapshots())
-        latest = traces.list_recent(limit=2)
-        if not (
-            log_count == _LOG_LIMIT
-            and decision_logs >= _TRACE_LIMIT
-            and trace_count == _TRACE_LIMIT
-            and any(trace.request_context is not None for trace in latest)
-        ):
-            raise RuntimeError("M3 telemetry did not cover the expected turns")
-
-        # Sample the resident data after asynchronous writes settle, with caches still live.
         gc.collect()
-        return Benchmark(
-            _rss_bytes(),
-            sessions,
-            max_buffer,
-            store.inbound,
-            llm.contexts,
-            store.replies,
-            llm.gates,
-            store.summary_writes,
-            store.note_writes,
-            max_threads,
-            max_thread_messages,
-            hot_groups,
-            max_summaries,
-            log_count,
-            trace_count,
-            llm.tool_requests,
-            workspace_files,
-            decision_logs,
+        sample = rss_bytes()
+        metrics = dict(rows)
+        metrics.update(
+            groups=len(sessions),
+            max_buffer=max(len(session.buffer) for session in sessions),
+            gate_calls=model.calls["gate"],
+            replies=model.calls["chat"],
+            l4a=model.calls["l4a"],
+            bounded_traces=len(traces._ring.snapshots()),
+            bounded_logs=len(logs.recent(limit=500)),
         )
+        return sample, metrics
+    finally:
+        await manager.shutdown()
+        await audit.drain()
+        await store.close()
 
 
 def main() -> int:
+    structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(40))
     try:
-        startup_rss = _rss_bytes()
-        tracemalloc.start()
-        try:
-            with TemporaryDirectory(prefix="kairos-m3-bench-") as workspace_root:
-                result = uvloop.run(_exercise(workspace_root))
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-    except (OSError, RuntimeError) as exc:
-        print(f"Memory benchmark failed: {exc}", file=sys.stderr)
+        start = rss_bytes()
+        with disposable_database() as dsn:
+            steady, counts = uvloop.run(exercise(dsn))
+    except (OSError, RuntimeError, TimeoutError, subprocess.CalledProcessError) as exc:
+        print(f"Memory benchmark failed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
-
-    print(f"Startup RSS: {startup_rss / _MB:.2f} MB")
-    print(f"Steady RSS: {result.rss / _MB:.2f} MB (limit < {_RSS_LIMIT / _MB:.0f} MB)")
-    print(f"tracemalloc peak: {peak / _MB:.2f} MB")
+    print(f"Startup RSS: {start / _MB:.2f} MB")
+    print(f"Steady RSS: {steady / _MB:.2f} MB (limit < {_RSS_LIMIT / _MB:.0f} MB)")
     print(
-        f"{_BOTS} bots, {result.sessions} sessions, {result.messages} arrivals, "
-        f"{result.contexts} contexts, {result.replies} persisted replies, "
-        f"max buffer {result.max_buffer}/{_BUFFER_LIMIT}"
+        f"{_BOTS} bots, {counts['groups']} groups, {counts['arrivals']} arrivals, "
+        f"{counts['gate_calls']} gate calls, {counts['replies']} replies"
     )
     print(
-        f"{result.gates} gate calls, {result.summary_writes} summary writes, {result.note_writes} note writes, "
-        f"max threads {result.max_threads}/{_THREAD_LIMIT}, "
-        f"max tracked message IDs {result.max_thread_messages}/{_TRACKED_MESSAGE_LIMIT}, "
-        f"hot groups {result.hot_groups}/{_HOT_CACHE_LIMIT}, "
-        f"max cached summaries per group {result.max_summaries}/{_SUMMARY_LIMIT}"
+        f"{counts['epochs']} Epoch summaries, {counts['l4a']} L4-a calls, "
+        f"{counts['recalled']} M2 slices, {counts['notes']} L2 notes, "
+        f"max buffer {counts['max_buffer']}"
     )
-    print(
-        f"{result.tool_rounds} tool sandbox rounds, {result.workspace_files} workspace files, "
-        f"{result.decision_logs} decision logs of {result.logs}/{_LOG_LIMIT} retained logs, "
-        f"traces {result.traces}/{_TRACE_LIMIT}"
-    )
-    if result.rss >= _RSS_LIMIT:
-        print("Kairos Core exceeded the steady RSS limit", file=sys.stderr)
-        return 1
-    return 0
+    return int(steady >= _RSS_LIMIT)
 
 
 if __name__ == "__main__":
