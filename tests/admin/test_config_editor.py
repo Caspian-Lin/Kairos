@@ -144,3 +144,25 @@ def test_rejects_symlink_to_another_file(editor: tuple[YamlConfigFile, Path]) ->
         linked.save(source.replace("old-model", "updated-model"), revision)
     assert link.is_symlink()
     assert tool.read() == (source, revision)
+
+
+def test_save_validates_and_reloads_m4_fields(editor: tuple[YamlConfigFile, Path]) -> None:
+    tool, path = editor
+    source, revision = tool.read()
+    updated = source.replace(
+        "  anya:",
+        "  anya:\n"
+        "    gate: {pass_reason_to_main: false}\n"
+        "    coalesce: {active_rate_max: 30}\n"
+        "    emoji_catalog: {qface_index_path: tmp-qface.json}\n"
+        "    memory: {dreaming_hour_local: 5}",
+    )
+    revision = tool.save(updated, revision)
+    profile = load_bot_profile(load_global_config(path))
+    assert not profile.gate.pass_reason_to_main
+    assert profile.coalesce.active_rate_max == 30
+    assert profile.emoji_catalog.qface_index_path == "tmp-qface.json"
+    assert profile.memory.dreaming_hour_local == 5
+    with pytest.raises(ValueError, match="dreaming_hour_local"):
+        tool.save(updated.replace("dreaming_hour_local: 5", "dreaming_hour_local: 25"), revision)
+    assert tool.read() == (updated, revision)

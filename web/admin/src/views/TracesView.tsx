@@ -376,7 +376,7 @@ export function TracesView({
               {activeStep && <StageDetailPanel step={activeStep} api={api} botId={detail.bot_id} />}
 
               {detail.request_context ? (
-                <ContextInspector context={detail.request_context} />
+                <ContextInspector context={detail.request_context} title="本轮主模型请求" />
               ) : (
                 <div className="panel panel-pad" style={{ color: "var(--ink-secondary)", fontSize: "0.86rem" }}>
                   本轮没有主模型 Context（{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}）。

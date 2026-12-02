@@ -7,11 +7,20 @@ interface ContextInspectorProps {
   title?: string;
 }
 
+const ZONE_NAMES = {
+  A: "Zone A · 静态系统头",
+  B: "Zone B · Epoch 摘要",
+  C: "Zone C · M0 对话历史",
+  D1: "Zone D-1 · L1-b 与 L2 共用 M1 工作台",
+  D2: "Zone D-2 · 阶段尾注",
+};
+
 type TabKey = "system" | "turns" | "tools";
 
 export function ContextInspector({ context, title = "主模型完整请求 Context" }: ContextInspectorProps) {
   const [tab, setTab] = useState<TabKey>("system");
   const sections = context.system_sections ?? [];
+  const zones = context.zones ?? [];
   const turns = context.turns ?? [];
   const tools = context.attached_tools ?? [];
   const total = context.total_tokens;
@@ -52,7 +61,7 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
           aria-selected={tab === "system"}
           onClick={() => setTab("system")}
         >
-          系统提示分段 ({sections.length})
+          {zones.length ? "KV 上下文分区" : `系统提示分段 (${sections.length})`}
         </button>
         <button
           type="button"
@@ -75,7 +84,23 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
       </div>
 
       <div className="ctx-body">
-        {tab === "system" && (
+        {tab === "system" && zones.length > 0 && (
+          <>
+            {context.gate_reason && <div className="note context-gate-reason">
+              <strong>L1-b 门控提示 (gate_reason)</strong>
+              <p>{context.gate_reason}</p>
+            </div>}
+            <div className="context-zones">
+              {zones.map(zone => (
+                <details key={zone.zone} className="section-box context-zone" data-zone={zone.zone} open>
+                  <summary>{ZONE_NAMES[zone.zone]}{typeof zone.tokens === "number" && ` · ${zone.tokens} tok`}</summary>
+                  <pre className="code-block">{zone.content || "（空）"}</pre>
+                </details>
+              ))}
+            </div>
+          </>
+        )}
+        {tab === "system" && zones.length === 0 && (
           <>
             {sections.length === 0 ? (
               <div className="empty-state">无系统分段。</div>

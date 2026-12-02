@@ -3,6 +3,7 @@ import {
   Activity,
   Eye,
   FolderOpen,
+  Network,
   GitBranch,
   ScrollText,
   Server,
@@ -12,6 +13,7 @@ import { createApiClient, readLocalAdminSession, redeemLocalLoginFragment, write
 import type { ViewKey } from "./types";
 import { ContextPreviewView } from "./views/ContextPreviewView";
 import { ControlView } from "./views/ControlView";
+import { MemoryView } from "./views/MemoryView";
 import { LogsView } from "./views/LogsView";
 import { TracesView } from "./views/TracesView";
 import { WorkspaceView } from "./views/WorkspaceView";
@@ -89,6 +91,7 @@ export function App() {
     { key: "logs", label: "实时日志", icon: <ScrollText size={15} /> },
     { key: "config", label: "Bot 配置", icon: <SlidersHorizontal size={15} /> },
     { key: "context", label: "Context 预览", icon: <Eye size={15} /> },
+    { key: "memory", label: "记忆图谱", icon: <Network size={15} /> },
     { key: "workspace", label: "沙箱工作区", icon: <FolderOpen size={15} /> },
     { key: "control", label: "运行控制", icon: <Server size={15} /> },
   ];
@@ -220,6 +223,11 @@ export function App() {
               onSelectBot={setSelectedBot}
               onError={handleError}
             />
+          )}
+
+          {!localLoginPending && view === "memory" && (
+            <MemoryView api={api} authNonce={authNonce} selectedBot={selectedBot}
+              onSelectBot={setSelectedBot} onError={handleError} />
           )}
 
           {!localLoginPending && view === "workspace" && (

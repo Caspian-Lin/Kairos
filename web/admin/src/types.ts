@@ -33,6 +33,8 @@ export interface ContextTurn {
 }
 
 export interface RequestContext {
+  zones?: { zone: "A" | "B" | "C" | "D1" | "D2"; content: string; tokens: number }[];
+  gate_reason?: string;
   system_sections?: ContextSection[];
   turns?: ContextTurn[];
   reminder?: string;
@@ -71,7 +73,10 @@ export type BotFsmState = "CHATTING" | "BROWSING" | "SLEEPING";
 export interface BotGroupStatus {
   group_id: number;
   group_id_text?: string;
-  energy: number;
+  coalesce_tier?: "calm" | "active" | "burst" | "fast";
+  inbound_rate_per_min?: number;
+  rpm_utilization?: number;
+  gate_deferred?: boolean;
   buffered_messages: number;
   estimated_tokens: number;
 }
@@ -189,4 +194,99 @@ export interface ActiveBotConfig {
   model_slots: { slot: string; provider: string; format: string; model: string }[];
 }
 
-export type ViewKey = "traces" | "logs" | "config" | "context" | "control" | "workspace";
+export type ViewKey = "traces" | "logs" | "config" | "context" | "control" | "workspace" | "memory";
+
+export type MemoryScope = "group" | "user";
+export type MemoryBudget = 10 | 30;
+export type MemoryStatus = "active" | "hot_shortcut" | "folded_archive" | "superseded";
+export type MemoryOrigin = "l4a_fact" | "m2_recalled" | "l4c_assoc" | "l2_note";
+
+export interface MemoryNode {
+  id: string;
+  scope_type: MemoryScope;
+  scope_group_id: string | null;
+  owner_user_qq: string | null;
+  title: string;
+  summary_text: string;
+  status: MemoryStatus;
+  node_type: "root" | "topic" | "leaf";
+  cue_terms: string[];
+  source_msg_ids: string[];
+  path_cost: number | null;
+  visible_under_budget: boolean;
+}
+
+export interface MemoryEdge {
+  parent_id: string;
+  child_id: string;
+  edge_kind: "hierarchy" | "shortcut";
+  edge_cost: number;
+  path_cost: number | null;
+  visible_under_budget: boolean;
+}
+
+export interface MemoryNote {
+  id: string;
+  scope_group_id: string;
+  owner_user_qq: string | null;
+  origin: MemoryOrigin;
+  summary_text: string;
+  source_node_id: string | null;
+  ttl_seconds?: number | null;
+}
+
+export interface MemoryUser {
+  user_qq: string;
+  primary_alias: string;
+  global_traits_summary: string;
+  known_aliases: {
+    group_id: string;
+    alias: string;
+    first_seen_at: string;
+    last_seen_at: string;
+  }[];
+  impressions?: { group_id: string; nickname: string; impression_summary: string }[];
+}
+
+export interface MemoryAttribution {
+  id: string;
+  verdict: "pending" | "used_positive" | "ignored" | "contradicted";
+  group_id: string;
+  reply_msg_id: string;
+  reason: string;
+  decided_at: string | null;
+}
+
+export interface DreamingLog {
+  id: string;
+  local_date: string;
+  mode: "dry_run" | "active";
+  changes: {
+    action?: string;
+    node_id?: string;
+    superseded_node_id?: string | null;
+    title?: string;
+    edge_cost?: number;
+    from_cost?: number;
+    status?: MemoryStatus;
+    hot_shortcut?: boolean;
+    group_id?: string;
+    count?: number;
+  }[];
+}
+
+export interface MemoryTree {
+  scope_type: MemoryScope;
+  scope_id: string;
+  budget: MemoryBudget;
+  nodes: MemoryNode[];
+  edges: MemoryEdge[];
+  attributions?: MemoryAttribution[];
+  dreaming?: DreamingLog[];
+}
+
+export interface MemorySearch {
+  scratchpad: MemoryNote[];
+  nodes: MemoryNode[];
+  users: MemoryUser[];
+}
