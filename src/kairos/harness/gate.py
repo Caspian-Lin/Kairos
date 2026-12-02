@@ -12,6 +12,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from kairos.config import GATE_FIRST_TOKEN_TIMEOUT_SECONDS, BotProfile
+from kairos.harness.context_builder import configured_reminder_text, format_system_reminder
 from kairos.llm.router import CompletionDeadlines, CompletionTimeout
 from kairos.models import (
     ChatMessage,
@@ -167,6 +168,10 @@ def _gate_prompt(
             f"\n可用工具：{tool_catalog}。"
             '确有需要时才在 JSON 中加入 "need_tools": ["工具名"]，根据目录选择名称。'
         )
+    if profile.system_reminders.l1b and profile.gate_instruction:
+        system += "\n\n" + format_system_reminder(
+            configured_reminder_text(profile.gate_instruction)
+        )
     board = " ".join(
         f"m{thread.latest_msg_id[:16]}({thread.message_count})" for thread in threads[:4]
     )
@@ -187,6 +192,11 @@ def _gate_prompt(
             role="user", content=f"线程 mID(消息数)：{board[:64] or '无'}\n近期消息：\n{recent}"
         ),
     ]
+
+
+def _reaction_reminder(profile: BotProfile) -> str:
+    configured = configured_reminder_text(profile.system_reminders.l1c or "")
+    return "\n\n" + format_system_reminder(configured) if configured else ""
 
 
 def _parse_id(value: object, pattern: re.Pattern[str]) -> str | None:
@@ -301,7 +311,7 @@ class ModelGate(PreparedGateHook):
         prompt = _model_prompt(
             profile,
             "你在 L1-b 决定如何参与 QQ 群聊。\n"
-            f"{profile.gate.decision_prompt}\n"
+            f"{profile.gate_instruction}\n"
             f"本轮剩余反馈次数为 {remaining_reactions}，action 必须选 {allowed}。"
             '只输出一个 JSON 对象，例如 {"action":"pass","reason":"对方在回应我"}。'
             "给出 120 字以内的判定理由。",
@@ -371,7 +381,8 @@ class ModelGate(PreparedGateHook):
             profile,
             "你在 L1-c 选择一次 QQ 表情反馈。根据触发消息、近期对话、门控理由与已有反馈，"
             "从候选消息 ID 和候选表情 ID 各选一个。选择有意义且与已有回执不同的组合。"
-            '只输出一个 JSON 对象，例如 {"target_msg_id":"m108","emoji_id":"76"}。',
+            '只输出一个 JSON 对象，例如 {"target_msg_id":"m108","emoji_id":"76"}。'
+            + _reaction_reminder(profile),
             messages,
             latest_msg,
             reactions,
@@ -631,6 +642,7 @@ class ModelGate(PreparedGateHook):
                     "只使用候选表情的 emoji_id 与 emoji_type，保持原目标消息，每条意图最多匹配一次。"
                     '输出 JSON，如 {"reactions":[{"target_msg_id":"' + example_target + '",'
                     '"emoji_id":"76","emoji_type":"1"}]}。没有匹配时返回空数组。'
+                    + _reaction_reminder(profile)
                 ),
             ),
             ChatMessage(

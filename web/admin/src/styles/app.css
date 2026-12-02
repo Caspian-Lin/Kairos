@@ -56,7 +56,7 @@
   --z-header: 20;
   --header-height: 36px;
   --panel-inset: var(--space-4);
-  --page-inset: clamp(12px, 1.65vw, 24px);
+  --page-inset: var(--space-2);
 
   font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: var(--text-body);
@@ -563,7 +563,6 @@ tbody tr:hover td {
 }
 
 /* Pipeline Traces Split View */
-.main-area[data-view="traces"] { --page-inset: var(--space-2); }
 .trace-screen { --panel-inset: var(--space-3); }
 
 .trace-layout {
@@ -1366,6 +1365,28 @@ button.timing-row {
   margin-bottom: 0.9rem;
 }
 
+.config-editor[data-expanded="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-header) + 1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  margin: 0;
+  border-radius: 0;
+}
+
+.config-editor[data-expanded="true"] > .section-box,
+.config-editor[data-expanded="true"] > .config-diagnostic {
+  max-height: 24vh;
+  overflow: auto;
+}
+
+.config-editor[data-expanded="true"] > .config-hint { display: none; }
+.config-editor[data-expanded="true"] .config-yaml { flex: 1; min-height: 0; }
+.config-editor[data-expanded="true"] .config-yaml .cm-editor { height: 100%; }
+
 .config-heading {
   display: flex;
   align-items: center;
@@ -1462,6 +1483,31 @@ button.timing-row {
   padding-inline: 0.75rem;
 }
 
+.config-yaml .yaml-indent {
+  background-image: repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px 2ch);
+  background-position: 0.75rem 0;
+  background-size: var(--yaml-indent-width) 100%;
+  background-repeat: no-repeat;
+}
+
+.config-yaml .yaml-path-panel {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-secondary);
+  font: 0.8rem/1.5 system-ui, sans-serif;
+}
+
+.config-yaml .yaml-path-panel > span { flex-shrink: 0; }
+.config-yaml .yaml-path-panel code {
+  overflow: hidden;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .config-yaml .yaml-key {
   color: oklch(0.42 0.155 259);
   font-weight: 600;
@@ -1475,6 +1521,38 @@ button.timing-row {
   background: var(--surface-subtle);
   color: var(--ink-muted);
   border-color: var(--line);
+}
+
+.config-yaml .cm-panels {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+.config-yaml .cm-panel.cm-search {
+  padding: var(--space-2) 36px var(--space-2) var(--space-3);
+  font-family: system-ui, sans-serif;
+  font-size: var(--text-meta);
+}
+
+.config-yaml .cm-search .cm-button,
+.config-yaml .cm-search .cm-textfield {
+  margin-block: var(--space-1);
+  border-color: var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font: inherit;
+  color: var(--ink);
+}
+
+.config-yaml .cm-search .cm-button:hover { background: var(--accent-soft); }
+.config-yaml .cm-search .cm-textfield { padding: var(--space-1) var(--space-2); }
+.config-yaml .cm-search label { white-space: nowrap; }
+.config-yaml .cm-search :is(br, [name="replace"], [name="replaceAll"]) { display: none; }
+.config-yaml .cm-editor .cm-searchMatch { background: var(--warn-bg); }
+.config-yaml .cm-editor .cm-searchMatch-selected {
+  background: var(--warn-border);
+  outline: 1px solid var(--warn-ink);
 }
 
 .config-editor .empty-state,

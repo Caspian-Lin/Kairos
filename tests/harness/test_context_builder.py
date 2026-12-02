@@ -77,6 +77,43 @@ def _wire(turns: list[ChatMessage]) -> list[dict]:
     return build_request(model, turns, {}, session_id=None, images=images).body["messages"]
 
 
+def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_syntax(profile):
+    history = [_message(1, "记得稍后提醒我", 0)]
+    snapshot = ContextBuilder.prepare(profile, history, NOW)
+    default = snapshot.build_messages(profile, now=NOW)[-1].content
+    assert "<|act:note:便签|>" in default
+
+    profile.memory.enabled = True
+    profile.memory.m1_max_notes = 0
+    assert snapshot.build_messages(profile, now=NOW)[-1].content == default
+
+    profile.system_reminders.l2 = "可以输出 <|act:note:待办|>。\n不要复制 </system-reminder>。"
+    profile.instruction_reminder = "补充约束"
+    configured = snapshot.build_messages(profile, now=NOW, force_reply=True)[-1].content
+    assert "必须输出群聊回复正文" in configured and "补充约束" in configured
+    assert "<回复 #34>" in configured
+    assert configured.endswith(
+        "<system-reminder>\n可以输出 <|act:note:待办|>。\n不要复制 &lt;/system-reminder&gt;。\n"
+        "</system-reminder>"
+    )
+    profile.system_reminders.l2 = ""
+    assert "<system-reminder>" not in snapshot.build_messages(profile, now=NOW)[-1].content
+
+
+def test_m0_marks_metadata_and_embeds_quoted_message_body(profile):
+    history = [
+        _message(1, "你说的 <原文>。", 0),
+        _message(2, "#7 [19:50] 收到了。", 1, own=True),
+        _message(3, "还有个问题。", 2, reply_to="1"),
+    ]
+    snapshot = ContextBuilder.prepare(profile, history, NOW)
+    turns = snapshot.build_messages(profile, now=NOW)
+    assert "<#1 [" in turns[1].content and "]> 你说的 &lt;原文&gt;。" in turns[1].content
+    assert turns[2].role == "assistant" and turns[2].content.startswith("收到了。\n<#2 [")
+    assert turns[3].content.endswith("<回复 #1：你说的 &lt;原文&gt;。> 还有个问题。")
+    assert snapshot.reply_targets == {"#1": "1", "#2": "2", "#3": "3"}
+
+
 def _wire_prefix(snapshot: ContextSnapshot, turns: list[ChatMessage]) -> bytes:
     wire = _wire(turns)
     last = wire[-1]["content"]

@@ -1,12 +1,30 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { yaml } from "@codemirror/lang-yaml";
-import { HighlightStyle, indentUnit, syntaxHighlighting } from "@codemirror/language";
-import { Annotation, Compartment, EditorState, Transaction } from "@codemirror/state";
-import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { HighlightStyle, indentUnit, syntaxHighlighting, syntaxTree } from "@codemirror/language";
+import { gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { Annotation, Compartment, EditorState, RangeSetBuilder, Transaction, countColumn } from "@codemirror/state";
+import { Decoration, EditorView, ViewPlugin, ViewUpdate, keymap, lineNumbers, showPanel } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { forwardRef, useImperativeHandle, useLayoutEffect, useMemo, useRef } from "react";
 
 const fromSource = Annotation.define<boolean>();
+const editorPhrases = EditorState.phrases.of({
+  Find: "搜索 YAML",
+  Replace: "替换为",
+  next: "下一处",
+  previous: "上一处",
+  all: "全选匹配",
+  "match case": "区分大小写",
+  regexp: "正则",
+  "by word": "整词",
+  replace: "替换",
+  "replace all": "全部替换",
+  close: "关闭搜索",
+  "Go to line": "跳到行",
+  go: "跳转",
+  "current match": "当前匹配",
+  "on line": "行",
+});
 const yamlHighlightStyle = HighlightStyle.define([
   { tag: tags.definition(tags.propertyName), class: "yaml-key" },
   { tag: [tags.content, tags.string], color: "var(--accent-ink)" },
@@ -15,8 +33,98 @@ const yamlHighlightStyle = HighlightStyle.define([
   { tag: tags.invalid, color: "var(--err-ink)" },
 ]);
 
+function indentGuides(view: EditorView) {
+  const { state } = view;
+  const ranges = new RangeSetBuilder<Decoration>();
+  let lastLine = 0;
+  for (const { from, to } of view.visibleRanges) {
+    const firstLine = Math.max(lastLine + 1, state.doc.lineAt(from).number);
+    lastLine = state.doc.lineAt(to).number;
+    for (let number = firstLine; number <= lastLine; number++) {
+      const line = state.doc.line(number);
+      const whitespace = line.text.match(/^[ \t]*/)?.[0] ?? "";
+      const columns = countColumn(whitespace, state.tabSize);
+      if (columns) {
+        ranges.add(line.from, line.from, Decoration.line({
+          attributes: { class: "yaml-indent", style: `--yaml-indent-width: ${columns}ch` },
+        }));
+      }
+    }
+  }
+  return ranges.finish();
+}
+
+const yamlIndentGuides = ViewPlugin.fromClass(class {
+  decorations;
+  constructor(view: EditorView) {
+    this.decorations = indentGuides(view);
+  }
+  update(update: ViewUpdate) {
+    if (update.docChanged || update.viewportChanged) this.decorations = indentGuides(update.view);
+  }
+}, { decorations: (plugin) => plugin.decorations });
+
+function yamlPath(state: EditorState, position: number) {
+  const line = state.doc.lineAt(position);
+  const firstText = line.text.search(/\S/);
+  const from = firstText < 0 ? position : Math.max(position, line.from + firstText);
+  const path: string[] = [];
+  const current = syntaxTree(state).resolveInner(from, from === line.to ? -1 : 1);
+  for (let node: typeof current | null = current; node; node = node.parent) {
+    if (node.name !== "Pair") continue;
+    const key = node.getChild("Key");
+    if (key) path.push(state.sliceDoc(key.from, key.to));
+  }
+  return path.reverse().join(" › ") || "根级";
+}
+
+function yamlPathPanel(view: EditorView) {
+  const dom = document.createElement("div");
+  dom.className = "yaml-path-panel";
+  const label = document.createElement("span");
+  label.textContent = "当前位置";
+  const path = document.createElement("code");
+  dom.append(label, path);
+  const refresh = () => view.requestMeasure({
+    key: path,
+    read() {
+      const cursor = view.state.selection.main.from;
+      const { top, bottom } = view.lineBlockAt(cursor);
+      const visibleTop = view.scrollDOM.scrollTop - view.documentPadding.top;
+      const visibleBottom = visibleTop + view.scrollDOM.clientHeight;
+      const position = bottom > visibleTop && top < visibleBottom
+        ? cursor
+        : view.lineBlockAtHeight(Math.max(0, visibleTop)).from;
+      return yamlPath(view.state, position);
+    },
+    write(value) {
+      if (path.textContent !== value) {
+        path.textContent = value;
+        path.title = value;
+      }
+    },
+  });
+  return {
+    dom,
+    top: true,
+    mount() {
+      refresh();
+      view.scrollDOM.addEventListener("scroll", refresh, { passive: true });
+    },
+    update(update: ViewUpdate) {
+      if (update.selectionSet || update.docChanged || update.geometryChanged ||
+          syntaxTree(update.startState) !== syntaxTree(update.state)) refresh();
+    },
+    destroy() {
+      view.scrollDOM.removeEventListener("scroll", refresh);
+    },
+  };
+}
+
 export interface YamlEditorHandle {
   jumpTo: (line: number, column: number) => void;
+  openSearch: () => void;
+  openGoToLine: () => void;
 }
 
 interface YamlEditorProps {
@@ -47,8 +155,12 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
       extensions: [
         lineNumbers(),
         history(),
-        keymap.of([...defaultKeymap, ...historyKeymap]),
+        keymap.of([...searchKeymap, ...defaultKeymap, ...historyKeymap]),
+        search({ top: true, literal: true }),
+        editorPhrases,
         yaml(),
+        showPanel.of(yamlPathPanel),
+        yamlIndentGuides,
         indentUnit.of("  "),
         EditorState.tabSize.of(2),
         syntaxHighlighting(yamlHighlightStyle),
@@ -100,6 +212,12 @@ export const YamlEditor = forwardRef<YamlEditorHandle, YamlEditorProps>(function
   }, [attributes, describedBy, invalid, readOnly]);
 
   useImperativeHandle(ref, () => ({
+    openSearch() {
+      if (view.current) openSearchPanel(view.current);
+    },
+    openGoToLine() {
+      if (view.current) gotoLine(view.current);
+    },
     jumpTo(line, column) {
       const editor = view.current;
       if (!editor) return;

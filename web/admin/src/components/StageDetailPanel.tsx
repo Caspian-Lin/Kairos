@@ -553,6 +553,7 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
         const directMax = asNumber(d.direct_max_delta) ?? 1;
         const replyMax = asNumber(d.reply_max_delta) ?? 5;
         const act = asString(d.action);
+        const replyReference = asString(d.explicit_reply_reference);
         return (
           <>
             <div className="kv-grid">
@@ -562,20 +563,21 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
               <Kv label="过期校验裁决" value={OUTCOME_LABELS[act] || act || "—"} />
               <Kv
                 label="挂载引用目标"
-                value={d.reply_to_msg_id ? `m${String(d.reply_to_msg_id)}` : "无（直接发送）"}
+                value={d.reply_to_msg_id ? String(d.reply_to_msg_id) : "无"}
                 mono
               />
+              {replyReference && <Kv label="L2 指定引用" value={replyReference} mono />}
             </div>
             <div className="stale-zones">
-              <div className="stale-zone" data-active={act === "SEND_DIRECT"}>
+              <div className="stale-zone" data-active={delta <= directMax}>
                 <div>安静区 · Δ ≤ {directMax}</div>
-                <div style={{ fontSize: "0.75rem", marginTop: 2 }}>直接发送正文</div>
+                <div style={{ fontSize: "0.75rem", marginTop: 2 }}>默认直接发送正文</div>
               </div>
-              <div className="stale-zone" data-active={act === "SEND_WITH_REPLY"}>
+              <div className="stale-zone" data-active={delta > directMax && delta <= replyMax}>
                 <div>被顶起 · {directMax + 1} ≤ Δ ≤ {replyMax}</div>
-                <div style={{ fontSize: "0.75rem", marginTop: 2 }}>强制补 QQ 引用回复</div>
+                <div style={{ fontSize: "0.75rem", marginTop: 2 }}>默认引用触发消息</div>
               </div>
-              <div className="stale-zone" data-active={act === "DROP_STALE"} data-drop="true">
+              <div className="stale-zone" data-active={delta > replyMax} data-drop="true">
                 <div>已过时 · Δ &gt; {replyMax}</div>
                 <div style={{ fontSize: "0.75rem", marginTop: 2 }}>静默吞咽丢弃</div>
               </div>

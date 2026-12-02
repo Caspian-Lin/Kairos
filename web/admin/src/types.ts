@@ -258,6 +258,7 @@ export interface ActiveBotConfig {
   prompt_style: "companion" | "strict";
   persona_prompt: string;
   instruction_reminder: string;
+  system_reminders?: { l1b: string | null; l1c: string | null; l2: string | null };
   allowed_group_ids: string[];
   gate: {
     enabled: boolean;

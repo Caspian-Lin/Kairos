@@ -416,6 +416,7 @@ class AdminServer:
             "prompt_style": profile.prompt_style,
             "persona_prompt": profile.persona_prompt,
             "instruction_reminder": profile.instruction_reminder,
+            "system_reminders": profile.system_reminders.model_dump(),
             "trigger_names": profile.trigger_names,
             "trigger_mode": profile.trigger_mode or "mention_only",
             "allowed_group_ids": [str(group_id) for group_id in profile.allowed_groups],

@@ -553,7 +553,7 @@ async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_repl
     model_turns = [
         item["parts"][0]["text"] for item in later["contents"] if item["role"] == "model"
     ]
-    assert [turn.split("] ", 1)[1] for turn in model_turns] == reply_parts
+    assert [turn.partition("\n<#")[0] for turn in model_turns] == reply_parts
     assert all(reply_thought not in str(item) for item in later["contents"])
     silent_debug = await case.lin.next_send()
     assert silent_debug.segments == [{"type": "reply", "data": {"id": "72"}}] + _text(
@@ -593,8 +593,8 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
         "user",
     ]
     first_turn, second_turn = [message["content"] for message in request["messages"][1:3]]
-    assert first_turn.startswith("#1 ") and "要下雨了[图片]" in first_turn
-    assert second_turn.startswith("#2 ") and "@我去散步吗？" in second_turn
+    assert first_turn.startswith("<#1 ") and "要下雨了[图片]" in first_turn
+    assert second_turn.startswith("<#2 ") and "@我去散步吗？" in second_turn
     assert all(
         "private-fixture.png" not in turn and "[CQ:" not in turn
         for turn in (first_turn, second_turn)
@@ -619,8 +619,8 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
         "user",
         "user",
     ]
-    assert messages[3]["content"].split("] ", 1)[1] == first_reply
-    assert messages[4]["content"].startswith("#4 ")
+    assert messages[3]["content"].partition("\n<#")[0] == first_reply
+    assert messages[4]["content"].startswith("<#4 ")
     assert (await case.lin.next_send()).segments == _text("门口见。")
     assert (await case.store.next_audit()).bot_id == _LIN_BOT_ID
 
@@ -629,7 +629,7 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
     assert request["model"] == "chen_adai"
     assert [message["role"] for message in request["messages"]] == ["system", "user", "user"]
     assert "我是陈阿呆。" in request["messages"][0]["content"]
-    assert request["messages"][1]["content"].startswith("#1 ")
+    assert request["messages"][1]["content"].startswith("<#1 ")
     assert "要下雨了" not in request["messages"][1]["content"]
     other = await case.chen.next_send()
     assert other.segments == _text("屋里很凉快。")
@@ -649,16 +649,19 @@ async def test_mention_uses_fast_path(make_replay) -> None:
     assert (await case.store.next_audit()).stale_action == "SEND_DIRECT"
 
 
-@pytest.mark.parametrize("arrivals", [3, 6])
-async def test_stale_uses_last_burst_id_or_drops(make_replay, arrivals: int) -> None:
+@pytest.mark.parametrize(("arrivals", "explicit"), [(3, False), (3, True), (6, True)])
+async def test_stale_respects_explicit_reply_or_uses_latest_burst_id(
+    make_replay, arrivals: int, explicit: bool
+) -> None:
     case = await make_replay(trigger_mode="mention_only")
     release = asyncio.Event()
-    case.model.planned.append(Completion("回一下刚才那句。", delay=0.2, release=release))
+    reply = "<回复 #1> 回一下刚才那句。" if explicit else "回一下刚才那句。"
+    case.model.planned.append(Completion(reply, delay=0.2, release=release))
     start = int(time.time()) - 2
     await case.lin.group_message(41, _text("先问一句"), timestamp=start)
     await case.lin.group_message(42, f"[CQ:at,qq={_LIN_ID}]能看见吗？", timestamp=start + 1)
     request = await case.model.next_request()
-    assert request["messages"][1]["content"].startswith("#1 ")
+    assert request["messages"][1]["content"].startswith("<#1 ")
     ids = range(43, 43 + arrivals)
     for msg_id in ids:
         await case.lin.group_message(msg_id, _text(f"后来发言{msg_id}"), sender=_HUMAN + msg_id)
@@ -669,11 +672,12 @@ async def test_stale_uses_last_burst_id_or_drops(make_replay, arrivals: int) -> 
     if arrivals == 3:
         assert audit.stale_action == "SEND_WITH_REPLY"
         sent = await case.lin.next_send()
-        assert sent.segments == [{"type": "reply", "data": {"id": "42"}}] + _text(
+        target = "41" if explicit else "42"
+        assert sent.segments == [{"type": "reply", "data": {"id": target}}] + _text(
             "回一下刚才那句。"
         )
         (saved,) = await case.store.written(_LIN_BOT_ID, sent.msg_id)
-        assert saved.reply_to_msg_id == "42"
+        assert saved.reply_to_msg_id == target
     else:
         assert audit.stale_action == "DROP_STALE"
         assert audit.final_reply is None

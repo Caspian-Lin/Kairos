@@ -380,11 +380,18 @@ class ImageGenConfig(_ConfigModel):
         return value
 
 
+class SystemRemindersConfig(_ConfigModel):
+    l1b: str | None = Field(default=None, max_length=4000)
+    l1c: str | None = Field(default=None, max_length=4000)
+    l2: str | None = Field(default=None, max_length=4000)
+
+
 class BotBehaviorConfig(_ConfigModel):
     nickname: str
     trigger_names: list[str] = Field(default_factory=list)
     persona_prompt: str
     instruction_reminder: str = Field(default="", max_length=500)
+    system_reminders: SystemRemindersConfig = Field(default_factory=SystemRemindersConfig)
     enabled_tools: list[str] = Field(default_factory=list)
     chat_model_key: str = "chat"
     gate_model_key: str | None = None
@@ -407,6 +414,11 @@ class BotBehaviorConfig(_ConfigModel):
     activity: ActivityConfig = Field(default_factory=ActivityConfig)
     image_gen: ImageGenConfig = Field(default_factory=ImageGenConfig)
 
+    @property
+    def gate_instruction(self) -> str:
+        reminder = self.system_reminders.l1b
+        return self.gate.decision_prompt if reminder is None else reminder.strip()
+
     @field_validator("trigger_names", mode="after")
     @classmethod
     def clean_trigger_names(cls, values: list[str]) -> list[str]:
@@ -426,6 +438,7 @@ class BotBehaviorConfig(_ConfigModel):
         "emoji_catalog",
         "rate_limit",
         "stale_check",
+        "system_reminders",
         "gate",
         "compaction",
         "memory",

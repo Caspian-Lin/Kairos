@@ -701,6 +701,7 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
                 "nickname": "重载后的 Bot",
                 "chat_model_key": "strict_chat",
                 "instruction_reminder": "只输出验收结果",
+                "system_reminders": {"l2": "先写验收结论"},
             }
             draft["llm_models"]["strict_chat"] = {
                 "provider": "openai_compatible",
@@ -728,6 +729,7 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
                 profile = await response.json()
                 assert profile["model_roles"]["chat"] == "strict_chat"
                 assert profile["instruction_reminder"] == "只输出验收结果"
+                assert profile["system_reminders"]["l2"] == "先写验收结论"
 
             # Reload from an externally edited invalid file must keep the live runtime.
             malformed = "bot: [\n"

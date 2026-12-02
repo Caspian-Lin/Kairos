@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Eye, RefreshCw, Save } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { Eye, ListOrdered, Maximize, Minimize, RefreshCw, Save, Search } from "lucide-react";
 import { YamlEditError, type ApiClient } from "../api";
 import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
 import { YamlFieldReference } from "../components/YamlFieldReference";
@@ -29,11 +29,14 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [reading, setReading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const yamlEditor = useRef<YamlEditorHandle>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
   const dirty = editor !== null && editor.source !== editor.savedSource;
   const diagnostic = editor?.diagnostic;
   const busy = reading || saving;
+  const gateInstruction = config?.system_reminders?.l1b ?? config?.gate.decision_prompt;
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const status = await api.getStatus(signal);
@@ -72,7 +75,15 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
     return () => controller.abort();
   }, [authNonce, onError, readYaml, refresh, visible]);
 
+  useEffect(() => {
+    if (!visible || !expanded) return;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = overflow; };
+  }, [expanded, visible]);
+
   const save = async (event: FormEvent<HTMLFormElement>) => {
+    if (event.defaultPrevented || event.target !== event.currentTarget) return;
     event.preventDefault();
     if (!editor || editor.conflict || busy) return;
 
@@ -107,6 +118,34 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
     if (diagnostic?.line) yamlEditor.current?.jumpTo(diagnostic.line, diagnostic.column ?? 1);
   };
 
+  const handleEditorKeys = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.defaultPrevented) return;
+    if (editor && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      yamlEditor.current?.openSearch();
+      return;
+    }
+    if (!expanded) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setExpanded(false);
+      expandButton.current?.focus({ preventScroll: true });
+    } else if (event.key === "Tab") {
+      const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+        "button:not(:disabled), input:not(:disabled), summary, [contenteditable='true'], [tabindex]"
+      )).filter((element) => element.tabIndex >= 0 && element.getClientRects().length);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (event.shiftKey && event.target === first && last) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && event.target === last && first) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
   return (
     <section>
       <div className="view-header">
@@ -119,12 +158,32 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
         </div>
       </div>
 
-      <form className="panel panel-pad config-editor" onSubmit={(event) => void save(event)}>
+      <form
+        className="panel panel-pad config-editor"
+        data-expanded={expanded}
+        role={expanded ? "dialog" : undefined}
+        aria-modal={expanded || undefined}
+        aria-labelledby="config-yaml-label"
+        onKeyDown={handleEditorKeys}
+        onSubmit={(event) => void save(event)}
+      >
         <div className="config-heading">
           <h2 id="config-yaml-label">YAML 配置</h2>
-          <button type="button" onClick={readFromDisk} disabled={busy}>
-            <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
-          </button>
+          <div className="actions-row">
+            <button type="button" onClick={() => yamlEditor.current?.openSearch()} disabled={!editor}>
+              <Search size={14} aria-hidden="true" /> 搜索
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.openGoToLine()} disabled={!editor}>
+              <ListOrdered size={14} aria-hidden="true" /> 跳到行
+            </button>
+            <button type="button" onClick={readFromDisk} disabled={busy}>
+              <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
+            </button>
+            <button ref={expandButton} type="button" onClick={() => setExpanded((value) => !value)}>
+              {expanded ? <Minimize size={14} aria-hidden="true" /> : <Maximize size={14} aria-hidden="true" />}
+              {expanded ? "退出全屏" : "全屏编辑"}
+            </button>
+          </div>
         </div>
         <p id="config-yaml-help" className="config-hint">
           用空格缩进。模型槽在 <code>llm_models</code> 下定义，密钥用 <code>{"${变量名}"}</code> 引用环境变量。
@@ -196,6 +255,7 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               <div className="section-box-body">
                 <p className="config-prompt">{config.persona_prompt}</p>
                 {config.instruction_reminder && <p className="config-prompt">{config.instruction_reminder}</p>}
+                {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
               </div>
             </details>
           </section>
@@ -222,10 +282,16 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               </>}
               <dt>其他门控错误</dt>
               <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
-              {config.gate.decision_prompt && (
+              {gateInstruction && (
                 <>
                   <dt>门控判断提示词</dt>
-                  <dd className="config-prompt">{config.gate.decision_prompt}</dd>
+                  <dd className="config-prompt">{gateInstruction}</dd>
+                </>
+              )}
+              {config.system_reminders?.l1c && (
+                <>
+                  <dt>表情反馈提示词</dt>
+                  <dd className="config-prompt">{config.system_reminders.l1c}</dd>
                 </>
               )}
             </dl>

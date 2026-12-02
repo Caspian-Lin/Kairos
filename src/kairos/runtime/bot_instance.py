@@ -23,7 +23,13 @@ from kairos.harness.context_builder import ContextBuilder, ContextSnapshot
 from kairos.harness.emoji_catalog import EmojiCatalogManager
 from kairos.harness.gate import ModelGate
 from kairos.harness.normalizer import build_roster, clean_nickname
-from kairos.harness.postprocess import SILENT_ACTION, process_llm_output, split_reply_bubbles
+from kairos.harness.postprocess import (
+    SILENT_ACTION,
+    process_llm_output,
+    split_reply_bubbles,
+    split_reply_target,
+    strip_chat_prefixes,
+)
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.models import (
@@ -109,8 +115,9 @@ def _online_greeting(hour: int) -> str:
     return "晚上好"
 
 
-def _missing_reply(content: str) -> bool:
+def _missing_reply(content: str, *, strict: bool) -> bool:
     text = content.strip()
+    _, text = split_reply_target(text if strict else strip_chat_prefixes(text))
     return text in {"", SILENT_ACTION} or text.startswith("<|act:react:")
 
 
@@ -1440,9 +1447,10 @@ class BotRuntime:
             ),
             lambda: not self._context_superseded(session, generation),
         )
+        strict = profile.prompt_style == "strict"
         retried = bool(
             forced_reply
-            and _missing_reply(result.content)
+            and _missing_reply(result.content, strict=strict)
             and not self._context_superseded(session, generation)
         )
         if retried:
@@ -1457,7 +1465,7 @@ class BotRuntime:
             result = await self._llm.chat_completion(
                 profile.chat_model_key, chat_messages, session_id=session.llm_session_id
             )
-        fallback = bool(forced_reply and _missing_reply(result.content))
+        fallback = bool(forced_reply and _missing_reply(result.content, strict=strict))
         trace.end(
             model=result.model,
             model_slot=profile.chat_model_key,
@@ -1486,7 +1494,7 @@ class BotRuntime:
                 if message.is_bot and message.event_kind == "message"
             ],
             enable_react=not forced_reply and session.m2_enabled,
-            strict=profile.prompt_style == "strict",
+            strict=strict,
             split_lines=True,
         )
         reply_text, media = await self._resolve_media(processed.content)
@@ -1560,6 +1568,13 @@ class BotRuntime:
             stale.direct_max_delta,
             stale.reply_max_delta,
         )
+        reply_ref = processed.action.target_msg_id
+        requested_reply = snapshot.reply_targets.get(reply_ref or "")
+        use_explicit_reply = bool(requested_reply and dispatch.action is not StaleAction.DROP_STALE)
+        if use_explicit_reply:
+            dispatch = dispatch.model_copy(
+                update={"action": StaleAction.SEND_WITH_REPLY, "reply_to_msg_id": requested_reply}
+            )
         action = dispatch.action
         audit.stale_action = action
         audit.target_msg_id = dispatch.reply_to_msg_id
@@ -1572,6 +1587,7 @@ class BotRuntime:
             reply_max_delta=stale.reply_max_delta,
             action=action,
             reply_to_msg_id=dispatch.reply_to_msg_id,
+            explicit_reply_reference=reply_ref if use_explicit_reply else None,
         )
         if action is StaleAction.DROP_STALE:
             return action
