@@ -19,14 +19,22 @@ from alembic.config import Config
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from kairos.config import BotProfile, PostgresConfig
-from kairos.memory.pg_store import PgStore
+from kairos.config import BotProfile, MemoryConfig, PostgresConfig
+from kairos.memory.pg_store import MemoryPromotion, PgStore
+from kairos.memory.provider import PgMemoryProvider, memory_path_costs
 from kairos.models import (
     AuditRecord,
     ContextSummary,
+    DreamingAuditRecord,
+    EmojiCatalogEntry,
     InspirationItem,
     InspirationStatus,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
     MemoryNote,
+    MemoryScratchpadItem,
+    MemoryTreeEdge,
+    MemoryTreeNode,
     NormalizedMessage,
     UserImpression,
 )
@@ -35,6 +43,290 @@ from kairos.runtime.group_session import GroupSession
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _MOCK_DSN = "postgresql://example.invalid/kairos"
 _ALEMBIC_INI = Path(__file__).resolve().parents[2] / "alembic.ini"
+
+
+@pytest.fixture
+async def m4_store() -> AsyncIterator[tuple[PgStore, str]]:
+    dsn = os.environ.get("KAIROS_TEST_PG_DSN")
+    if not dsn:
+        pytest.skip("KAIROS_TEST_PG_DSN is unset")
+    bot_id = f"m4_{uuid4().hex}"
+    store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=1, pool_max_size=4))
+    await store.connect()
+    try:
+        yield store, bot_id
+    finally:
+        for table in (
+            "memory_dreaming_logs",
+            "memory_extraction_watermarks",
+            "memory_attribution_log",
+            "memory_scratchpad",
+            "memory_tree_edges",
+            "memory_tree_nodes",
+            "reaction_emoji_catalog",
+            "user_global_profiles",
+            "user_impressions",
+            "group_messages",
+        ):
+            await store._connected_pool().execute(f"DELETE FROM {table} WHERE bot_id = $1", bot_id)
+        await store.close()
+
+
+async def _leaf(
+    store: PgStore,
+    bot_id: str,
+    text: str,
+    *,
+    group_id: int | None = 200,
+    owner: int | None = None,
+    cost: float = 2.0,
+    created_at: datetime = _NOW,
+) -> tuple[int, MemoryTreeNode]:
+    scope = "user" if owner is not None else "group"
+    root = await store.save_memory_node(
+        MemoryTreeNode(
+            bot_id=bot_id,
+            scope_type=scope,
+            scope_group_id=group_id,
+            owner_user_qq=owner,
+            node_type="root",
+            title="记忆",
+            created_at=created_at,
+        )
+    )
+    leaf = await store.save_memory_node(
+        MemoryTreeNode(
+            bot_id=bot_id,
+            scope_type=scope,
+            scope_group_id=group_id,
+            owner_user_qq=owner,
+            node_type="leaf",
+            title=text,
+            summary_text=text,
+            created_at=created_at,
+        )
+    )
+    assert root.id is not None and leaf.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(
+            bot_id=bot_id,
+            parent_id=root.id,
+            child_id=leaf.id,
+            edge_cost=cost,
+        )
+    )
+    return root.id, leaf
+
+
+@pytest.mark.pg
+async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgStore, str]) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    qq = 300
+    await asyncio.gather(
+        store.record_user_alias(bot_id, 200, qq, "原名", now),
+        store.record_user_alias(bot_id, 200, qq, "改名", now + timedelta(seconds=1)),
+        store.record_user_alias(bot_id, 201, qq, "本群昵称", now + timedelta(seconds=2)),
+    )
+    (profile,) = await store.search_global_profiles(bot_id, "原名")
+    assert profile.user_qq == qq and profile.primary_alias == "本群昵称"
+    assert {item.alias for item in profile.known_aliases} == {"原名", "改名", "本群昵称"}
+    root_a, secret = await _leaf(store, bot_id, "显卡内部计划", group_id=200)
+    _, local = await _leaf(store, bot_id, "本群显卡讨论", group_id=201)
+    _, personal = await _leaf(store, bot_id, "喜欢显卡", group_id=None, owner=qq)
+    assert secret.id is not None and local.id is not None and personal.id is not None
+    with pytest.raises(ValueError, match="same scope"):
+        await store.save_memory_edge(
+            MemoryTreeEdge(bot_id=bot_id, parent_id=root_a, child_id=local.id)
+        )
+    settings = MemoryConfig(m1_max_items=3, m1_max_notes=2)
+    scoped = _message(bot_id=bot_id, group_id=201, created_at=now).model_copy(
+        update={"sender_alias": "U2:本群昵称", "content": "显卡"}
+    )
+    mixed = scoped.model_copy(update={"group_id": 200, "sender_alias": "U1:改名"})
+    provider = PgMemoryProvider(store, None, adaptive_store=store, memory_config=settings)
+    hits = await provider.recall_memory_tree(bot_id, 201, [qq], [scoped, mixed])
+    assert {hit.node.id for hit in hits} == {local.id, personal.id}
+    assert next(hit.display_name for hit in hits if hit.node.id == personal.id) == "U2:本群昵称"
+    assert all(hit.node.last_used_at is None for hit in hits)
+    fact = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=201, origin="l4a_fact", summary_text="保留既有事实"
+    )
+    await store.append_scratchpad(bot_id, 201, [fact], settings)
+    first = await provider.recall(bot_id, 201, [qq], [scoped, mixed])
+    assert first.scratchpad[0].summary_text == fact.summary_text
+    reloaded = await provider.recall(bot_id, 201, [qq], [scoped, mixed])
+    assert [item.id for item in first.scratchpad] == [item.id for item in reloaded.scratchpad]
+    with pytest.raises(ValueError, match="outside"):
+        await store.append_scratchpad(
+            bot_id,
+            201,
+            [
+                fact.model_copy(
+                    update={
+                        "origin": "m2_recalled",
+                        "source_node_id": secret.id,
+                    }
+                )
+            ],
+            settings,
+        )
+    favored = next(item for item in reloaded.scratchpad if item.source_node_id == personal.id)
+    await store.append_scratchpad(
+        bot_id,
+        201,
+        [
+            favored.model_copy(
+                update={
+                    "id": None,
+                    "last_accessed_at": now + timedelta(seconds=10),
+                }
+            )
+        ],
+        settings,
+    )
+    note = fact.model_copy(update={"origin": "l2_note", "summary_text": "长" * 60})
+    trimmed = await store.append_scratchpad(bot_id, 201, [note], settings)
+    assert [(row.origin, row.source_node_id) for row in trimmed] == [
+        ("l4a_fact", None),
+        ("m2_recalled", personal.id),
+        ("l2_note", None),
+    ]
+    assert trimmed[-1].summary_text == "长" * 40
+    assert trimmed[-1].expires_at == trimmed[-1].created_at + timedelta(hours=4)
+    nodes, edges = await store.load_memory_tree(bot_id, "group", 201)
+    assert next(row for row in nodes if row.id == local.id).last_used_at is None
+    assert edges[0].edge_cost == 2.0
+    assert len((await store.search_memory(bot_id, "显卡", group_id=201))["nodes"]) == 1
+
+    entry = EmojiCatalogEntry(emoji_id="76", name="赞", verified=True)
+    await store.save_emoji_catalog_entry(bot_id, entry)
+    assert await store.load_emoji_catalog(bot_id) == [entry]
+
+
+@pytest.mark.pg
+async def test_m4_atomic_extraction_retains_concurrent_note_and_receipt_order(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    config = MemoryConfig()
+    first = _message("one", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
+    second = _message("two", bot_id=bot_id, created_at=_NOW)
+    await store.save_message(first)
+    await store.save_message(second)
+    original = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="旧事实"
+    )
+    (old,) = await store.append_scratchpad(bot_id, 200, [original], config)
+    assert old.id is not None
+    batch, marker = await store.prepare_extraction(bot_id, 200, [first, second])
+    assert marker is not None and marker.covered_until_msg_id == "two"
+    assert [msg.msg_id for msg in batch] == ["one", "two"]
+    later = original.model_copy(update={"origin": "l2_note", "summary_text": "新便签"})
+    await store.append_scratchpad(bot_id, 200, [later], config)
+    replacement = original.model_copy(update={"summary_text": "新事实", "source_msg_ids": ["two"]})
+    updated = await store.replace_scratchpad(
+        bot_id,
+        200,
+        [replacement],
+        config,
+        watermark=marker,
+        replace_ids=[old.id],
+    )
+    assert [row.summary_text for row in updated] == ["新便签", "新事实"]
+    assert await store.replace_scratchpad(bot_id, 200, [], config, watermark=marker) == updated
+    assert await store.prepare_extraction(bot_id, 200, [first, second]) == ([], None)
+    assert await store.load_unextracted_messages(bot_id, 200, 65) == []
+
+
+@pytest.mark.pg
+async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    root, cold = await _leaf(store, bot_id, "旧显卡", cost=9.4, created_at=now - timedelta(days=20))
+    _, hot = await _leaf(store, bot_id, "常用显卡", created_at=now)
+    _, wrong = await _leaf(store, bot_id, "错误的事实", created_at=now)
+    assert cold.id is not None and hot.id is not None and wrong.id is not None
+    for index, node_id in enumerate([hot.id, hot.id, hot.id, wrong.id]):
+        await store.save_memory_attributions(
+            [
+                MemoryAttributionRecord(
+                    bot_id=bot_id,
+                    group_id=200,
+                    source_node_id=node_id,
+                    reply_msg_id=f"reply{index}",
+                    reply_text="回复",
+                    created_at=now - timedelta(seconds=120),
+                )
+            ]
+        )
+    ready = await store.load_ready_attributions(bot_id, now, [200])
+    assert len(ready) == 4
+    for event in ready:
+        assert event.id is not None
+        verdict = (
+            MemoryAttributionVerdict.CONTRADICTED
+            if event.source_node_id == wrong.id
+            else MemoryAttributionVerdict.USED_POSITIVE
+        )
+        assert await store.decide_memory_attribution(bot_id, event.id, verdict, "验证")
+    old = await store.load_memory_tree(bot_id, "group", 200)
+    assert next(node for node in old[0] if node.id == wrong.id).status == "superseded"
+    assert next(edge for edge in old[1] if edge.child_id == wrong.id).edge_cost == 20
+    fact = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="可以晋升"
+    )
+    echo = fact.model_copy(
+        update={"origin": "m2_recalled", "source_node_id": hot.id, "summary_text": "回忆回声"}
+    )
+    first, second = await store.append_scratchpad(bot_id, 200, [fact, echo], MemoryConfig())
+    assert first.id is not None and second.id is not None
+    promoted = MemoryTreeNode(
+        bot_id=bot_id,
+        scope_type="group",
+        scope_group_id=200,
+        node_type="leaf",
+        summary_text=first.summary_text,
+        title="晋升事实",
+    )
+    promotions = [
+        MemoryPromotion(first.id, 200, promoted, "话题"),
+        MemoryPromotion(
+            second.id,
+            200,
+            promoted.model_copy(update={"summary_text": second.summary_text}),
+            "话题",
+        ),
+    ]
+    dry = DreamingAuditRecord(
+        bot_id=bot_id, local_date=now.date(), mode="dry_run", created_at=now + timedelta(seconds=1)
+    )
+    proposal = await store.apply_dreaming(dry, promotions)
+    assert proposal is not None and any(
+        change["action"] == "promote" for change in proposal.changes
+    )
+    assert await store.load_memory_tree(bot_id, "group", 200) == old
+    active = dry.model_copy(update={"mode": "active"})
+    results = await asyncio.gather(
+        store.apply_dreaming(active, promotions), store.apply_dreaming(active, promotions)
+    )
+    assert sum(result is not None for result in results) == 1
+    nodes, edges = await store.load_memory_tree(bot_id, "group", 200)
+    assert sum(node.summary_text == promoted.summary_text for node in nodes) == 1
+    assert all(node.summary_text != second.summary_text for node in nodes)
+    assert cold.id not in memory_path_costs(nodes, edges, 10)
+    assert cold.id in memory_path_costs(nodes, edges, 30, deep_recall=True)
+    assert any(
+        edge.parent_id == root and edge.child_id == hot.id and edge.edge_kind == "shortcut"
+        for edge in edges
+    )
+    assert next(node for node in nodes if node.id == hot.id).last_used_at is not None
+    assert {record.mode for record in await store.load_dreaming_logs(bot_id)} == {
+        "dry_run",
+        "active",
+    }
 
 
 def _message(
@@ -269,7 +561,7 @@ async def test_save_and_recall_notes(store_and_pool: tuple[PgStore, AsyncMock]) 
     assert "WHERE bot_id = $1 AND scope_group_id = $2" in query
     assert "keywords && $3::text[]" in query and "summary_text % $4" in query
     assert "summary_text <% $4" in query and "word_similarity(summary_text, $4)" in query
-    assert "UPDATE memory_notes" in query and "LIMIT $5" in query
+    assert "UPDATE memory_notes" not in query and "LIMIT $5" in query
     assert params == ["bot", 200, ["cooking"], "garlic", 1]
 
 
@@ -455,10 +747,7 @@ async def test_real_postgres_m2_storage_and_isolation() -> None:
                 ),
             ):
                 (match,) = await store.recall_memory_notes(bot_id, 200, keywords, query)
-                assert match.model_dump(exclude={"last_recalled_at"}) == note.model_dump(
-                    exclude={"last_recalled_at"}
-                )
-                assert match.last_recalled_at is not None
+                assert match == note
             assert (
                 await observer.fetchval(
                     "SELECT count(*) FROM memory_notes WHERE bot_id IN ($1, $2) "
@@ -466,7 +755,7 @@ async def test_real_postgres_m2_storage_and_isolation() -> None:
                     bot_id,
                     other_bot,
                 )
-                == 1
+                == 0
             )
 
             audit = _audit(bot_id).model_copy(
