@@ -456,9 +456,8 @@ class AdminServer:
         now = datetime.now(UTC)
         history = list(session.buffer) if session is not None else []
         warm_memory = None
-        tools: list[Any] = []
         forced_reply = None
-        if session is not None and profile.preset is not None:
+        if session is not None:
             latest_message = next(
                 (message for message in reversed(history) if not message.is_bot), None
             )
@@ -466,48 +465,12 @@ class AdminServer:
                 forced_reply = latest_message.is_direct_trigger
             if session.summaries:
                 warm_memory = WarmMemory(summaries=session.summaries)
-        elif session is not None:
-            if (
-                session.summaries
-                or profile.memory.enabled
-                or profile.compaction.enabled
-                or profile.gate.enabled
-                or profile.activity.enabled
-                or profile.workspace.enabled
-            ):
-                threads = (
-                    session.thread_tracker.active_threads(now) if session.thread_tracker else []
-                )
-                warm_memory, history = runtime._hot_context(session, history, threads)
-                warm_memory = warm_memory.model_copy(
-                    update={
-                        "impressions": warm_memory.impressions if profile.memory.enabled else [],
-                        "notes": warm_memory.notes if profile.memory.enabled else [],
-                        "inspirations": warm_memory.inspirations
-                        if profile.activity.enabled
-                        else [],
-                        "workspace_files": warm_memory.workspace_files
-                        if profile.workspace.enabled
-                        else [],
-                    }
-                )
-            if profile.gate.enabled and profile.enabled_tools:
-                latest = self.traces.list_recent(limit=1, bot_id=bot_id, group_id=session.group_id)
-                for step in latest[0].steps if latest else ():
-                    names = step.detail.get("need_tools")
-                    if step.stage == "L1b_model_gate" and isinstance(names, list):
-                        tools = self.manager.tool_registry.resolve_definitions(
-                            profile, [name for name in names if isinstance(name, str)]
-                        )
         inspected = ContextBuilder.inspect_context(
             profile,
             history,
             build_roster(history),
             now,
             warm_memory=warm_memory,
-            attached_tools=tools,
-            enable_react=profile.preset is None
-            and (profile.gate.enabled or profile.compaction.enabled or profile.memory.enabled),
             force_reply=forced_reply,
             token_budget=profile.compaction.input_token_budget,
         )
