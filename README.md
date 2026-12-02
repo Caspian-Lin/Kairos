@@ -49,7 +49,7 @@ Kairos 从 `config/global.yaml` 读取配置。`bot.preset` 只接受 `anya` 和
 
 `l1b.reminder`、`l1c.reminder` 和 `l2.reminder` 分别设置门控、表情和主模型的补充提示。省略或填 `""` 时该阶段的附加提示为空。多行正文用 `|-` 开始，并继续缩进。便签用 `<|act:note:便签正文|>`，由 `m1.enabled` 控制记忆写入，单条字符数、存留条数和有效期均在 `m1` 设置。
 
-`bot.<预设>.system_rules` 设置 L1-b 和 L2 共用的 `<system_rules>` 正文，省略或留空时省略该区块。
+在 `bot.<预设>` 下，各自用 `l1b.system_rules`、`l1c.system_rules`、`l2.system_rules` 和 `l4a.system_rules` 至 `l4d.system_rules` 配置对应场景的规则正文。省略或填 `""` 时省略该阶段的 `<system_rules>` 区块。`reminder` 仍用于对应阶段的补充提示。
 
 修改 `bot` 或 `llm_models` 后，可在管理台保存并热重载。连接、日志、Admin 监听设置和 `.env` 在启动时加载。
 

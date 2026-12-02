@@ -26,8 +26,6 @@ export function YamlFieldReference() {
             <dd>两种预设共用一个 QQ 账号和群白名单。<code>[]</code> 允许所有群。</dd>
             <dt><code>bot.&lt;预设&gt;.persona_prompt</code></dt>
             <dd>该预设的共享人设。可用 <code>|-</code> 编写多行，留空或省略时为空。</dd>
-            <dt><code>bot.&lt;预设&gt;.system_rules</code></dt>
-            <dd>L1-b 和 L2 共用的系统规则正文。可用 <code>|-</code> 编写多行，留空或省略时不生成区块。</dd>
           </dl>
         </section>
 
@@ -43,6 +41,8 @@ export function YamlFieldReference() {
             <dd>按新增消息条数判断直接发送、引用回复或丢弃过期回复。</dd>
             <dt><code>l4a</code>、<code>l4b</code>、<code>l4c</code>、<code>l4d</code></dt>
             <dd>配置压缩、反馈归因、联想和记忆整理。<code>l4d.mode</code> 支持 <code>off</code>、<code>dry_run</code> 和 <code>active</code>。</dd>
+            <dt><code>system_rules</code></dt>
+            <dd>在 <code>l1b</code>、<code>l1c</code>、<code>l2</code> 和各 L4 阶段内分别填写系统规则正文。留空或省略时不生成区块。</dd>
             <dt><code>m0</code>、<code>m1</code>、<code>m2</code></dt>
             <dd>配置最近消息缓冲、工作记忆和长期召回。<code>m1</code> 中设置条数、便签长度和有效期。</dd>
           </dl>

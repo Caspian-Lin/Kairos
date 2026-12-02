@@ -643,6 +643,7 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
     async with _replay(
         *replay_store,
         gate={"enabled": True, "decision_prompt": "及时回应引用"},
+        system_rules={"l1b": "只做门控判断。", "l1c": "只做候选映射。", "l2": "只生成群聊正文。"},
         system_reminders={"l1c": "优先温和表情", "l2": "先回答追问"},
     ) as case:
         case.models.plan("chat", "第一条正文。", "接上你的引用。")
@@ -673,7 +674,20 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
             for turn in chat["messages"][-3:-1]
         )
         assert "引用了刚才的话" in _model_text(chat)
-        assert gate["messages"][:-1] == chat["messages"][:-3]
+        assert gate["messages"][1:-1] == chat["messages"][1:-3]
+        for request, rules in (
+            (gate, "只做门控判断。"),
+            (reaction, "只做候选映射。"),
+            (chat, "只生成群聊正文。"),
+        ):
+            assert request["messages"][0]["content"].startswith(
+                f"<system_rules>\n{rules}\n</system_rules>"
+            )
+        inspected_gate = next(
+            op["request_context"] for op in trace.operations if op.get("request_context")
+        )
+        assert inspected_gate["zones"][0]["content"] == gate["messages"][0]["content"]
+        assert trace.request_context["zones"][0]["content"] == chat["messages"][0]["content"]
         gate_tail = gate["messages"][-1]["content"]
         chat_tail = chat["messages"][-1]["content"]
         assert "<working_memory>" not in gate_tail and "<working_memory>" not in chat_tail

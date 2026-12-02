@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from kairos.config import BotProfile
 from kairos.harness.compactor import clip_to_tokens, estimate_tokens
 from kairos.harness.postprocess import SILENT_ACTION, strip_chat_prefixes
+from kairos.harness.prompt_sections import system_rules_body
 from kairos.harness.thread_tracker import format_thread_board
 from kairos.models import (
     MAX_CHAT_IMAGES,
@@ -34,7 +35,6 @@ _SYSTEM_SECTION = re.compile(
 _REMINDER_START = "\n\n<system-reminder>\n"
 _REMINDER_END = "\n</system-reminder>"
 _REMINDER_TAG = re.compile(r"</?system-reminder>", re.IGNORECASE)
-_SYSTEM_RULES_TAG = re.compile(r"</?system_rules>", re.IGNORECASE)
 
 type ContextStage = Literal["gate", "main"]
 
@@ -72,9 +72,10 @@ class _HistoryTurn:
 
 @dataclass(frozen=True, slots=True)
 class ContextSnapshot:
-    """Frozen model prefix for the gate and main requests of one pipeline turn."""
+    """Shared context and separate model headers frozen for one pipeline turn."""
 
     zone_a: str
+    gate_zone_a: str
     zone_b: str
     zone_c: tuple[_HistoryTurn, ...]
     zone_d1: str
@@ -84,7 +85,14 @@ class ContextSnapshot:
     tail_budget: int | None
 
     def without_tools(self) -> "ContextSnapshot":
-        return replace(self, zone_a=self.zone_a.partition("\n\n<tools>")[0])
+        def strip_tools(header: str) -> str:
+            return (
+                header.rpartition("\n\n<tools>\n")[0] if header.endswith("\n</tools>") else header
+            )
+
+        return replace(
+            self, zone_a=strip_tools(self.zone_a), gate_zone_a=strip_tools(self.gate_zone_a)
+        )
 
     @property
     def reaction_targets(self) -> dict[str, str]:
@@ -116,9 +124,11 @@ class ContextSnapshot:
         now: datetime | None = None,
     ) -> list[ChatMessage]:
         if stage == "gate":
+            zone_a = self.gate_zone_a
             tail = _gate_tail(is_reply_to_bot)
             configured = profile.gate.decision_prompt
         else:
+            zone_a = self.zone_a
             tail = _main_tail(
                 profile,
                 now,
@@ -134,7 +144,7 @@ class ContextSnapshot:
         # Keep the live image window in the tail. Rotating that window cannot
         # rewrite older dialogue rows, and providers add images after D2 text.
         return [
-            ChatMessage(role="system", content=_join_blocks(self.zone_a, self.zone_b)),
+            ChatMessage(role="system", content=_join_blocks(zone_a, self.zone_b)),
             *(ChatMessage(role=turn.role, content=turn.text) for turn in self.zone_c),
             ChatMessage(
                 role="user",
@@ -207,7 +217,7 @@ class ContextBuilder:
             if tools
             else ""
         )
-        zone_a = _static_prompt(profile, tools_json, token_budget)
+        zone_a, gate_zone_a = _static_headers(profile, tools_json, token_budget)
         zone_b = _epoch_summary(profile.bot_id, group_id, memory, token_budget)
         zone_c = _absolute_dialogue(scoped, ZoneInfo(profile.schedule.timezone))
         scratchpad_budget = profile.memory.memory_snapshot_max_tokens
@@ -226,7 +236,10 @@ class ContextBuilder:
             # Its later growth must not remove historical rows from Zone C.
             fixed_tokens = (
                 2 * _TURN_TOKENS
-                + estimate_tokens(_join_blocks(zone_a, zone_b))
+                + max(
+                    estimate_tokens(_join_blocks(header, zone_b))
+                    for header in (zone_a, gate_zone_a)
+                )
                 + estimate_tokens(_render_system([("working_memory", "")]))
                 + scratchpad_budget
                 + estimate_tokens("\n\n")
@@ -239,7 +252,15 @@ class ContextBuilder:
             replace(image, reference=references.get(image.msg_id)) for image in tail_images
         )
         return ContextSnapshot(
-            zone_a, zone_b, zone_c, zone_d1, tail_images, media_context, token_budget, tail_budget
+            zone_a,
+            gate_zone_a,
+            zone_b,
+            zone_c,
+            zone_d1,
+            tail_images,
+            media_context,
+            token_budget,
+            tail_budget,
         )
 
     @staticmethod
@@ -505,25 +526,32 @@ class ContextBuilder:
         return turns
 
 
-def _persona_sections(profile: BotProfile) -> list[tuple[str, str]]:
+def _persona_sections(profile: BotProfile, system_rules: str) -> list[tuple[str, str]]:
     sections = []
-    if profile.system_rules.strip():
-        rules = _SYSTEM_RULES_TAG.sub(
-            lambda match: escape(match[0], quote=False), profile.system_rules
-        )
+    if rules := system_rules_body(system_rules):
         sections.append(("system_rules", rules))
     sections.append(("persona", escape(profile.persona_prompt, quote=False)))
     return sections
 
 
-def _static_prompt(profile: BotProfile, tools_json: str, budget: int | None) -> str:
-    return _render_system(
-        [
-            *_persona_sections(profile),
-            *([("tools", escape(tools_json, quote=False))] if tools_json else []),
-        ],
-        budget // 3 if budget is not None else None,
-    )
+def _static_headers(profile: BotProfile, tools_json: str, budget: int | None) -> tuple[str, str]:
+    budget = budget // 3 if budget is not None else None
+    persona_overhead = estimate_tokens("\n\n<persona>\n\n</persona>")
+    rule_budget = budget - persona_overhead if budget is not None else None
+    rules = [
+        _render_system([("system_rules", body)], rule_budget)
+        if (body := system_rules_body(text))
+        else ""
+        for text in (profile.system_rules.l2, profile.system_rules.l1b)
+    ]
+    # Differing rule lengths must not change how common sections are truncated.
+    if budget is not None:
+        budget -= max(estimate_tokens(rule + "\n\n") if rule else 0 for rule in rules)
+    common = [("persona", escape(profile.persona_prompt, quote=False))]
+    if tools_json:
+        common.append(("tools", escape(tools_json, quote=False)))
+    header = _render_system(common, budget)
+    return _join_blocks(rules[0], header), _join_blocks(rules[1], header)
 
 
 def _epoch_summary(
@@ -724,10 +752,13 @@ def _inspect_snapshot(
     if turns:
         turns[-1]["stage_tail"] = True
     dialogue = "\n\n".join(turn["content"] for turn in turns[:-1])
+    zone_a = next((turn.content for turn in request if turn.role == "system"), "")
+    if snapshot.zone_b:
+        zone_a = zone_a.removesuffix(snapshot.zone_b).removesuffix("\n\n")
     zones = [
         {"zone": zone, "content": content, "tokens": estimate_tokens(content)}
         for zone, content in (
-            ("A", snapshot.zone_a),
+            ("A", zone_a),
             ("B", snapshot.zone_b),
             ("C", dialogue),
             ("D1", snapshot.zone_d1),
@@ -836,7 +867,7 @@ def _system_sections(
     if feedback:
         runtime += "\n本轮已经发送的 QQ 表情反馈：\n" + "\n".join(feedback)
     return [
-        *_persona_sections(profile),
+        *_persona_sections(profile, profile.system_rules.l2),
         (
             "memory",
             escape(_memory_sections(warm_memory, now), quote=False) if warm_memory else "",

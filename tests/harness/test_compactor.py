@@ -189,7 +189,10 @@ async def test_m21_compaction_retries_over_16k_and_accepts_the_second_attempt() 
     llm.chat_completion.side_effect = [_completion("甲" * 16_385), _completion("乙" * 16_384)]
     compactor = DefaultContextCompactor(llm)
     messages = [_message(str(i), i) for i in range(5)]
-    outcome = await compactor.compact_with_outcome(_m21_profile(), 1, messages)
+    profile = _m21_profile()
+    profile.system_rules.l4a = "压缩时保留尚未结束的约定。"
+    profile.system_rules.l2 = "自由聊天指引。"
+    outcome = await compactor.compact_with_outcome(profile, 1, messages)
 
     assert (outcome.status, outcome.attempts) == ("succeeded", 2)
     assert outcome.summary is not None
@@ -198,10 +201,8 @@ async def test_m21_compaction_retries_over_16k_and_accepts_the_second_attempt() 
     first, second = llm.chat_completion.await_args_list
     assert first.kwargs["max_tokens"] == second.kwargs["max_tokens"] == 16_384
     instruction = first.args[1][0].content
-    assert all(
-        word in instruction
-        for word in ("核心事实", "观点归属", "未决事项", "丢弃无关闲聊", "长期记忆")
-    )
+    assert instruction.startswith("<system_rules>\n压缩时保留尚未结束的约定。\n</system_rules>")
+    assert "只输出摘要正文" in instruction and "自由聊天指引" not in instruction
     assert "严格精简" in second.args[1][0].content
 
 

@@ -618,7 +618,7 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     prompt = calls[1].args[1][-1].content
     assert "初筛理由" in prompt
     assert "<|act:think:线索|>" not in prompt
-    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
+    assert calls[0].args[1][1:-1] == calls[1].args[1][1:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")
     messages = [call.args[0] for call in case.store.save_message.await_args_list]
@@ -1154,7 +1154,12 @@ async def test_enabled_tools_share_the_gate_and_main_snapshot(make_case) -> None
     calls = case.llm.chat_completion.await_args_list
     assert calls[0].kwargs["tools"] == calls[1].kwargs["tools"] == [tool]
     assert calls[0].kwargs["tool_choice"] == "none"
-    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
+    gate, main = [call.args[1] for call in calls]
+    assert gate[1:-1] == main[1:-1]
+    assert (
+        gate[0].content.partition("</system_rules>")[2]
+        == main[0].content.partition("</system_rules>")[2]
+    )
     (trace,) = case.traces.list_recent()
     assert trace.outcome == "SEND_DIRECT"
     assert [step.stage for step in trace.steps] == list(bot_instance._TRACE_STAGES)

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 import structlog
 
 from kairos.config import BotProfile
+from kairos.harness.prompt_sections import format_system_rules
 from kairos.models import ChatMessage, CompactionOutcome, ContextSummary, NormalizedMessage
 from kairos.protocols import ContextCompactor, LLMClient
 
@@ -271,10 +272,14 @@ class DefaultContextCompactor(ContextCompactor):
             f"[m{message.msg_id}] {message.sender_alias}：{message.content}"
             for message in to_summarize
         )
-        instruction = (
-            "用简洁中文总结群聊，只保留当前仍在推进的核心事实、观点归属与未决事项。"
-            "主动丢弃无关闲聊细节，不要重复已记入长期记忆（群友画像、事件笔记）的稳定事实。"
-            f"已有摘要仅作背景。只输出摘要正文，最多 {target} tokens。"
+        instruction = "\n\n".join(
+            filter(
+                None,
+                (
+                    format_system_rules(profile.system_rules.l4a),
+                    f"总结新增群聊。已有摘要仅作背景。只输出摘要正文，最多 {target} tokens。",
+                ),
+            )
         )
         source = ChatMessage(
             role="user", content=f"已有摘要：\n{history}\n\n新增群聊：\n{dialogue}"
@@ -283,9 +288,7 @@ class DefaultContextCompactor(ContextCompactor):
         for attempt in range(1, max_attempts + 1):
             constraint = ""
             if attempt > 1:
-                constraint = (
-                    f"\n第 {attempt} 次尝试。严格精简：只保留关键短句和未决事项，删除所有次要内容。"
-                )
+                constraint = f"\n第 {attempt} 次尝试。严格精简至 {target} tokens 以内。"
             try:
                 reply = await self._llm.chat_completion(
                     model_key,
