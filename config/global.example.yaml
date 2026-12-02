@@ -107,7 +107,7 @@ bot:  # 启动时必填映射，共用账号和群白名单。
 
     gate:  # 映射或 null，普通群消息的 L1-b 门控设置。
       enabled: true  # 布尔值 true 启用模型门控，false 关闭。省略时 Bot 预设会启用门控。
-      persona_card: ""  # 0–200 字符，用于门控的简短人设，空字符串表示未配置。
+      persona_card: ""  # 0–200 字符，L1-b 的补充人设。省略或留空时仅沿用当前预设的 persona_prompt。
       decision_prompt: |-  # 1–4000 字符，默认门控判断说明。system_reminders.l1b 可覆盖。
         话题无关且无需接话时保持沉默。
         适合用表情表达简短反馈时，可以给出贴表情意图。
