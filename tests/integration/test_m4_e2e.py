@@ -715,6 +715,14 @@ async def test_gate_silence_writes_audit_trace_and_log_but_no_m0_action(replay_s
         assert any(
             step.stage == "L1b_model_gate" and step.status == "filtered" for step in trace.steps
         )
+        gate_call = next(op for op in trace.operations if op["stage"] == "L1b_model_gate")
+        [attempt] = gate_call["attempts"]
+        assert attempt["request_json"] == case.models.requests[-1][1]
+        assert attempt["response_json"]["choices"][0]["message"]["content"] == gate_call["output"]
+        write = next(op for op in trace.operations if op["name"] == "decision_audit_logs")
+        assert write["write_record"]["stale_action"] == "GATE_SILENT"
+        assert write["write_record"]["final_reply"] is None
+        assert write["write_record"]["context_snapshot"]
         await _eventually(
             lambda: any(
                 entry["event"] == "pipeline_decision"
@@ -729,12 +737,13 @@ async def test_gate_silence_writes_audit_trace_and_log_but_no_m0_action(replay_s
 
             async def audit_status():
                 return await case.store._connected_pool().fetchrow(
-                    "SELECT stale_action, action_type FROM decision_audit_logs WHERE bot_id=$1",
+                    "SELECT id, stale_action, action_type FROM decision_audit_logs WHERE bot_id=$1",
                     case.bot_id,
                 )
 
             row = await _stored(audit_status, bool)
-            assert tuple(row.values()) == ("GATE_SILENT", "silent")
+            assert write["row_id"] == str(row["id"])
+            assert (row["stale_action"], row["action_type"]) == ("GATE_SILENT", "silent")
         rows = await _stored(lambda: case.store.load_recent_messages(case.bot_id, _GROUP_A), bool)
         assert [row.msg_id for row in rows] == ["10"] and not any(row.is_bot for row in rows)
         assert [row.msg_id for row in case.runtime.sessions[_GROUP_A].buffer] == ["10"]

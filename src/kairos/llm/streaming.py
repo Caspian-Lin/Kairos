@@ -8,11 +8,16 @@ import httpx
 
 from kairos.config import LLMAPIFormat
 from kairos.llm.formats import _objects
+from kairos.telemetry.log_buffer import redact_payload
 from kairos.telemetry.operations import Operation
 
 
-async def _events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+async def _events(
+    response: httpx.Response, operation: Operation | None, secret: str
+) -> AsyncIterator[dict[str, Any]]:
     lines: list[str] = []
+    remaining = 48 * 1024
+    captured: list[object] = []
     async for line in response.aiter_lines():
         if line.startswith("data:"):
             lines.append(line[5:].lstrip(" "))
@@ -23,6 +28,15 @@ async def _events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
                 return
             event = json.loads(data)
             if isinstance(event, dict):
+                if operation and remaining >= 64:
+                    snapshot = redact_payload(
+                        event, secrets=(secret,), max_chars=remaining, omit_images=True
+                    )
+                    remaining -= max(64, len(json.dumps(snapshot, ensure_ascii=False).encode()))
+                    captured.append(snapshot)
+                    operation.data["response_events"] = captured
+                elif operation:
+                    operation.data["response_events_truncated"] = True
                 if event.get("error") or event.get("type") in {"response.failed", "error"}:
                     raise ValueError("Provider returned an error in the completion stream")
                 yield event
@@ -31,7 +45,11 @@ async def _events(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
 
 
 async def read_completion_stream(
-    response: httpx.Response, api_format: LLMAPIFormat, operation: Operation | None
+    response: httpx.Response,
+    api_format: LLMAPIFormat,
+    operation: Operation | None,
+    *,
+    secret: str,
 ) -> dict[str, Any]:
     content: list[str] = []
     blocks: dict[int, dict[str, Any]] = {}
@@ -40,7 +58,7 @@ async def read_completion_stream(
     body: dict[str, Any] = {}
     text_events = 0
     complete = False
-    async for event in _events(response):
+    async for event in _events(response, operation, secret):
         chunk: Any = None
         match api_format:
             case "gemini_generate_content":
@@ -115,6 +133,7 @@ async def read_completion_stream(
                 if not text_events:
                     operation.mark("first_text")
                 operation.mark("last_text")
+                operation.data["text_chunks"] = text_events + 1
             text_events += 1
     if not complete:
         raise ValueError("Provider closed the stream before the completion ended")

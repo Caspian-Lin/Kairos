@@ -1,9 +1,11 @@
 """Route text completions through a shared asynchronous HTTP pool."""
 
+import json
 import logging
 import random
 import time
 from asyncio import CancelledError, Semaphore, sleep
+from asyncio import timeout as time_limit
 from collections import deque
 from dataclasses import dataclass, field
 from hashlib import sha256
@@ -19,11 +21,41 @@ from kairos.llm.formats import CompletionRequest, build_request, parse_response
 from kairos.llm.streaming import read_completion_stream
 from kairos.llm.vision import prepare_images
 from kairos.models import ChatMessage, LLMResult, ToolDefinition
+from kairos.telemetry.log_buffer import redact_payload
 from kairos.telemetry.operations import Operation, request_context, start_operation
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
 _WIRE_LOGGERS = ("hpack.hpack", "httpcore.http11", "httpcore.http2")
 _RPM_WINDOW_SECONDS = 60.0
+_WIRE_JSON_LIMIT = 48 * 1024
+_WIRE_MARKS = {
+    "connect_tcp.started": "tcp_connect_started",
+    "connect_tcp.complete": "tcp_connected",
+    "start_tls.started": "tls_started",
+    "start_tls.complete": "tls_ready",
+    "send_request_headers.started": "request_write_started",
+    "send_request_body.complete": "request_sent",
+    "receive_response_headers.started": "response_wait_started",
+}
+
+
+async def _read_error_json(response: httpx.Response) -> object:
+    data = bytearray()
+    try:
+        async with time_limit(0.25):
+            async for chunk in response.aiter_bytes(chunk_size=4096):
+                data.extend(chunk)
+                if len(data) > _WIRE_JSON_LIMIT:
+                    return {"_truncated": True}
+    except (TimeoutError, httpx.HTTPError):
+        if not data:
+            return None
+    if not data:
+        return None
+    try:
+        return json.loads(data)
+    except (ValueError, RecursionError):
+        return {"_non_json_body": data.decode("utf-8", errors="replace")}
 
 
 @dataclass(slots=True, weakref_slot=True)
@@ -196,7 +228,6 @@ class LLMRouter:
                 operation.mark("slot_acquired")
             images = await prepare_images(self._client, cfg, messages, self._image_slots)
             if operation:
-                operation.mark("request_ready")
                 for index, turn in enumerate(operation.data["request_context"]["turns"]):
                     turn["image_count"] = len(images.get(index, []))
                 operation.data["request_options"] = {
@@ -212,6 +243,8 @@ class LLMRouter:
                 )
             except ValueError as exc:
                 raise LLMConfigError(str(exc)) from None
+            if operation:
+                operation.mark("request_ready")
             body = await self._request_completion(
                 cfg, request, self._request_windows[model_key], operation
             )
@@ -245,10 +278,14 @@ class LLMRouter:
                 if attempt:
                     attempt.finish("cancelled")
                 raise
-            except httpx.TimeoutException:
+            except httpx.TimeoutException as exc:
                 message = "LLM request timed out"
-            except httpx.ConnectError:
+                if attempt:
+                    attempt.data["error_type"] = type(exc).__name__
+            except httpx.ConnectError as exc:
                 message = "Could not connect to the LLM provider"
+                if attempt:
+                    attempt.data["error_type"] = type(exc).__name__
             except (
                 httpx.HTTPError,
                 httpx.InvalidURL,
@@ -256,9 +293,11 @@ class LLMRouter:
                 ValueError,
                 KeyError,
                 RecursionError,
-            ):
+            ) as exc:
                 retryable = False
                 message = "Could not complete the LLM request"
+                if attempt:
+                    attempt.data["error_type"] = type(exc).__name__
             else:
                 if 200 <= status_code < 300:
                     return body
@@ -294,11 +333,14 @@ class LLMRouter:
                 payload["stream_options"] = {"include_usage": True}
 
         async def wire_trace(event: str, _info: object) -> None:
-            if attempt and event.endswith(".send_request_body.complete"):
-                attempt.mark("request_sent")
+            if attempt and (mark := _WIRE_MARKS.get(event.partition(".")[2])):
+                attempt.mark(mark)
 
         if attempt:
             attempt.data["stream_requested"] = stream
+            attempt.data["request_json"] = redact_payload(
+                payload, secrets=(cfg.api_key,), max_chars=_WIRE_JSON_LIMIT, omit_images=True
+            )
             attempt.mark("request_dispatched")
         async with self._client.stream(
             "POST",
@@ -314,13 +356,38 @@ class LLMRouter:
                 attempt.data.update(http_status=response.status_code, streaming=streaming)
             body: object = None
             if response.is_success and streaming:
-                body = await read_completion_stream(response, cfg.request_format, attempt)
+                body = await read_completion_stream(
+                    response, cfg.request_format, attempt, secret=cfg.api_key
+                )
             elif response.is_success:
                 await response.aread()
                 try:
                     body = response.json()
                 except (ValueError, RecursionError):
-                    body = None
+                    if attempt:
+                        attempt.data["response_json"] = redact_payload(
+                            {
+                                "_non_json_body": response.content[:_WIRE_JSON_LIMIT].decode(
+                                    "utf-8", errors="replace"
+                                )
+                            },
+                            secrets=(cfg.api_key,),
+                            max_chars=_WIRE_JSON_LIMIT,
+                        )
+                else:
+                    if attempt:
+                        attempt.data["response_json"] = redact_payload(
+                            body,
+                            secrets=(cfg.api_key,),
+                            max_chars=_WIRE_JSON_LIMIT,
+                            omit_images=True,
+                        )
+            elif attempt:
+                body = await _read_error_json(response)
+                if body is not None:
+                    attempt.data["response_json"] = redact_payload(
+                        body, secrets=(cfg.api_key,), max_chars=_WIRE_JSON_LIMIT, omit_images=True
+                    )
             if attempt:
                 attempt.mark("response_complete")
                 attempt.finish("ok" if response.is_success else "error")

@@ -18,6 +18,11 @@ class AuditLogger:
 
     def log_decision(self, record: AuditRecord) -> None:
         timing = start_operation("postgres", "decision_audit_logs")
+        if timing:
+            timing.data["write_record"] = {
+                **record.model_dump(mode="json"),
+                "group_id": str(record.group_id),
+            }
         task = asyncio.create_task(self._persist(record, timing))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -31,7 +36,7 @@ class AuditLogger:
         try:
             if timing:
                 timing.mark("write_started")
-            await self._store.save_audit_log(record)
+            row_id = await self._store.save_audit_log(record)
         except Exception as exc:  # noqa: BLE001 - Audit failures must remain non-blocking.
             if timing:
                 timing.finish("error", error_type=type(exc).__name__)
@@ -43,4 +48,6 @@ class AuditLogger:
             )
         else:
             if timing:
+                if row_id is not None:
+                    timing.data["row_id"] = str(row_id)
                 timing.finish()

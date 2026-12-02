@@ -983,7 +983,27 @@ class BotRuntime:
     ) -> asyncio.Task[None]:
         timing = timing or start_operation("postgres", "group_messages", stage="archive")
         if timing:
-            timing.data.update(msg_id=message.msg_id, event_kind=message.event_kind)
+            timing.data.update(
+                msg_id=message.msg_id,
+                event_kind=message.event_kind,
+                write_record={
+                    **message.model_dump(
+                        mode="json",
+                        include={
+                            "bot_id",
+                            "msg_id",
+                            "sender_alias",
+                            "content",
+                            "reply_to_msg_id",
+                            "is_bot",
+                            "created_at",
+                            "event_kind",
+                        },
+                    ),
+                    "group_id": str(message.group_id),
+                    "sender_qq": str(message.sender_qq),
+                },
+            )
         task = asyncio.create_task(self._persist_message(message, timing))
         self._writes.add(task)
         task.add_done_callback(self._writes.discard)
@@ -996,7 +1016,7 @@ class BotRuntime:
             try:
                 if timing:
                     timing.mark("write_started")
-                await self._store.save_message(message)
+                row_id = await self._store.save_message(message)
             except Exception as exc:  # noqa: BLE001 - Keep store failures off the chat path.
                 if timing:
                     timing.finish("error", error_type=type(exc).__name__)
@@ -1008,6 +1028,10 @@ class BotRuntime:
                 )
             else:
                 if timing:
+                    if row_id is False:
+                        timing.data["write_result"] = "duplicate"
+                    elif row_id is not None:
+                        timing.data["row_id"] = str(row_id)
                     timing.finish()
 
     async def _run_pipeline(
@@ -1150,7 +1174,14 @@ class BotRuntime:
                 archive.latency_ms = max(0, round(max(finished) - min(offsets)))
                 trace.total_latency_ms = max(trace.total_latency_ms, round(max(finished)))
                 archive.detail = {
-                    "completed_writes": sum(item["status"] == "ok" for item in archives)
+                    "completed_writes": sum(
+                        item["status"] == "ok" and item.get("write_result") != "duplicate"
+                        for item in archives
+                    ),
+                    "duplicate_writes": sum(
+                        item.get("write_result") == "duplicate" for item in archives
+                    ),
+                    "failed_writes": sum(item["status"] == "error" for item in archives),
                 }
             store.record(trace)
         finally:
@@ -1617,6 +1648,7 @@ class BotRuntime:
             react_intents=[intent.model_dump() for intent in decision.react_intents],
             reason=decision.reason,
             error_type=decision.error_type,
+            timeout_seconds=self.profile.gate.timeout_seconds,
             model_slot=self.profile.gate_model_key or self.profile.chat_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
         )

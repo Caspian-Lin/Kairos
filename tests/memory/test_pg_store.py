@@ -438,9 +438,11 @@ async def test_save_message_uses_parameterized_idempotent_insert(
 ) -> None:
     store, pool = store_and_pool
     message = _message()
-    await store.save_message(message)
+    pool.fetchrow.side_effect = [{"id": 123}, None]
+    assert await store.save_message(message) == 123
+    assert await store.save_message(message) is False
 
-    query, *params = pool.execute.await_args.args
+    query, *params = pool.fetchrow.await_args.args
     assert "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)" in query
     assert "ON CONFLICT (bot_id, group_id, msg_id) DO NOTHING" in query
     assert message.content not in query
@@ -491,9 +493,10 @@ async def test_save_audit_log_serializes_jsonb_and_preserves_metadata(
     audit = _audit().model_copy(
         update={"action_type": "react", "target_msg_id": "100", "emoji_id": "76"}
     )
-    await store.save_audit_log(audit)
+    pool.fetchval.return_value = 456
+    assert await store.save_audit_log(audit) == 456
 
-    query, bot_id, group_id, context, gate, *params = pool.execute.await_args.args
+    query, bot_id, group_id, context, gate, *params = pool.fetchval.await_args.args
     assert "$3::jsonb" in query and "$4::jsonb" in query
     assert (bot_id, group_id) == (audit.bot_id, audit.group_id)
     assert json.loads(context) == audit.context_snapshot
@@ -653,8 +656,8 @@ async def test_real_postgres_round_trip() -> None:
         try:
             assert await store.health_check() is True
             for msg in (first, second, third, another_group, another_bot):
-                await store.save_message(msg)
-            await store.save_message(first.model_copy(update={"content": "retry"}))
+                assert await store.save_message(msg)
+            assert await store.save_message(first.model_copy(update={"content": "retry"})) is False
 
             assert await store.load_recent_messages(bot_id, first.group_id) == [
                 first,
@@ -670,14 +673,15 @@ async def test_real_postgres_round_trip() -> None:
             ]
             assert await store.load_recent_messages(other_bot_id, first.group_id) == [another_bot]
 
-            await store.save_audit_log(audit)
+            audit_id = await store.save_audit_log(audit)
             row = await observer.fetchrow(
-                "SELECT context_snapshot, gate_output, stale_action, final_reply "
+                "SELECT id, context_snapshot, gate_output, stale_action, final_reply "
                 "FROM decision_audit_logs WHERE bot_id = $1 AND group_id = $2",
                 audit.bot_id,
                 audit.group_id,
             )
             assert row is not None
+            assert row["id"] == audit_id
             assert json.loads(row["context_snapshot"]) == audit.context_snapshot
             assert json.loads(row["gate_output"]) == audit.gate_output
             assert row["stale_action"] == audit.stale_action

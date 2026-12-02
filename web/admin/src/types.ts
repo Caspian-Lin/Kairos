@@ -79,6 +79,13 @@ export interface OperationTiming {
   error?: string;
 }
 
+export interface ModelAttempt extends OperationTiming {
+  request_json?: unknown;
+  response_json?: unknown;
+  response_events?: unknown[];
+  response_events_truncated?: boolean;
+}
+
 export interface PipelineOperation extends OperationTiming {
   kind: "llm" | "onebot" | "postgres" | "tool";
   name: string;
@@ -92,9 +99,12 @@ export interface PipelineOperation extends OperationTiming {
   tool_calls?: unknown[];
   prompt_tokens?: number | null;
   completion_tokens?: number | null;
-  attempts?: OperationTiming[];
+  attempts?: ModelAttempt[];
   msg_id?: string;
   retcode?: number;
+  row_id?: string;
+  write_result?: "duplicate";
+  write_record?: Record<string, unknown>;
   group_message?: {
     group_id: string;
     segments: string[];

@@ -148,7 +148,7 @@ export function ContextPreviewView({
           {result.zones?.some(zone => zone.zone === "C" && !zone.content) && (
             <div className="note">该群的 M0 目前没有对话。静态提示、摘要与阶段尾注仍可查看。</div>
           )}
-          <ContextInspector context={result} title="预览结果" />
+          <ContextInspector context={result} label="上下文预览结果" />
         </>
       ) : (
         <div className="panel empty-state" role="status">
