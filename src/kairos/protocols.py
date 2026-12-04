@@ -337,6 +337,16 @@ class MemoryProvider(Protocol):
 
 
 class AdaptiveMemoryProvider(MemoryProvider, Protocol):
+    async def recall(
+        self,
+        bot_id: str,
+        group_id: int,
+        active_user_qqs: Sequence[int],
+        recent_messages: Sequence[NormalizedMessage],
+        *,
+        trigger_message: NormalizedMessage | None = None,
+    ) -> WarmMemory: ...
+
     async def recall_memory_tree(
         self,
         bot_id: str,
@@ -346,7 +356,14 @@ class AdaptiveMemoryProvider(MemoryProvider, Protocol):
         *,
         deep_recall: bool = False,
         query: str | None = None,
+        trigger_message: NormalizedMessage | None = None,
     ) -> list[MemoryRecallHit]: ...
+
+
+class EmbeddingClient(Protocol):
+    async def embed(self, texts: Sequence[str]) -> list[list[float]] | None: ...
+
+    async def aclose(self) -> None: ...
 
 
 class ContextCompactor(Protocol):

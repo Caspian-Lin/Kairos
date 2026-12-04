@@ -75,3 +75,47 @@ def test_silent_action_keeps_veto_precedence_and_repeat_uses_clean_text() -> Non
 
     repeat = process_llm_output("明天见<|act:think:另一条线索|>", ["明天见"])
     assert repeat.repeated_dropped and repeat.content == ""
+
+
+def test_standalone_recall_takes_precedence_over_thought_and_note() -> None:
+    result = process_llm_output(
+        "<|act:think:草稿|><|act:recall:   银色铁盒\n 活动  |> <|act:note:待跟进|>", []
+    )
+    assert result.action.action == ActionType.RECALL
+    assert result.content == ""
+    assert result.recall_query == result.action.recall_query == "银色铁盒 活动"
+    assert result.think_hint == "草稿" and result.note_text == "待跟进"
+    assert not result.vetoed
+
+
+def test_reply_preserves_bounded_recall_query_and_strips_marker() -> None:
+    query = "词" * 300
+    result = process_llm_output(f"<回复 #2> 我去找找。<|act:recall:{query}|>", [])
+    assert result.action.action == ActionType.REPLY
+    assert result.action.target_msg_id == "#2"
+    assert result.content == result.action.content == "我去找找。"
+    assert result.recall_query == "词" * 256
+    assert (
+        process_llm_output(f"<|act:recall:{query}|>", [], recall_max_chars=4).recall_query
+        == "词" * 4
+    )
+
+
+def test_empty_and_truncated_recall_markers_are_stripped() -> None:
+    result = process_llm_output("收到。<|act:recall:   |> <|act:recall:中断", [])
+    assert result.content == "收到。" and result.recall_query is None
+
+
+def test_recall_preserves_silence_reaction_and_repeat_handling() -> None:
+    recall = "<|act:recall:旧线索|>"
+    silence = process_llm_output(SILENT_ACTION + recall, [])
+    assert silence.vetoed and silence.recall_query is None
+
+    reaction = process_llm_output("<|act:react:m42:76|>" + recall, [])
+    assert reaction.action.action == ActionType.REACT
+    assert reaction.action.target_msg_id == "42" and reaction.action.emoji_id == "76"
+    assert reaction.recall_query == "旧线索"
+
+    repeated = process_llm_output("明天见" + recall, ["明天见"])
+    assert repeated.repeated_dropped and repeated.content == ""
+    assert repeated.recall_query == "旧线索"

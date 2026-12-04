@@ -341,6 +341,7 @@ class AsyncMemoryWorker:
         return state.startup_pending or (
             profile.memory.enabled
             and (self._provider is not None or profile.bot_id in self._adaptive_providers)
+            and profile.memory.warm_trigger_messages > 0
             and state.warm_arrivals >= profile.memory.warm_trigger_messages
         )
 

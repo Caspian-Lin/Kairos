@@ -6,6 +6,7 @@ import yaml
 
 from kairos.config import (
     ConfigSyntaxError,
+    EmbeddingConfig,
     GateConfig,
     GlobalConfig,
     OneBotWSConfig,
@@ -30,6 +31,22 @@ from kairos.models import GateAction, GateDecision, GateReactIntent
 def test_onebot_forward_url_requires_wss_without_embedded_credentials(url: str) -> None:
     with pytest.raises(ValueError, match="remote_url must be a WSS URL"):
         OneBotWSConfig(remote_url=url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://localhost/embeddings",
+        "https:///embeddings",
+        "https://localhost:invalid/embeddings",
+        "https://user:password@localhost/embeddings",
+        "https://localhost/embeddings?key=secret",
+        "https://localhost/embeddings#fragment",
+    ],
+)
+def test_embedding_url_requires_plain_http_endpoint(url: str) -> None:
+    with pytest.raises(ValueError, match="base_url"):
+        EmbeddingConfig(base_url=url)
 
 
 def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> None:
@@ -90,18 +107,24 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
     }
     assert profile.memory.model_dump() == {
         "enabled": False,
-        "warm_trigger_messages": 6,
+        "warm_trigger_messages": 0,
         "max_notes_recalled": 5,
         "max_impressions_recalled": 10,
         "note_extract_interval_messages": 12,
-        "m1_max_items": 12,
+        "idle_extract_seconds": 1800.0,
+        "idle_extract_min_messages": 6,
+        "m1_max_items": 80,
         "m1_max_notes": 3,
         "note_max_chars": 40,
         "snapshot_enabled": True,
         "m1_note_ttl_hours": 4.0,
-        "memory_snapshot_max_tokens": 600,
+        "memory_snapshot_max_tokens": 2400,
         "normal_budget": 10.0,
         "deep_budget": 30.0,
+        "on_demand_recall_enabled": True,
+        "on_demand_timeout_seconds": 2.0,
+        "deep_recall_mode": "action",
+        "embedding": EmbeddingConfig(provider="zhipu").model_dump(),
         "associative_auto_enabled": False,
         "associative_hint_max_chars": 256,
         "attribution_poll_seconds": 5.0,
@@ -380,6 +403,8 @@ def test_legacy_gate_reaction_survives_round_trip(target: str | None, emoji: str
         ("l4a.max_persisted_summaries", 0),
         ("l4a.epoch_soft_messages", 0),
         ("l4a.note_extract_interval_messages", 0),
+        ("l4a.idle_extract_seconds", -1),
+        ("l4a.idle_extract_min_messages", 0),
         ("l4b.poll_seconds", 0),
         ("l4c.hint_max_chars", 0),
         ("l4d.hour_local", 24),
@@ -389,7 +414,11 @@ def test_legacy_gate_reaction_survives_round_trip(target: str | None, emoji: str
         ("m1.max_notes", -1),
         ("m1.note_max_chars", 0),
         ("m1.snapshot_max_tokens", 0),
-        ("m2.warm_trigger_messages", 0),
+        ("m2.warm_trigger_messages", -1),
+        ("m2.on_demand_timeout_seconds", 0),
+        ("m2.deep_recall_mode", "invalid"),
+        ("m2.embedding.dimensions", 0),
+        ("m2.embedding.batch_size", 65),
         ("m2.max_notes_recalled", -1),
         ("m2.max_impressions_recalled", -1),
     ),
@@ -414,7 +443,6 @@ def test_config_rejects_invalid_ranges(config_tree: Path, path: str, value: str 
         ("l1b", "first_text_timeout_seconds"),
         ("l3", "reply_max_delta"),
         ("m0", "ring_buffer_size"),
-        ("m1", "max_items"),
         ("m1", "note_max_chars"),
     ),
 )
@@ -476,6 +504,7 @@ def test_legacy_fields_are_rejected(
         ("l4a", {"epoch_trigger_messages": 30}, "epoch_soft_messages must be less"),
         ("l4a", {"target_summary_tokens": 49152}, "target_summary_tokens must be less"),
         ("m1", {"max_items": 2}, "max_notes must be less"),
+        ("m1", {"max_items": None, "max_notes": 81}, "max_notes must be less"),
         ("m2", {"normal_budget": 31}, "normal_budget must be less"),
     ),
 )
@@ -496,8 +525,12 @@ def test_stage_limits_follow_yaml_instead_of_old_caps(config_tree: Path) -> None
     behavior["l1c"]["catalog"]["inject_limit"] = 35
     behavior["l2"]["max_reply_bubbles"] = 7
     behavior["l4a"]["max_retries"] = 8
+    behavior["l4a"].update(idle_extract_seconds=0, idle_extract_min_messages=12)
     behavior["l4c"]["timeout_seconds"] = 15.0
     behavior["m1"].update(max_items=28, max_notes=8, note_max_chars=80, snapshot_max_tokens=1200)
+    behavior["m2"].update(
+        on_demand_recall_enabled=False, on_demand_timeout_seconds=0.75, deep_recall_mode="tool"
+    )
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     profile = load_bot_profile(load_global_config(config_tree))
@@ -509,6 +542,40 @@ def test_stage_limits_follow_yaml_instead_of_old_caps(config_tree: Path) -> None
     assert profile.memory.m1_max_notes == 8
     assert profile.memory.note_max_chars == 80
     assert profile.memory.memory_snapshot_max_tokens == 1200
+    assert profile.memory.idle_extract_seconds == 0
+    assert profile.memory.idle_extract_min_messages == 12
+    assert not profile.memory.on_demand_recall_enabled
+    assert profile.memory.on_demand_timeout_seconds == 0.75
+    assert profile.memory.deep_recall_mode == "tool"
+
+
+def test_optional_memory_settings_resolve_from_legacy_yaml(config_tree: Path) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    behavior = settings["bot"]["anya"]
+    behavior["m0"]["ring_buffer_size"] = 9
+    del behavior["m1"]["max_items"]
+    behavior["m1"]["max_notes"] = 18
+    for field in (
+        "warm_trigger_messages",
+        "on_demand_recall_enabled",
+        "on_demand_timeout_seconds",
+        "deep_recall_mode",
+        "embedding",
+    ):
+        del behavior["m2"][field]
+    del behavior["l4a"]["idle_extract_seconds"]
+    del behavior["l4a"]["idle_extract_min_messages"]
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    memory = load_bot_profile(load_global_config(config_tree)).memory
+    assert memory.m1_max_items == memory.m1_max_notes == 18
+    assert memory.warm_trigger_messages == 0
+    assert memory.on_demand_recall_enabled
+    assert memory.on_demand_timeout_seconds == 2.0
+    assert memory.deep_recall_mode == "action"
+    assert memory.embedding == EmbeddingConfig()
+    assert memory.idle_extract_seconds == 1800.0
+    assert memory.idle_extract_min_messages == 6
 
 
 def test_switches_preset_on_same_account_without_inheriting_persona(config_tree: Path) -> None:

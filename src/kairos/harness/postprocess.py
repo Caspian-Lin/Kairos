@@ -11,7 +11,9 @@ from kairos.models import ActionType, BotAction
 SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
-_MEMORY_ACTION = re.compile(r"<\|act:(think|note)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL)
+_MEMORY_ACTION = re.compile(
+    r"<\|act:(think|note|recall)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL
+)
 _CHAT_PREFIX = re.compile(
     r"(?<!\S)<?#[1-9]\d*[ \t]+\[(?:\d{2}-\d{2}[ \t]+)?(?:[01]\d|2[0-3]):[0-5]\d\]"
     r"[ \t]*(?:\[U\d+:[^\]\r\n]*\][ \t]*[:：]?[ \t]*)?"
@@ -39,6 +41,10 @@ class PostProcessResult:
     def note_text(self) -> str | None:
         return self.action.note_text
 
+    @property
+    def recall_query(self) -> str | None:
+        return self.action.recall_query
+
 
 def _character_grams(text: str) -> set[str]:
     if len(text) < 2:
@@ -46,21 +52,19 @@ def _character_grams(text: str) -> set[str]:
     return {text[index : index + 2] for index in range(len(text) - 1)}
 
 
-def _strip_memory_actions(
-    text: str, note_max_chars: int, think_max_chars: int
-) -> tuple[str, str | None, str | None]:
+def _strip_memory_actions(text: str, limits: dict[str, int]) -> tuple[str, dict[str, str]]:
     actions: dict[str, str] = {}
 
     def capture(match: re.Match[str]) -> str:
         kind, payload, closing = match.groups()
-        if closing == "|>" and payload.startswith(":"):
-            limit = note_max_chars if kind == "note" else think_max_chars
-            if body := " ".join(payload[1:].split())[:limit].rstrip():
-                actions.setdefault(kind, body)
+        if closing != "|>" or not payload.startswith(":"):
+            return ""
+        if body := " ".join(payload[1:].split())[: limits[kind]].rstrip():
+            actions.setdefault(kind, body)
         return ""
 
     content = _MEMORY_ACTION.sub(capture, text).strip()
-    return content, actions.get("think"), actions.get("note")
+    return content, actions
 
 
 def _is_structured_reply(text: str) -> bool:
@@ -93,25 +97,38 @@ def process_llm_output(
     max_bubbles: int,
     note_max_chars: int,
     think_max_chars: int,
+    recall_max_chars: int = 256,
     enable_react: bool = True,
     strict: bool = False,
     split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
-    text, think_hint, note_text = _strip_memory_actions(raw_text, note_max_chars, think_max_chars)
+    text, actions = _strip_memory_actions(
+        raw_text, {"note": note_max_chars, "think": think_max_chars, "recall": recall_max_chars}
+    )
+    think_hint = actions.get("think")
+    note_text = actions.get("note")
+    recall_query = actions.get("recall")
     if not strict:
         text = strip_chat_prefixes(text)
     reply_target, text = split_reply_target(text)
     if text == SILENT_ACTION:
         return PostProcessResult(content="", vetoed=True)
     if not text:
-        if think_hint or note_text:
+        if actions:
+            if recall_query:
+                action = ActionType.RECALL
+            elif think_hint:
+                action = ActionType.THINK
+            else:
+                action = ActionType.NOTE
             return PostProcessResult(
                 content="",
                 action=BotAction(
-                    action=ActionType.THINK if think_hint else ActionType.NOTE,
+                    action=action,
                     think_hint=think_hint,
                     note_text=note_text,
+                    recall_query=recall_query,
                 ),
             )
         return PostProcessResult(content="")
@@ -123,10 +140,13 @@ def process_llm_output(
                     action=ActionType.REACT,
                     target_msg_id=reaction[1].removeprefix("m"),
                     emoji_id=reaction[2],
+                    recall_query=recall_query,
                 ),
             )
         if _INVALID_REACT_ACTION.fullmatch(text):
-            return PostProcessResult(content="")
+            return PostProcessResult(
+                content="", action=BotAction(action=ActionType.SILENT, recall_query=recall_query)
+            )
 
     bubbles = split_reply_bubbles(
         text, max_bubbles=max_bubbles, strict=strict, split_lines=split_lines
@@ -136,7 +156,12 @@ def process_llm_output(
         and len(bubbles) > 1
         and bubbles == list(recent_bot_replies[-len(bubbles) :])
     ):
-        return PostProcessResult(content="", repeated_dropped=True, max_similarity=1.0)
+        return PostProcessResult(
+            content="",
+            repeated_dropped=True,
+            max_similarity=1.0,
+            action=BotAction(action=ActionType.SILENT, recall_query=recall_query),
+        )
 
     generated_grams = _character_grams(text)
     max_similarity = 0.0
@@ -150,6 +175,7 @@ def process_llm_output(
                 content="",
                 repeated_dropped=True,
                 max_similarity=round(max_similarity, 3),
+                action=BotAction(action=ActionType.SILENT, recall_query=recall_query),
             )
     return PostProcessResult(
         content=text,
@@ -160,6 +186,7 @@ def process_llm_output(
             target_msg_id=reply_target,
             think_hint=think_hint,
             note_text=note_text,
+            recall_query=recall_query,
         ),
     )
 

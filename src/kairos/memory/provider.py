@@ -243,6 +243,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         group_id: int,
         active_user_qqs: Sequence[int],
         recent_messages: Sequence[NormalizedMessage],
+        *,
+        trigger_message: NormalizedMessage | None = None,
     ) -> WarmMemory:
         if self._adaptive_store is not None:
             return await self._recall_adaptive(bot_id, group_id, active_user_qqs, recent_messages)
@@ -286,6 +288,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         *,
         deep_recall: bool = False,
         query: str | None = None,
+        trigger_message: NormalizedMessage | None = None,
     ) -> list[MemoryRecallHit]:
         store = self._adaptive_store
         config = self._memory_config

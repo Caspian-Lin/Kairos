@@ -24,6 +24,8 @@ def _settings_by_model() -> dict[str, dict[str, Any]]:
     settings["l1c"]["model"] = ""
     settings["l2"]["model"] = "chat"
     settings["l2"]["reminder"] = ""
+    # Keep scratchpad eviction fixtures small as the shipped snapshot budget grows.
+    settings["m1"]["snapshot_max_tokens"] = 600
     for stage in ("l4a", "l4b", "l4c", "l4d", "activity"):
         settings[stage]["model"] = ""
     config = GlobalConfig.model_validate(
