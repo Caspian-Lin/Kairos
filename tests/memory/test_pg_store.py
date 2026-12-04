@@ -121,6 +121,193 @@ async def _leaf(
 
 
 @pytest.mark.pg
+async def test_candidate_read_filters_large_trees_and_preserves_exact_paths(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    root_id, hidden = await _leaf(store, bot_id, "unrelated")
+    topic = await store.save_memory_node(
+        hidden.model_copy(update={"id": None, "node_type": "topic", "title": "hiking"})
+    )
+    ancestor = await store.save_memory_node(
+        topic.model_copy(update={"id": None, "title": "outdoors"})
+    )
+    assert ancestor.id is not None and topic.id is not None
+    for parent, child, cost, kind in [
+        (root_id, ancestor.id, 3, "hierarchy"),
+        (root_id, ancestor.id, 0.8, "shortcut"),
+        (ancestor.id, topic.id, 1, "hierarchy"),
+    ]:
+        await store.save_memory_edge(
+            MemoryTreeEdge(
+                bot_id=bot_id, parent_id=parent, child_id=child, edge_cost=cost, edge_kind=kind
+            )
+        )
+
+    async def add(text: str, *, under_topic: bool = False, **updates: object) -> MemoryTreeNode:
+        leaf = await store.save_memory_node(
+            hidden.model_copy(update={"id": None, "title": "fact", "summary_text": text, **updates})
+        )
+        assert leaf.id is not None
+        await store.save_memory_edge(
+            MemoryTreeEdge(
+                bot_id=bot_id, parent_id=topic.id if under_topic else root_id, child_id=leaf.id
+            )
+        )
+        return leaf
+
+    topic_hit = await add("Meeting at seven", under_topic=True)
+    term_hit = await add("Bought a stove", cue_terms=["camping"])
+    summary_hit = await add("Bought a hiking backpack")
+    entity_hit = await add("Made green tea", entity_qqs=[20])
+    oldest_vector = await add("Red team won", embedding_json=[1, 0], updated_at=_NOW)
+    recent_vector = await add(
+        "Blue team won", embedding_json=[1, 0], updated_at=_NOW + timedelta(days=1)
+    )
+    high_utility = await add("Yellow team won", embedding_json=[1, 0], utility_score=3)
+    old = await add("hiking", status="folded_archive")
+    superseded = await add("hiking", status="superseded")
+    _, foreign = await _leaf(store, bot_id, "hiking", group_id=201)
+    full = await store.load_memory_tree(bot_id, "group", 200)
+    all_candidates = await store.load_memory_tree_candidates(bot_id, "group", 200)
+    assert {node.id for node in all_candidates[0]} == {node.id for node in full[0]} - {
+        old.id,
+        superseded.id,
+    }
+
+    nodes, edges = await store.load_memory_tree_candidates(
+        bot_id,
+        "group",
+        200,
+        terms=["hiking", "camping"],
+        entity_qqs=[20],
+        has_embedding_query=True,
+        max_leaves=2,
+    )
+    assert {node.id for node in nodes} == {
+        root_id,
+        ancestor.id,
+        topic.id,
+        topic_hit.id,
+        term_hit.id,
+        summary_hit.id,
+        entity_hit.id,
+        recent_vector.id,
+        high_utility.id,
+    }
+    expected = memory_path_costs(*full, 30)
+    costs = memory_path_costs(nodes, edges, 30)
+    assert costs == {node.id: expected[node.id] for node in nodes}
+    assert costs[topic_hit.id] == pytest.approx(3.8)
+    deep_nodes, _ = await store.load_memory_tree_candidates(
+        bot_id, "group", 200, terms=["hiking"], deep_recall=True, max_leaves=1
+    )
+    deep_ids = {node.id for node in deep_nodes}
+    assert old.id in deep_ids
+    assert not {oldest_vector.id, recent_vector.id, superseded.id, foreign.id}.intersection(
+        deep_ids
+    )
+
+
+@pytest.mark.pg
+async def test_dreaming_aggregates_topic_cues_and_persists_embeddings_on_merge_and_supersede(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    day = datetime.now(UTC)
+    fact = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="meeting"
+    )
+    config = runtime_config(MemoryConfig, m1_max_items=80, memory_snapshot_max_tokens=500)
+
+    async def promote(
+        text: str,
+        cues: list[str],
+        vector: list[float],
+        *,
+        related: int | None = None,
+        supersedes: int | None = None,
+        correction: int | None = None,
+    ) -> int:
+        nonlocal day
+        source = fact.model_copy(
+            update={"corrected": correction is not None, "source_node_id": correction}
+        )
+        items = await store.append_scratchpad(bot_id, 200, [source], config)
+        item_id = items[-1].id
+        assert item_id is not None
+        leaf = MemoryTreeNode(
+            bot_id=bot_id,
+            scope_type="group",
+            scope_group_id=200,
+            node_type="leaf",
+            title=text,
+            summary_text=text,
+            cue_terms=cues,
+            embedding_json=vector,
+        )
+        record = await store.apply_dreaming(
+            DreamingAuditRecord(
+                bot_id=bot_id, local_date=day.date(), mode="active", created_at=day
+            ),
+            [
+                MemoryPromotion(
+                    item_id,
+                    200,
+                    leaf,
+                    "活动",
+                    related_node_id=related,
+                    supersedes_node_id=supersedes,
+                )
+            ],
+        )
+        day += timedelta(days=1)
+        assert record is not None
+        return record.changes[-1]["node_id"]
+
+    first = await promote("周六见面", ["聚会", "周六"], [1, 0])
+    nodes, _ = await store.load_memory_tree(bot_id, "group", 200)
+    assert next(node for node in nodes if node.id == first).embedding_json == [1.0, 0.0]
+    merged = await promote("周六线下见面", ["聚会", "线下"], [0, 1], related=first)
+    assert merged == first
+    nodes, _ = await store.load_memory_tree(bot_id, "group", 200)
+    assert next(node for node in nodes if node.id == first).embedding_json == [0.0, 1.0]
+    replaced = await promote("周日线下见面", ["聚会", "周日"], [0.5, 0.5], supersedes=merged)
+    corrected = await promote("周一线下见面", ["聚会", "周一"], [0.25, 0.75], correction=replaced)
+    assert len({first, replaced, corrected}) == 3
+    nodes, edges = await store.load_memory_tree(bot_id, "group", 200)
+    previous = {node.id: node for node in nodes if node.status == "superseded"}
+    assert {key: node.superseded_by for key, node in previous.items()} == {
+        first: replaced,
+        replaced: corrected,
+    }
+    assert all(edge.edge_cost == 20 for edge in edges if edge.child_id in previous)
+    topic = next(node for node in nodes if node.node_type == "topic")
+    assert set(topic.cue_terms) == {"聚会", "周六", "线下", "周日", "周一"}
+    assert len(topic.cue_terms) == len(set(topic.cue_terms)) and topic.embedding_json is None
+    assert next(node for node in nodes if node.id == corrected).embedding_json == [0.25, 0.75]
+
+
+@pytest.mark.pg
+async def test_pg_scratchpad_enforces_configured_item_and_snapshot_limits(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    config = runtime_config(MemoryConfig, m1_max_items=80, memory_snapshot_max_tokens=100)
+    fact = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="猫"
+    )
+    appended = await store.append_scratchpad(
+        bot_id, 200, [fact.model_copy() for _ in range(81)], config
+    )
+    assert len(appended) == 80
+    config.memory_snapshot_max_tokens = 20
+    replaced = await store.replace_scratchpad(bot_id, 200, appended, config)
+    assert len(replaced) == 20
+    assert await store.load_scratchpad(bot_id, 200) == replaced
+
+
+@pytest.mark.pg
 async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgStore, str]) -> None:
     store, bot_id = m4_store
     now = datetime.now(UTC)
