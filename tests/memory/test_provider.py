@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 from runtime_config_fixture import runtime_config
 
 from kairos.config import MemoryConfig
+from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import (
     PgMemoryProvider,
     bound_scratchpad,
@@ -22,7 +23,7 @@ from kairos.models import (
     UserImpression,
     WarmMemory,
 )
-from kairos.protocols import AdaptiveMemoryStore, MemoryStore, SummaryStore
+from kairos.protocols import AdaptiveMemoryStore, EmbeddingClient, MemoryStore, SummaryStore
 
 _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
@@ -54,6 +55,94 @@ def test_extract_keywords_supports_chinese_and_english_stop_words() -> None:
     assert "risc-v" in result
     assert not {"今天", "the", "and"}.intersection(result)
     assert extract_keywords([_message("我们怎么了 the and")], 0) == []
+
+
+def test_trigger_keywords_outrank_repeated_chatter_and_filter_greetings() -> None:
+    trigger = _message("晚上好！差不多准备提前开场，跑团吗？")
+    chatter = _message("早上好 哈哈 收到 明白了 好的 嗯嗯 先等 到齐 显卡 显卡 显卡").model_copy(
+        update={"last_msg_id": "2"}
+    )
+    assert extract_keywords([chatter] * 10, trigger_message=trigger) == ["跑团", "显卡"]
+
+
+async def test_adaptive_recall_uses_trigger_embedding_for_paraphrase_and_fails_open() -> None:
+    store = AsyncMock(spec=PgStore)
+    client = AsyncMock(spec=EmbeddingClient)
+    root = MemoryTreeNode(
+        id=1, bot_id="bot", scope_type="group", scope_group_id=200, node_type="root", title="root"
+    )
+    semantic = root.model_copy(
+        update={"id": 2, "node_type": "leaf", "summary_text": "红队夺冠", "embedding_json": [1, 0]}
+    )
+    lexical = semantic.model_copy(
+        update={"id": 3, "summary_text": "赛事成绩今晚公布", "embedding_json": [0, 1]}
+    )
+    unrelated = semantic.model_copy(
+        update={"id": 4, "summary_text": "图书馆闭馆", "embedding_json": [0.4, 1]}
+    )
+    store.load_memory_tree_candidates.return_value = (
+        [root, semantic, lexical, unrelated],
+        [MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=i) for i in (2, 3, 4)],
+    )
+    store.load_global_profiles.return_value = []
+    store.load_scratchpad.return_value = []
+    store.append_scratchpad.return_value = []
+    client.embed.return_value = [[1, 0]]
+    provider = PgMemoryProvider(
+        None,
+        None,
+        adaptive_store=store,
+        memory_config=runtime_config(MemoryConfig),
+        embedding_client=client,
+    )
+    trigger = _message("想看看之前的赛事成绩")
+
+    await provider.recall("bot", 200, [], [], trigger_message=trigger)
+
+    client.embed.assert_awaited_once_with([trigger.content])
+    candidate_call = store.load_memory_tree_candidates.await_args
+    assert candidate_call.args == ("bot", "group", 200)
+    assert candidate_call.kwargs["has_embedding_query"] is True
+    items = store.append_scratchpad.await_args.args[2]
+    assert [item.source_node_id for item in items] == [semantic.id, lexical.id]
+    assert all(item.origin == "m2_recalled" for item in items)
+    store.load_memory_tree.assert_not_called()
+
+    client.embed.side_effect = OSError("embedding offline")
+    hits = await provider.recall_memory_tree("bot", 200, [], [], trigger_message=trigger)
+    assert [hit.node.id for hit in hits] == [lexical.id]
+    assert store.load_memory_tree_candidates.await_args.kwargs["has_embedding_query"] is False
+
+
+async def test_continuous_rerank_can_beat_stronger_lexical_hit_with_hot_shortcut() -> None:
+    store = AsyncMock(spec=AdaptiveMemoryStore)
+    root = MemoryTreeNode(
+        id=1, bot_id="bot", scope_type="group", scope_group_id=200, node_type="root", title="根"
+    )
+    topic = root.model_copy(update={"id": 2, "node_type": "topic", "cue_terms": ["显卡"]})
+    hot = root.model_copy(
+        update={"id": 3, "node_type": "leaf", "status": "hot_shortcut", "summary_text": "升级预算"}
+    )
+    cold = hot.model_copy(update={"id": 4, "status": "active", "summary_text": "显卡升级预算"})
+    store.load_memory_tree.return_value = (
+        [root, topic, hot, cold],
+        [
+            MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=2, edge_cost=2),
+            MemoryTreeEdge(bot_id="bot", parent_id=2, child_id=3, edge_cost=3),
+            MemoryTreeEdge(
+                bot_id="bot", parent_id=1, child_id=3, edge_cost=0.8, edge_kind="shortcut"
+            ),
+            MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=4, edge_cost=8.5),
+        ],
+    )
+    provider = PgMemoryProvider(
+        None, None, adaptive_store=store, memory_config=runtime_config(MemoryConfig)
+    )
+    hits = await provider.recall_memory_tree("bot", 200, [], [], query="显卡 预算")
+    assert [(hit.node.id, hit.path_cost) for hit in hits] == [(3, 0.8), (4, 8.5)]
+    assert [
+        hit.node.id for hit in await provider.recall_memory_tree("bot", 200, [], [], query="显卡")
+    ] == [4, 3]
 
 
 async def test_recall_collects_sources_concurrently_and_applies_limits() -> None:

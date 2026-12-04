@@ -1,16 +1,19 @@
 import asyncio
 import json
 from datetime import UTC, date, datetime, timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
+import pytest
 from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile, CompactionConfig, MemoryConfig
-from kairos.memory.async_worker import AsyncMemoryWorker, HotContextCache
+from kairos.memory import async_worker
+from kairos.memory.async_worker import AsyncMemoryWorker, HotContextCache, _is_personal_preference
 from kairos.memory.pg_store import PgStore
 from kairos.models import (
     CompactionOutcome,
     ContextSummary,
+    InspirationItem,
     LLMResult,
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
@@ -24,6 +27,7 @@ from kairos.models import (
 from kairos.protocols import (
     AdaptiveMemoryProvider,
     ContextCompactor,
+    EmbeddingClient,
     LLMClient,
     MemoryProvider,
     MemoryStore,
@@ -112,6 +116,122 @@ def _slow_result(payload: dict) -> LLMResult:
     )
 
 
+def _recall_hit() -> MemoryRecallHit:
+    return MemoryRecallHit(
+        node=MemoryTreeNode(
+            id=12,
+            bot_id="bot",
+            scope_type="group",
+            scope_group_id=10,
+            node_type="leaf",
+            title="养猫",
+            summary_text=_recall().summary_text,
+        ),
+        path_cost=3,
+    )
+
+
+async def test_on_demand_recall_scopes_messages_and_preserves_hot_context() -> None:
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    worker = AsyncMemoryWorker(
+        adaptive_store=AsyncMock(spec=PgStore), adaptive_providers={"bot": provider}
+    )
+    profile = _profile()
+    trigger = _message(4).model_copy(update={"sender_qq": 24})
+    other = _message(1)
+    foreign = _message(3).model_copy(update={"group_id": 11, "sender_qq": 23})
+    inspiration = InspirationItem(
+        bot_id="bot",
+        source="rss",
+        external_id="1",
+        summary="文章",
+        score=1,
+        created_at=datetime.now(UTC),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    worker._cache.put("bot", 10, WarmMemory(summaries=[_summary(1)], inspirations=[inspiration]))
+    recalled = _recall()
+    provider.recall.return_value = WarmMemory(scratchpad=[recalled])
+    try:
+        memory = await worker.recall_on_demand(profile, 10, trigger, [other, foreign])
+        provider.recall.assert_awaited_once_with(
+            "bot", 10, [24, 20], [other, trigger], trigger_message=trigger
+        )
+        assert memory == WarmMemory(
+            scratchpad=[recalled], summaries=[_summary(1)], inspirations=[inspiration]
+        )
+    finally:
+        await worker.shutdown()
+
+
+async def test_on_demand_timeout_and_reset_return_current_cache() -> None:
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    worker = AsyncMemoryWorker(
+        adaptive_store=AsyncMock(spec=PgStore), adaptive_providers={"bot": provider}
+    )
+    profile = _profile()
+    profile.memory.on_demand_timeout_seconds = 0.01
+    trigger = _message(1)
+    worker.seed_summaries("bot", 10, [_summary(1)])
+    entered, unblock = asyncio.Event(), asyncio.Event()
+
+    async def slow_recall(*args, **kwargs) -> WarmMemory:
+        entered.set()
+        await unblock.wait()
+        return WarmMemory(scratchpad=[_recall()], summaries=[_summary(1)])
+
+    provider.recall.side_effect = slow_recall
+    try:
+        warm = await worker.recall_on_demand(profile, 10, trigger, [trigger])
+        assert entered.is_set() and warm.summaries == [_summary(1)] and not warm.scratchpad
+        assert provider.recall.await_args.args[3] == [trigger]
+
+        entered.clear()
+        profile.memory.on_demand_timeout_seconds = 1
+        task = asyncio.create_task(worker.recall_on_demand(profile, 10, trigger, []))
+        await entered.wait()
+        marker = _summary(2).model_copy(update={"summary_text": ""})
+        await worker.reset_group("bot", 10, marker, clear_hot_memory=True)
+        unblock.set()
+        assert await task == WarmMemory()
+    finally:
+        await worker.shutdown()
+
+
+async def test_deep_recall_expands_from_topic_directory_and_appends_hits() -> None:
+    store, provider, llm = (
+        AsyncMock(spec=PgStore),
+        AsyncMock(spec=AdaptiveMemoryProvider),
+        AsyncMock(spec=LLMClient),
+    )
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store, adaptive_providers={"bot": provider})
+    profile = _profile(worker_key="worker")
+    hit = _recall_hit()
+    topic = hit.node.model_copy(update={"id": 2, "node_type": "topic", "title": "猫咪照护"})
+    archived_topic = topic.model_copy(update={"id": 3, "title": "旧话题", "status": "superseded"})
+    store.load_memory_tree.return_value = ([hit.node, topic, archived_topic], [])
+    recalled = _recall()
+    store.append_scratchpad.return_value = [recalled]
+    provider.recall_memory_tree.side_effect = [[], [hit]]
+    llm.chat_completion.return_value = _slow_result({"queries": ["猫咪照护", "铲屎官"]})
+    messages = [_message(1)]
+    try:
+        assert await worker.recall_deep(profile, 10, "毛孩子怎么养", messages) == [recalled]
+        assert provider.recall_memory_tree.await_args_list == [
+            call("bot", 10, [20], messages, deep_recall=True, query="毛孩子怎么养"),
+            call("bot", 10, [20], messages, deep_recall=True, query="猫咪照护 铲屎官"),
+        ]
+        llm.chat_completion.assert_awaited_once()
+        model, prompt = llm.chat_completion.await_args.args
+        assert model == profile.association_model_key
+        assert json.loads(prompt[-1].content) == {"query": "毛孩子怎么养", "topics": "猫咪照护"}
+        appended = store.append_scratchpad.await_args.args[2]
+        assert [(item.source_node_id, item.origin) for item in appended] == [(12, "m2_recalled")]
+        assert worker.get_warm_memory("bot", 10).scratchpad == [recalled]
+    finally:
+        await worker.shutdown()
+
+
 async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction() -> None:
     store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
     worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
@@ -162,6 +282,42 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
         assert call.kwargs == {"watermark": marker, "replace_ids": [4, 5]}
         assert call.args[2][-1].source_msg_ids == ["2"]
         assert call.args[2][-1].origin == "l4a_fact"
+    finally:
+        await worker.shutdown()
+
+
+async def test_l4a_accepts_more_than_twelve_retained_and_extracted_facts() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    profile = _profile(worker_key="worker")
+    profile.memory.m1_max_items = 80
+    evicted = _message(1)
+    marker = MemoryExtractionWatermark(
+        bot_id="bot",
+        group_id=10,
+        covered_until_msg_id=evicted.msg_id,
+        covered_until_at=evicted.latest_at,
+    )
+    working = [_recall().model_copy(update={"id": index}) for index in range(1, 16)]
+    store.prepare_extraction.return_value = ([evicted], marker)
+    store.load_scratchpad.return_value = working
+    store.replace_scratchpad.return_value = working
+    llm.chat_completion.return_value = _slow_result(
+        {
+            "retain_ids": [item.id for item in working],
+            "facts": [
+                {"summary_text": f"事实 {index}", "source_msg_ids": [evicted.msg_id]}
+                for index in range(15)
+            ],
+        }
+    )
+    try:
+        await worker.extract_epoch(profile, 10, [evicted])
+        items = store.replace_scratchpad.await_args.args[2]
+        assert items[:15] == working
+        assert len(items[15:]) == 15
+        assert all(item.origin == "l4a_fact" for item in items[15:])
+        assert "各最多 80 条" in llm.chat_completion.await_args.args[1][0].content
     finally:
         await worker.shutdown()
 
@@ -280,6 +436,7 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
     )
     store.load_dreaming_logs.return_value = []
     store.list_live_memory_groups.return_value = [10]
+    store.load_unextracted_messages.return_value = []
     store.load_extraction_watermark.return_value = MemoryExtractionWatermark(
         bot_id="bot",
         group_id=10,
@@ -574,5 +731,201 @@ async def test_failed_compaction_clears_old_summaries_and_prevents_refill() -> N
         worker.on_messages_updated(profile, 10, [_message(3), _message(4), _message(5)])
         await _finish_work(worker)
         assert worker.get_warm_memory("bot", 10).summaries == []
+    finally:
+        await worker.shutdown()
+
+
+async def test_dreaming_sweeps_same_day_tail_and_retries_each_group_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(async_worker, "_DREAMING_BACKOFF_SECONDS", (0, 0))
+    store = AsyncMock(spec=PgStore)
+    worker = AsyncMemoryWorker(adaptive_store=store)
+    profile = _profile(worker_key="worker")
+    at = _AT + timedelta(minutes=5)
+    store.load_dreaming_logs.return_value = []
+    store.list_live_memory_groups.return_value = [10, 11, 12]
+    store.load_extraction_watermark.return_value = MemoryExtractionWatermark(
+        bot_id="bot",
+        group_id=10,
+        covered_until_msg_id="1",
+        covered_until_at=_message(1).latest_at,
+        updated_at=_AT,
+    )
+    persisted = [_message(2)]
+    group_11 = [_message(2).model_copy(update={"group_id": 11})]
+    group_12 = [_message(2).model_copy(update={"group_id": 12})]
+    stale_context = [_message(1)]
+    store.load_unextracted_messages.side_effect = [persisted, group_11, []]
+    store.prepare_extraction.return_value = (group_12, None)
+    store.load_scratchpad.return_value = [
+        _recall().model_copy(update={"id": 4, "origin": "l4a_fact"})
+    ]
+    extract = AsyncMock(side_effect=[TimeoutError(), None, OSError(), OSError(), OSError(), None])
+    plan = AsyncMock(side_effect=[TimeoutError(), [], []])
+    monkeypatch.setattr(worker, "extract_epoch", extract)
+    monkeypatch.setattr(worker, "_plan_promotions", plan)
+    try:
+        await worker.run_dreaming(profile, {10: stale_context, 12: group_12}, at=at)
+        assert [c.args[1:] for c in extract.await_args_list] == [
+            (10, persisted),
+            (10, persisted),
+            (11, group_11),
+            (11, group_11),
+            (11, group_11),
+            (12, group_12),
+        ]
+        assert [c.args[2] for c in plan.await_args_list] == [10, 10, 12]
+        store.prepare_extraction.assert_awaited_once_with("bot", 12, group_12)
+        store.apply_dreaming.assert_awaited_once()
+    finally:
+        await worker.shutdown()
+
+
+async def test_dreaming_ranks_conflicts_and_embeds_promotions_in_active_mode() -> None:
+    store, llm, client = (
+        AsyncMock(spec=PgStore),
+        AsyncMock(spec=LLMClient),
+        AsyncMock(spec=EmbeddingClient),
+    )
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store, embedding_clients={"bot": client})
+    profile = _profile(worker_key="worker")
+    profile.memory.dreaming_mode = "active"
+    fact = _recall().model_copy(
+        update={
+            "id": 4,
+            "summary_text": "活动更改到周二",
+            "cue_terms": ["聚会"],
+            "entity_qqs": [20],
+        }
+    )
+    template = _recall_hit().node
+    conflict = template.model_copy(
+        update={"id": 1, "summary_text": "周五见面", "embedding_json": [1, 0], "updated_at": _AT}
+    )
+    lexical = template.model_copy(update={"id": 2, "cue_terms": ["聚会"], "updated_at": _AT})
+    leaves = [
+        template.model_copy(
+            update={
+                "id": i,
+                "summary_text": "猫咪",
+                "embedding_json": [0, 1],
+                "updated_at": _AT + timedelta(days=1),
+            }
+        )
+        for i in range(3, 33)
+    ]
+    deleted = conflict.model_copy(update={"id": 33, "status": "superseded", "cue_terms": ["聚会"]})
+    store.load_memory_tree.return_value = ([conflict, lexical, *leaves, deleted], [])
+    client.embed.side_effect = [[[1, 0]], [[0.9, 0.1]]]
+    llm.chat_completion.return_value = _slow_result(
+        {
+            "promotions": [
+                {
+                    "item_id": 4,
+                    "summary_text": "周二见面",
+                    "topic": "活动",
+                    "cue_terms": ["聚会", "线下"],
+                    "related_node_id": 1,
+                    "update_mode": "supersede",
+                }
+            ]
+        }
+    )
+    try:
+        (promotion,) = await worker._plan_promotions(store, profile, 10, [fact], _AT)
+        data = json.loads(llm.chat_completion.await_args.args[1][-1].content)
+        assert len(data["group_tree"]) == 24
+        assert [row["id"] for row in data["group_tree"][:2]] == [1, 2]
+        assert all(row["id"] != 33 for row in data["group_tree"])
+        assert promotion.related_node_id == promotion.supersedes_node_id == conflict.id
+        assert promotion.node.embedding_json == [0.9, 0.1]
+        assert client.embed.await_args_list == [
+            call(["活动更改到周二 聚会"]),
+            call(["活动 周二见面 聚会 线下"]),
+        ]
+
+        client.embed.reset_mock()
+        profile.memory.dreaming_mode = "dry_run"
+        (dry,) = await worker._plan_promotions(store, profile, 10, [fact], _AT)
+        assert dry.node.embedding_json is None
+        client.embed.assert_not_called()
+    finally:
+        await worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("text", "preference", "updates", "allowed"),
+    [
+        ("说起来，我周末最喜欢和朋友打桌游。", "桌游", {}, True),
+        ("我其实是个胶片摄影控", "胶片摄影", {}, True),
+        ("These days I'm really into SOURDOUGH baking.", "sourdough", {}, True),
+        ("My favorite drink is green tea!", "green tea", {}, True),
+        ("I hear that she loves green tea.", "green tea", {}, False),
+        ("我知道小王喜欢桌游", "桌游", {}, False),
+        ("我喜欢咖啡，他喜欢桌游", "桌游", {}, False),
+        ("我习惯用这个电话123456789", "电话123456789", {}, False),
+        ("我喜欢桌游", "桌游", {"sender_qq": 99}, False),
+        ("我喜欢桌游", "桌游", {"is_peer_bot": True}, False),
+    ],
+)
+def test_personal_preference_needs_owner_statement_and_low_sensitivity(
+    text: str,
+    preference: str,
+    updates: dict,
+    allowed: bool,
+) -> None:
+    message = _message(1).model_copy(update={"content": text, **updates})
+    assert _is_personal_preference(20, preference, [message]) is allowed
+
+
+async def test_idle_extraction_debounces_on_humans_and_cancels_on_reset_and_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = AsyncMock(spec=PgStore)
+    worker = AsyncMemoryWorker(adaptive_store=store)
+    profile = _profile(worker_key="worker")
+    profile.memory.idle_extract_seconds = 0.01
+    profile.memory.idle_extract_min_messages = 2
+    messages = [_message(1), _message(2)]
+    store.load_unextracted_messages.side_effect = [[_message(1)], messages]
+    extract = AsyncMock()
+    monkeypatch.setattr(worker, "extract_epoch", extract)
+    try:
+        worker.on_messages_updated(profile, 10, messages[:1])
+        state = worker._groups["bot", 10]
+        first = state.idle_task
+        assert first is not None
+        await first
+        extract.assert_not_awaited()
+
+        worker.on_messages_updated(profile, 10, messages)
+        second = state.idle_task
+        assert second is not None
+        human = _message(3)
+        worker.on_messages_updated(profile, 10, [*messages, human])
+        idle = state.idle_task
+        assert idle is not None and idle is not second
+        with pytest.raises(asyncio.CancelledError):
+            await second
+        bot = _message(4).model_copy(update={"is_bot": True})
+        worker.on_messages_updated(profile, 10, [*messages, human, bot])
+        assert state.idle_task is idle
+        await idle
+        extract.assert_awaited_once_with(profile, 10, messages)
+
+        profile.memory.idle_extract_seconds = 10
+        worker.on_messages_updated(profile, 10, [_message(5)])
+        reset_timer = state.idle_task
+        assert reset_timer is not None
+        await worker.reset_group("bot", 10, _summary(5).model_copy(update={"summary_text": ""}))
+        with pytest.raises(asyncio.CancelledError):
+            await reset_timer
+        assert state.idle_task is None
+        worker.on_messages_updated(profile, 10, [_message(6)])
+        shutdown_timer = state.idle_task
+        assert shutdown_timer is not None
+        await worker.shutdown()
+        assert shutdown_timer.cancelled() and store.load_unextracted_messages.await_count == 2
     finally:
         await worker.shutdown()
