@@ -20,7 +20,13 @@ from kairos.models import (
     UserImpression,
     WarmMemory,
 )
-from kairos.protocols import AdaptiveMemoryProvider, AdaptiveMemoryStore, MemoryStore, SummaryStore
+from kairos.protocols import (
+    AdaptiveMemoryProvider,
+    AdaptiveMemoryStore,
+    EmbeddingClient,
+    MemoryStore,
+    SummaryStore,
+)
 
 _log = structlog.get_logger()
 _WORDS = re.compile(r"[a-z][a-z0-9_-]{1,31}|[\u3400-\u9fff]+")
@@ -228,6 +234,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         max_persisted_summaries: int = 3,
         adaptive_store: AdaptiveMemoryStore | None = None,
         memory_config: MemoryConfig | None = None,
+        embedding_client: EmbeddingClient | None = None,
     ) -> None:
         self._memory_store = memory_store
         self._summary_store = summary_store
@@ -236,6 +243,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         self._max_summaries = max_persisted_summaries
         self._adaptive_store = adaptive_store
         self._memory_config = memory_config
+        self._embedding_client = embedding_client
 
     async def recall(
         self,

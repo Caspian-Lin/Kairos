@@ -42,6 +42,7 @@ from kairos.models import (
 from kairos.protocols import (
     AdaptiveMemoryProvider,
     ContextCompactor,
+    EmbeddingClient,
     InspirationStore,
     LLMClient,
     MemoryProvider,
@@ -152,6 +153,7 @@ class AsyncMemoryWorker:
         inspiration_store: InspirationStore | None = None,
         adaptive_store: PgStore | None = None,
         adaptive_providers: Mapping[str, AdaptiveMemoryProvider] | None = None,
+        embedding_clients: Mapping[str, EmbeddingClient] | None = None,
         trace_store: PipelineTraceStore | None = None,
         on_context_reset: Callable[[str, int, Sequence[NormalizedMessage]], ContextSummary | None]
         | None = None,
@@ -174,6 +176,7 @@ class AsyncMemoryWorker:
         self._manual_compactions: dict[_GroupKey, object] = {}
         self._adaptive_store = adaptive_store
         self._adaptive_providers = dict(adaptive_providers or {})
+        self._embedding_clients = dict(embedding_clients or {})
         self._memory_configs: dict[str, MemoryConfig] = {}
         self._adaptive_tasks: set[asyncio.Task[None]] = set()
         self._observed_aliases: OrderedDict[tuple[str, int, int], tuple[str, object]] = (
@@ -992,6 +995,15 @@ class AsyncMemoryWorker:
                                 self._put_scratchpad(profile.bot_id, group_id, updated)
 
         return self._schedule_adaptive("l4c_association", profile, group_id, associate)
+
+    async def recall_on_demand(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        trigger: NormalizedMessage,
+        recent: Sequence[NormalizedMessage],
+    ) -> WarmMemory:
+        return self.get_warm_memory(profile.bot_id, group_id, recent_messages=recent)
 
     async def recall_deep(
         self,
