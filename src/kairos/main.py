@@ -92,8 +92,8 @@ class _WorkerLLM(LLMClient):
         session_id: str | None = None,
         **overrides: Any,
     ) -> LLMResult:
-        # Summary and memory jobs identify their bot in the bot:group:job session ID.
-        bot_id, _, _ = (session_id or "").rsplit(":", 2)
+        # Summary and memory jobs identify their bot in the leading bot_id:... session prefix.
+        bot_id = (session_id or "").split(":", 1)[0]
         return await self._clients[bot_id].chat_completion(
             model_key, messages, session_id=session_id, **overrides
         )

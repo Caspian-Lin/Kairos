@@ -225,7 +225,10 @@ async def test_deep_recall_expands_from_topic_directory_and_appends_hits() -> No
         llm.chat_completion.assert_awaited_once()
         model, prompt = llm.chat_completion.await_args.args
         assert model == profile.association_model_key
-        assert json.loads(prompt[-1].content) == {"query": "毛孩子怎么养", "topics": "猫咪照护"}
+        assert json.loads(prompt[-1].content) == {
+            "query": "毛孩子怎么养",
+            "topics": "猫咪照护（养猫的记忆）",
+        }
         appended = store.append_scratchpad.await_args.args[2]
         assert [(item.source_node_id, item.origin) for item in appended] == [(12, "m2_recalled")]
         assert worker.get_warm_memory("bot", 10).scratchpad == [recalled]
@@ -886,6 +889,8 @@ async def test_dreaming_ranks_conflicts_and_embeds_promotions_in_active_mode() -
     ("text", "preference", "updates", "allowed"),
     [
         ("说起来，我周末最喜欢和朋友打桌游。", "桌游", {}, True),
+        ("对了，其实我平时挺爱喝手冲咖啡的，尤其偏爱浅烘耶加雪菲。", "手冲咖啡", {}, True),
+        ("对了，其实我平时挺爱喝手冲咖啡的，尤其偏爱浅烘耶加雪菲。", "浅烘耶加雪菲", {}, True),
         ("我其实是个胶片摄影控", "胶片摄影", {}, True),
         ("These days I'm really into SOURDOUGH baking.", "sourdough", {}, True),
         ("My favorite drink is green tea!", "green tea", {}, True),

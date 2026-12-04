@@ -137,8 +137,9 @@ class ContextSnapshot:
                     recall_guidance = deep_recall_note
                 elif allow_recall_action and not forced_reply_retry:
                     recall_guidance = (
-                        "如果 <working_memory> 缺少回答所需的旧事或细节，可单独输出 "
-                        "<|act:recall:检索词|>，使用简短关键词。深度检索结果会在下一轮提供，再回复。"
+                        "若 <working_memory> 中没有回答所需的过往事实、旧事或个人偏好，"
+                        "先不要直接答「不知道」，请仅输出 <|act:recall:检索词|> 检索长期记忆；"
+                        "系统会在下一轮立即提供检索结果，届时再正式回复。"
                     )
             tail = _main_tail(
                 profile,
@@ -684,13 +685,19 @@ def _working_memory(
         aliases = {
             message.sender_qq: message.sender_alias for message in history if not message.is_bot
         }
+        rendered_norms = [line.rstrip("。.!！?？ ") for line in lines]
         for impression in memory.impressions:
             if (
                 impression.bot_id == profile.bot_id
                 and impression.group_id == group_id
                 and impression.user_qq in aliases
             ):
-                lines.append(f"{aliases[impression.user_qq]}：{impression.impression_summary}")
+                rendered = f"{aliases[impression.user_qq]}：{impression.impression_summary}"
+                norm = rendered.rstrip("。.!！?？ ")
+                if any(norm and norm in existing for existing in rendered_norms):
+                    continue
+                lines.append(rendered)
+                rendered_norms.append(norm)
     body = clip_to_tokens(escape("\n".join(lines), quote=False), budget)
     return _render_system([("working_memory", body)]) if body.strip() else ""
 
@@ -726,7 +733,17 @@ def _main_tail(
         "要引用历史消息，在回复开头写 <回复 #编号>，例如 <回复 #34> 好。",
     ]
     if force_reply:
-        lines.append("本轮由 L1-a 触发词或 @ 直达。必须输出群聊回复正文。")
+        if (
+            recall_guidance
+            and "act:recall:" in recall_guidance
+            and "禁止再次输出" not in recall_guidance
+        ):
+            lines.append(
+                "本轮由 L1-a 触发词或 @ 直达。信息足够时直接输出群聊回复正文；"
+                "若缺少历史事实，允许先输出 <|act:recall:关键词|> 触发深度检索后再答。"
+            )
+        else:
+            lines.append("本轮由 L1-a 触发词或 @ 直达。必须输出群聊回复正文。")
         if forced_reply_retry:
             lines.append("上一次没有可发送内容。请直接回答最近的明确提问。")
     else:

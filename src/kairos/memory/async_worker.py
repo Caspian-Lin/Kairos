@@ -1577,23 +1577,56 @@ class AsyncMemoryWorker:
             }
             for node in topics
         ]
+        evidence_ids = list(dict.fromkeys(mid for item in eligible for mid in item.source_msg_ids))
+        raw_evidence = (
+            await store.load_memory_evidence(profile.bot_id, group_id, evidence_ids)
+            if evidence_ids
+            else []
+        )
+        evidence_by_id: dict[str, NormalizedMessage] = {}
+        for msg in raw_evidence:
+            evidence_by_id[msg.msg_id] = msg
+            evidence_by_id[msg.last_msg_id] = msg
+
+        def _fact_payload(item: MemoryScratchpadItem) -> dict[str, Any]:
+            data = item.model_dump(mode="json")
+            seen_msgs: list[NormalizedMessage] = []
+            seen_keys: set[str] = set()
+            for mid in item.source_msg_ids:
+                if (src := evidence_by_id.get(mid)) is not None and src.msg_id not in seen_keys:
+                    seen_keys.add(src.msg_id)
+                    seen_msgs.append(src)
+            if seen_msgs:
+                data["evidence"] = [
+                    {
+                        "id": src.last_msg_id,
+                        "qq": src.sender_qq,
+                        "text": src.content[:200],
+                    }
+                    for src in seen_msgs[:6]
+                ]
+            return data
+
         result = await self._worker_json(
             profile,
             f"{group_id}:l4d",
             "将选出的短期事实写入长期记忆。"
             "群内事件、群名、群名片、其他人的资料、联系方式和敏感信息必须留在群树。"
-            "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
-            "每条事实给出 4–10 个检索词，涵盖同义词、活动或物品类别与口语别称。"
+            "若某条事实的 evidence 中由本人（qq 在 entity_qqs 内）以第一人称表达了稳定、低敏的个人兴趣、饮食或日常偏好"
+            "（不含群内事件、群名、他人信息或隐私），请务必归类为 scope_type='user'、privacy='low'、"
+            "owner_user_qq=该人QQ、preference=原文中出现的偏好短词（如'手冲咖啡'）。"
+            "每条事实给出 5–10 个检索词，涵盖原词、上位物品/活动类别与口语同义别称"
+            "（如放映会补'观影/电影'，座位贴补'贴纸/占位/纸片'）。"
             "同一事实的补充信息用 merge。若新事实取代旧事实，使用 supersede 并指定旧节点 ID。"
             "归入已有主题的事实必须沿用 existing_topics 中完全相同的主题标题。"
             "可用 topic_summary 写一句概括该主题的整体印象，融合已有概括与本轮事实。"
             "将短暂、低价值或重复的条目 ID 放入 drop_ids，保留明确纠正已有记忆的条目用于处理。"
-            '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
-            '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
+            '仅输出 {"promotions":[{"item_id":12,"scope_type":"group|user","owner_user_qq":null,'
+            '"privacy":"group|low","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
             '"topic_summary":"主题概括","cue_terms":["关键词"],"related_node_id":null,'
             '"update_mode":"merge"}],"drop_ids":[13]}。',
             {
-                "facts": [item.model_dump(mode="json") for item in eligible],
+                "facts": [_fact_payload(item) for item in eligible],
                 "group_tree": directory,
                 "existing_topics": existing_topics,
             },
@@ -1857,7 +1890,7 @@ class AsyncMemoryWorker:
                 summaries = list(dict.fromkeys(text.strip() for text in summaries if text.strip()))
                 result = await self._worker_json(
                     profile,
-                    f"user:{qq}:l4d:impression",
+                    f"user_{qq}:l4d_impression",
                     "仅根据这些已经确认的个人偏好，写一到两句自然的整体印象，最多 180 字。"
                     "不要添加推测、姓名、群名、群内事件或其他个人信息。"
                     '仅输出 {"summary_text":"整体印象"}。',
@@ -1905,14 +1938,20 @@ def _recent_summaries(summaries: Sequence[ContextSummary], limit: int) -> list[C
 
 
 def _topic_directory(nodes: Sequence[MemoryTreeNode]) -> str:
-    return clip_to_tokens(
-        "\n".join(
-            node.title
-            for node in reversed(nodes)
-            if node.node_type == "topic" and node.status != "superseded"
-        ),
-        300,
-    )
+    entries = []
+    for node in reversed(nodes):
+        if node.node_type == "topic" and node.status != "superseded":
+            detail = node.summary_text.strip()
+            cues = "、".join(node.cue_terms[:6])
+            if detail and cues:
+                entries.append(f"{node.title}（{detail}；关键词：{cues}）")
+            elif detail:
+                entries.append(f"{node.title}（{detail}）")
+            elif cues:
+                entries.append(f"{node.title}（关键词：{cues}）")
+            else:
+                entries.append(node.title)
+    return clip_to_tokens("\n".join(entries), 400)
 
 
 def _rank_conflicts(
@@ -2071,14 +2110,23 @@ def _extracted_facts(
 
 _SELF_PREFERENCE = re.compile(
     r"(?:(?:我(?:本人|自己|个人)?|(?<![他她你])(?:本人|自己))"
-    r"(?:一直|从小|平常|平时|周末|通常|每天|经常|现在|最近|其实|真的|特别|比较|非常|还|也|总|最|很|更|就)*"
-    r"(?:喜欢|爱|偏好|习惯|常喝|常玩|常看|迷上|(?:是|算是)(?:个|一名)?[^，。！？；]{0,16}(?:死忠|控|党)))"
+    r"(?:一直|从小|平常|平时|周末|通常|每天|经常|现在|最近|其实|真的|特别|比较|非常|挺|超|蛮|有点|还|也|总|最|很|更|就)*"
+    r"(?:喜欢|爱|偏爱|偏好|习惯|常喝|常玩|常看|迷上|(?:是|算是)(?:个|一名)?[^，。！？；]{0,16}(?:死忠|控|党)))"
     r"|\bi(?:['’]m|\s+am)?(?:\s+(?:really|especially|usually|often|always|personally|quite))*"
     r"\s+(?:prefer|like|love|enjoy|into)\b"
     r"|\bmy\s+(?:personal\s+)?(?:favou?rite|preference|habit)\b",
     re.IGNORECASE,
 )
-_PREFERENCE_CLAUSE = re.compile(r"[。.,，；;！!？?\n]")
+_CONTINUATION_PREFERENCE = re.compile(
+    r"^(?:尤其|特别|更|最|还|也|比如|例如)(?:比较|非常|挺|超|很|最|更)?(?:喜欢|爱|偏爱|偏好|常喝|常玩|常看)",
+    re.IGNORECASE,
+)
+_THIRD_PARTY_SUBJECT = re.compile(
+    r"(?:^|[，,；;\s])(?:[他她它]|别人|朋友|同事|群友|对方|\b(?:he|she|they)\b)",
+    re.IGNORECASE,
+)
+_PREFERENCE_SENTENCE = re.compile(r"[。！？?\n]")
+_PREFERENCE_CLAUSE = re.compile(r"[，,;；]")
 _REPORTED_PREFERENCE = re.compile(
     r"听说|转述|[他她]说|\b(?:he|she|they|someone|my friend)\s+(?:said|says|likes?|loves?|enjoys?|prefers?)\b",
     re.IGNORECASE,
@@ -2095,17 +2143,43 @@ def _is_personal_preference(
     evidence: Sequence[NormalizedMessage],
 ) -> bool:
     preference = preference.strip().casefold()
-    if not re.fullmatch(r"[\w\- ]{1,28}", preference) or _PRIVATE_PREFERENCE.search(preference):
+    if not re.fullmatch(r"[\w\-、，, ]{1,28}", preference) or _PRIVATE_PREFERENCE.search(
+        preference
+    ):
         return False
-    return any(
-        preference in clause.casefold()
-        and _SELF_PREFERENCE.search(clause) is not None
-        and _PRIVATE_PREFERENCE.search(clause) is None
-        and _REPORTED_PREFERENCE.search(clause) is None
-        for msg in evidence
-        if msg.sender_qq == owner and not (msg.is_bot or msg.is_peer_bot)
-        for clause in _PREFERENCE_CLAUSE.split(msg.content)
-    )
+    tokens = [
+        tok.strip() for tok in re.split(r"[、，,\s]+", preference) if len(tok.strip()) >= 2
+    ] or [preference]
+    for msg in evidence:
+        if msg.sender_qq != owner or msg.is_bot or msg.is_peer_bot:
+            continue
+        for sentence in _PREFERENCE_SENTENCE.split(msg.content):
+            if _REPORTED_PREFERENCE.search(sentence) is not None:
+                continue
+            owned_clauses: list[str] = []
+            in_self = False
+            for raw_clause in _PREFERENCE_CLAUSE.split(sentence):
+                clause = raw_clause.strip()
+                if not clause:
+                    continue
+                if _SELF_PREFERENCE.search(clause) is not None and (
+                    _PRIVATE_PREFERENCE.search(clause) is None
+                ):
+                    in_self = True
+                    owned_clauses.append(clause)
+                elif (
+                    in_self
+                    and _THIRD_PARTY_SUBJECT.search(clause) is None
+                    and _PRIVATE_PREFERENCE.search(clause) is None
+                    and _CONTINUATION_PREFERENCE.search(clause) is not None
+                ):
+                    owned_clauses.append(clause)
+                else:
+                    in_self = False
+            combined = "，".join(owned_clauses).casefold()
+            if owned_clauses and all(tok in combined for tok in tokens):
+                return True
+    return False
 
 
 async def _run_job(name: str, operation: Awaitable[None], key: _GroupKey) -> None:
