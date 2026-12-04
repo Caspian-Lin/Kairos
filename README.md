@@ -1,6 +1,6 @@
 # Kairos（知时）
 
-Kairos 通过 OneBot v11 反向 WebSocket 接入一个 QQ Bot，提供 Anya 和严格测试 Bot 两种预设。它使用 PostgreSQL 保存群消息和决策审计。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。Stage 1-C（M3）加入作息状态机、隔离工具调用、异步 RSS 和生图、Bot 工作区，以及 Admin 上下文运维。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
+Kairos 通过 OneBot v11 WebSocket 接入一个 QQ Bot，提供 Anya 和严格测试 Bot 两种预设。它使用 PostgreSQL 保存群消息和决策审计。Stage 1-B（M2）支持双级门控、贴表情、滚动摘要和免 Embedding 群聊记忆。Stage 1-C（M3）加入作息状态机、隔离工具调用、异步 RSS 和生图、Bot 工作区，以及 Admin 上下文运维。 [当前进度与交接](docs/HANDOFF.md) · [Stage 1 实现规划](docs/Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
 
 ## 在 WSL2 本地运行
 
@@ -33,7 +33,7 @@ uv run --env-file .env alembic current
 
 ### 配置和启动
 
-在 `.env` 中设置 PostgreSQL 连接串、NapCat 反向 WebSocket 令牌和模型 API 密钥。数据库密码中的 URL 保留字符需要编码。`.env` 由 Git 忽略。 [.env 模板](.env.sample)
+在 `.env` 中设置 PostgreSQL 连接串、NapCat OneBot 令牌和模型 API 密钥。数据库密码中的 URL 保留字符需要编码。`.env` 由 Git 忽略。 [.env 模板](.env.sample)
 
 首次启动时，复制注释模板并填写 `bot.self_id` 和 `bot.allowed_groups`。空的 `allowed_groups` 列表允许接入所有群。 [global.example.yaml](config/global.example.yaml)
 
@@ -65,7 +65,7 @@ M0 用 `<#1 [时间] [U1:昵称]>` 标记消息，用 `<回复 #1：原文>` 显
 make dev
 ```
 
-`make dev` 从 `.env` 和 `config/global.yaml` 读取配置，连接已运行的原生 PostgreSQL，执行 `alembic upgrade head` 并启动 Kairos。OneBot 端口就绪后，`make dev` 复用已运行的 NapCat，或用 Xvfb 启动 `~/Napcat/opt/QQ/qq`。安装路径不同可用 `NAPCAT_QQ=/path/to/qq make dev`。按 Ctrl+C 会停止这次由 `make dev` 启动的进程。
+`make dev` 从 `.env` 和 `config/global.yaml` 读取配置，连接已运行的原生 PostgreSQL，执行 `alembic upgrade head` 并启动 Kairos。使用反向 WebSocket 时，OneBot 端口就绪后，`make dev` 复用已运行的 NapCat，或用 Xvfb 启动 `~/Napcat/opt/QQ/qq`。安装路径不同可用 `NAPCAT_QQ=/path/to/qq make dev`。按 Ctrl+C 会停止这次由 `make dev` 启动的进程。
 
 使用 `make launcher` 打开 WSLg 桌面启动管理器。窗口可分别启动或停止两个服务，并显示运行日志。关闭窗口会停止由它启动的进程。桌面入口使用系统 Python、`python3-gi` 和 `gir1.2-gtk-3.0`。终端里可用 `make kairos` 或 `make napcat` 单独启动服务。
 
@@ -81,6 +81,18 @@ journalctl --user -u kairos-napcat.service -f
 启动后在 NapCat WebUI 登录 QQ，默认地址是 [http://127.0.0.1:6099/webui/](http://127.0.0.1:6099/webui/)。登录后可以用 `make kairos` 启动 Kairos。NapCat 若退出，先查看日志，再手动执行 `make napcat-start`。
 
 按 Ctrl+C 退出日志查看。用 `make napcat-stop` 停止后台 NapCat。若需要退出所有登录会话，可用 `loginctl enable-linger "$USER"` 让 systemd 用户管理器继续运行。WSL 实例关闭时后台服务会一起停止。 [systemd 用户会话文档](https://www.freedesktop.org/software/systemd/man/latest/loginctl.html) · [WSL systemd 文档](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/)
+
+### 直连远程 NapCat
+
+在远程 NapCat 启用 OneBot v11 WebSocket 服务端，并通过可校验证书的 WSS 地址发布。在本地 `.env` 中将 `KAIROS_ONEBOT_ACCESS_TOKEN` 设为远程 OneBot 令牌。在 `config/global.yaml` 中填写远程地址，并将 `bot.self_id` 设为远程 NapCat 所登录的 QQ 号。
+
+```yaml
+onebot_ws:
+  remote_url: wss://napcat.example.com:28881/
+  access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"
+```
+
+运行 `make kairos`。Kairos 验证证书与登录账号，连接成功时记录 `onebot_forward_connected`，断线后会自动重连。修改远程地址、令牌引用或 QQ 号后重启 Kairos。将 `remote_url` 设为 `null` 可使用反向 WebSocket 接入。
 
 ### NapCat 反向 WebSocket
 

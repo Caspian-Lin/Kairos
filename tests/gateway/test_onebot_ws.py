@@ -1,5 +1,8 @@
 import asyncio
 import base64
+import shutil
+import ssl
+import subprocess
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -7,10 +10,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError
+from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError, connector, web
 from structlog.testing import capture_logs
 
 from kairos.config import OneBotWSConfig
+from kairos.gateway import onebot_ws
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError, OneBotWSGateway
 from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
 from kairos.telemetry.operations import capture_operations, set_operation_stage
@@ -66,6 +70,173 @@ def _receipt(request: dict[str, Any], msg_id: int) -> dict[str, Any]:
 def _status_receipt(request: dict[str, Any], online: bool) -> dict[str, Any]:
     assert request["action"] == "get_status"
     return {"echo": request["echo"], "status": "ok", "data": {"online": online, "good": True}}
+
+
+@pytest.fixture(scope="module")
+def wss_contexts(tmp_path_factory: pytest.TempPathFactory) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        pytest.skip("OpenSSL is required to generate a temporary TLS certificate")
+    tmp = tmp_path_factory.mktemp("onebot-wss")
+    cert, key = tmp / "cert.pem", tmp / "key.pem"
+    subprocess.run(
+        [
+            openssl,
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+            "-days",
+            "2",
+            "-subj",
+            "/CN=onebot-test",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    return server, ssl.create_default_context(cafile=str(cert))
+
+
+@asynccontextmanager
+async def _wss_server(
+    handler: Callable[[web.Request], Awaitable[web.StreamResponse]], context: ssl.SSLContext
+) -> AsyncIterator[str]:
+    app = web.Application()
+    app.router.add_get("/", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0, ssl_context=context).start()
+        yield f"wss://127.0.0.1:{runner.addresses[0][1]}/"
+    finally:
+        await runner.cleanup()
+
+
+async def _receive_login_info(socket: web.WebSocketResponse, account_id: int) -> None:
+    request = await socket.receive_json()
+    assert request["action"] == "get_login_info"
+    await socket.send_json(
+        {"echo": request["echo"], "status": "ok", "retcode": 0, "data": {"user_id": account_id}}
+    )
+
+
+async def test_forward_wss_routes_events_actions_and_reconnects(
+    wss_contexts: tuple[ssl.SSLContext, ssl.SSLContext], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server_context, trusted_context = wss_contexts
+    monkeypatch.setattr(connector, "_SSL_CONTEXT_VERIFIED", trusted_context)
+    monkeypatch.setattr(onebot_ws, "_RECONNECT_INITIAL_SECONDS", 0.05)
+    events: asyncio.Queue[RawGroupEvent] = asyncio.Queue()
+    online: asyncio.Queue[int] = asyncio.Queue()
+    pending: asyncio.Queue[web.WebSocketResponse] = asyncio.Queue()
+    connections = 0
+
+    async def handle(request: web.Request) -> web.WebSocketResponse:
+        nonlocal connections
+        assert request.headers.get("Authorization") == "Bearer fixture-napcat-token"
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        connections += 1
+        await _receive_login_info(socket, 101)
+        await socket.send_json(_message(101, connections))
+        async for frame in socket:
+            if frame.type == WSMsgType.TEXT:
+                action = frame.json()
+                if action["action"] == "get_status":
+                    await socket.send_json(_status_receipt(action, True))
+                elif action["params"]["message"][0]["data"]["text"] == "pending":
+                    pending.put_nowait(socket)
+                else:
+                    assert action["action"] == "send_group_msg"
+                    await socket.send_json(_receipt(action, 42))
+        return socket
+
+    async with _wss_server(handle, server_context) as url, asyncio.timeout(5):
+        config = OneBotWSConfig(remote_url=url, access_token="fixture-napcat-token")
+        gateway = OneBotWSGateway(config, events.put, expected_self_id=101)
+        gateway.on_bot_online = online.put
+        await gateway.start()
+        try:
+            await gateway.start()
+            assert await online.get() == 101
+            assert gateway.connected_self_ids == {101}
+            assert (await events.get()).msg_id == "1"
+            assert await gateway.send_group_msg(101, 300, "reply") == "42"
+
+            send = asyncio.create_task(gateway.send_group_msg(101, 300, "pending"))
+            await (await pending.get()).close()
+            with pytest.raises(BotOfflineError):
+                await send
+            assert await online.get() == 101
+            assert (await events.get()).msg_id == "2"
+            assert gateway.connected_self_ids == {101}
+            assert await gateway.send_group_msg(101, 300, "again") == "42"
+            assert connections == 2
+        finally:
+            await gateway.stop()
+        assert not gateway.connected_self_ids
+        assert not gateway.pending_echoes
+
+
+@pytest.mark.parametrize(
+    ("failure", "event", "fields"),
+    [
+        ("token", "onebot_forward_handshake_failed", {"status": 401}),
+        ("tls", "onebot_forward_connect_failed", {"error_type": "ClientConnectorCertificateError"}),
+        ("redirect", "onebot_forward_handshake_failed", {"status": 302}),
+        (
+            "account",
+            "onebot_forward_account_failed",
+            {"reason": "Expected QQ 101, received QQ 102"},
+        ),
+    ],
+)
+async def test_forward_wss_rejects_failed_handshakes(
+    failure: str,
+    event: str,
+    fields: dict[str, Any],
+    wss_contexts: tuple[ssl.SSLContext, ssl.SSLContext],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server_context, trusted_context = wss_contexts
+    if failure != "tls":
+        monkeypatch.setattr(connector, "_SSL_CONTEXT_VERIFIED", trusted_context)
+
+    async def handle(request: web.Request) -> web.WebSocketResponse:
+        if failure == "token":
+            raise web.HTTPUnauthorized()
+        if failure == "redirect":
+            raise web.HTTPFound("/redirected/")
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        await _receive_login_info(socket, 102)
+        await socket.receive()
+        return socket
+
+    async with _wss_server(handle, server_context) as url, asyncio.timeout(5):
+        config = OneBotWSConfig(remote_url=url, access_token="fixture-napcat-token")
+        gateway = OneBotWSGateway(config, expected_self_id=101)
+        with capture_logs() as logs:
+            await gateway.start()
+            try:
+                while not (matches := [entry for entry in logs if entry["event"] == event]):
+                    await asyncio.sleep(0.01)
+                assert all(matches[0].get(key) == value for key, value in fields.items())
+                assert not gateway.connected_self_ids
+                assert "fixture-napcat-token" not in str(logs)
+            finally:
+                await gateway.stop()
 
 
 async def test_authentication_with_header_and_query() -> None:

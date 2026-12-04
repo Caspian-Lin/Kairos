@@ -8,10 +8,28 @@ from kairos.config import (
     ConfigSyntaxError,
     GateConfig,
     GlobalConfig,
+    OneBotWSConfig,
     load_bot_profile,
     load_global_config,
 )
 from kairos.models import GateAction, GateDecision, GateReactIntent
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ws://localhost/",
+        "https://localhost/",
+        "wss://",
+        "wss://localhost:invalid/",
+        "wss://user:password@localhost/",
+        "wss://localhost/?access_token=secret",
+        "wss://localhost/#x",
+    ],
+)
+def test_onebot_forward_url_requires_wss_without_embedded_credentials(url: str) -> None:
+    with pytest.raises(ValueError, match="remote_url must be a WSS URL"):
+        OneBotWSConfig(remote_url=url)
 
 
 def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> None:
@@ -21,6 +39,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
     assert config.postgres.dsn == "postgresql://test:fake@127.0.0.1/kairos_test"
     assert (config.postgres.pool_min_size, config.postgres.pool_max_size) == (2, 10)
     assert config.onebot_ws.host == "127.0.0.1"
+    assert config.onebot_ws.remote_url is None
     assert config.onebot_ws.send_timeout_seconds == 10.0
     assert config.onebot_ws.access_token == "test-ws-token"
     assert config.logging.level == "INFO"
