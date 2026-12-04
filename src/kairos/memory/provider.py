@@ -473,7 +473,10 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             topics = {
                 node.id: " ".join([node.title, *node.cue_terms])
                 for node in nodes
-                if node.node_type == "topic" and node.id in paths
+                if node.id is not None
+                and node.node_type == "topic"
+                and node.status != "superseded"
+                and (deep_recall or node.status != "folded_archive")
             }
             parent_texts: dict[int, list[str]] = defaultdict(list)
             for edge in edges:

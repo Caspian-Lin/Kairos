@@ -133,7 +133,7 @@ async def test_continuous_rerank_can_beat_stronger_lexical_hit_with_hot_shortcut
     store.load_memory_tree.return_value = (
         [root, topic, hot, cold],
         [
-            MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=2, edge_cost=2),
+            MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=2, edge_cost=12),
             MemoryTreeEdge(bot_id="bot", parent_id=2, child_id=3, edge_cost=3),
             MemoryTreeEdge(
                 bot_id="bot", parent_id=1, child_id=3, edge_cost=0.8, edge_kind="shortcut"
