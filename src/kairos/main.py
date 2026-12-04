@@ -468,7 +468,9 @@ async def run(
         audit_logger = AuditLogger(store)
         resources.push_async_callback(audit_logger.drain)
 
-        gateway = OneBotWSGateway(config.onebot_ws)
+        gateway = OneBotWSGateway(
+            config.onebot_ws, expected_self_id=config.bot.self_id if config.bot else None
+        )
         manager = MultiBotManager(
             profiles,
             store,
@@ -542,12 +544,12 @@ async def run(
             if show_admin_login and (login_url := admin.issue_local_login_url()) is not None:
                 print(f"Kairos 管理台一次性登录（2 分钟内有效） {login_url}", flush=True)
 
-        _log.info(
-            "kairos_ready",
-            host=config.onebot_ws.host,
-            port=gateway.port,
-            bot_count=len(manager.runtimes),
+        endpoint = (
+            {"remote_url": config.onebot_ws.remote_url}
+            if config.onebot_ws.remote_url is not None
+            else {"host": config.onebot_ws.host, "port": gateway.port}
         )
+        _log.info("kairos_ready", bot_count=len(manager.runtimes), **endpoint)
         await stop.wait()
     controller.restart_after_shutdown()
 

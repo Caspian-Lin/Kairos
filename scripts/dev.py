@@ -12,6 +12,10 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from kairos.config import GlobalConfig
 
 _CONFIG = Path("config/global.yaml")
 _POLL_INTERVAL = 0.1
@@ -165,17 +169,19 @@ def _start_napcat(stack: ExitStack, qq: Path) -> subprocess.Popen[bytes]:
     return _spawn(stack, ["xvfb-run", "-a", str(qq), "--no-sandbox"], cwd=qq.parent, env=napcat_env)
 
 
-def _start_kairos(stack: ExitStack, stopping: Callable[[], bool]) -> subprocess.Popen[bytes] | None:
-    from kairos.config import load_bot_profile, load_global_config
+def _start_kairos(
+    stack: ExitStack, stopping: Callable[[], bool], config: "GlobalConfig"
+) -> subprocess.Popen[bytes] | None:
+    from kairos.config import load_bot_profile
 
     if not _try_lock_file(stack, _CONFIG.with_name(".kairos.lock"), create=True):
         raise RuntimeError("Kairos is already running from this launcher")
-    config = load_global_config(_CONFIG)
     load_bot_profile(config)
     _require_postgres_socket(config.postgres.dsn)
+    forward_ws = config.onebot_ws.remote_url is not None
     host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(config.onebot_ws.host, config.onebot_ws.host)
     port = config.onebot_ws.port
-    if port == 0 or _port_is_open(host, port):
+    if not forward_ws and (port == 0 or _port_is_open(host, port)):
         raise ValueError("Choose an available, fixed onebot_ws.port for NapCat")
 
     with ExitStack() as migration_scope:
@@ -192,6 +198,8 @@ def _start_kairos(stack: ExitStack, stopping: Callable[[], bool]) -> subprocess.
         raise RuntimeError("PostgreSQL migration failed")
 
     kairos = _spawn(stack, [sys.executable, "-m", "kairos.main"])
+    if forward_ws:
+        return kairos
     deadline = time.monotonic() + 30
     while not stopping():
         if kairos.poll() is not None:
@@ -225,10 +233,20 @@ def main() -> int:
                 previous = signal.signal(signum, request_stop)
                 stack.callback(signal.signal, signum, previous)
 
-            qq = _napcat_qq() if mode != "kairos" else None
-            services: dict[str, subprocess.Popen[bytes]] = {}
+            config = None
             if mode != "napcat":
-                kairos = _start_kairos(stack, lambda: interrupted)
+                from kairos.config import load_global_config
+
+                config = load_global_config(_CONFIG)
+
+            qq = (
+                _napcat_qq()
+                if mode == "napcat" or (mode == "all" and config.onebot_ws.remote_url is None)
+                else None
+            )
+            services: dict[str, subprocess.Popen[bytes]] = {}
+            if config is not None:
+                kairos = _start_kairos(stack, lambda: interrupted, config)
                 if kairos is None:
                     return 0
                 services["Kairos"] = kairos
