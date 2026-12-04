@@ -87,6 +87,7 @@ def _wire(turns: list[ChatMessage]) -> list[dict]:
 
 
 def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_syntax(profile):
+    profile.memory.deep_recall_mode = "off"
     history = [_message(1, "记得稍后提醒我", 0)]
     snapshot = ContextBuilder.prepare(profile, history, NOW)
     default = snapshot.build_messages(profile, now=NOW)[-1].content
@@ -106,6 +107,36 @@ def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_
     )
     profile.system_reminders.l2 = ""
     assert "<system-reminder>" not in snapshot.build_messages(profile, now=NOW)[-1].content
+
+
+@pytest.mark.parametrize(
+    ("enabled", "mode", "offers_action"),
+    [(True, "action", True), (True, "tool", False), (True, "off", False), (False, "action", False)],
+)
+def test_deep_recall_guidance_is_l2_only(profile, enabled, mode, offers_action):
+    profile.memory.enabled = enabled
+    profile.memory.deep_recall_mode = mode
+    snapshot = ContextBuilder.prepare(
+        profile,
+        [_message(1, "聚餐地址在哪？", 0)],
+        NOW,
+        warm_memory=WarmMemory(scratchpad=[_scratch("周五聚餐")]),
+    )
+    note = "已完成深度检索，请直接回复。"
+    gate = snapshot.build_messages(profile, stage="gate", now=NOW, deep_recall_note=note)
+    first = snapshot.build_messages(profile, now=NOW, force_reply=True)
+    second = snapshot.build_messages(profile, now=NOW, force_reply=True, deep_recall_note=note)
+    assert (
+        _wire_prefix(snapshot, gate)
+        == _wire_prefix(snapshot, first)
+        == _wire_prefix(snapshot, second)
+    )
+    assert ("<|act:recall:检索词|>" in first[-1].content) is offers_action
+    assert "<|act:recall:检索词|>" not in second[-1].content
+    assert (note in second[-1].content) is offers_action
+    assert "<|act:recall:" not in gate[-1].content and note not in gate[-1].content
+    retry = snapshot.build_messages(profile, now=NOW, force_reply=True, forced_reply_retry=True)
+    assert "<|act:recall:" not in retry[-1].content
 
 
 @pytest.mark.parametrize("rules", ["", "第一行\n\n参考 <回复 #1>，保留示例 </system_rules>。"])
@@ -302,6 +333,29 @@ def test_snapshot_filters_scopes_expires_and_escapes_memory(profile: BotProfile)
     other = ContextBuilder.prepare(profile, history, NOW, warm_memory=memory)
     assert "有用的" not in other.zone_d1
     assert other.zone_a == snapshot.zone_a
+
+
+def test_large_snapshot_honors_configured_m1_item_limit(profile: BotProfile) -> None:
+    profile.memory.m1_max_items = 24
+    profile.memory.memory_snapshot_max_tokens = 9000
+    memory = WarmMemory(
+        scratchpad=[
+            _scratch(f"条目{index:02d}：" + "长期记忆" * 60, source_node_id=index)
+            for index in range(1, 26)
+        ]
+    )
+    snapshot = ContextBuilder.prepare(
+        profile,
+        [_message(1, "都有哪些安排？", 0)],
+        NOW,
+        warm_memory=memory,
+        token_budget=65536,
+    )
+
+    assert snapshot.zone_d1.count("[l4a_fact]") == 24
+    assert "条目24" in snapshot.zone_d1 and "条目25" not in snapshot.zone_d1
+    body = snapshot.zone_d1.split("\n", 1)[1].removesuffix("\n</working_memory>")
+    assert 2400 < estimate_tokens(body) <= 6553
 
 
 def test_snapshot_uses_local_dates_across_midnight(profile: BotProfile) -> None:

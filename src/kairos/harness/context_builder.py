@@ -121,6 +121,8 @@ class ContextSnapshot:
         enable_react: bool = False,
         tool_facts: Sequence[ToolExecutionResult] = (),
         forced_reply_retry: bool = False,
+        allow_recall_action: bool = True,
+        deep_recall_note: str | None = None,
         now: datetime | None = None,
     ) -> list[ChatMessage]:
         if stage == "gate":
@@ -129,6 +131,15 @@ class ContextSnapshot:
             configured = profile.gate.decision_prompt
         else:
             zone_a = self.zone_a
+            recall_guidance = ""
+            if profile.memory.enabled and profile.memory.deep_recall_mode == "action":
+                if deep_recall_note is not None:
+                    recall_guidance = deep_recall_note
+                elif allow_recall_action and not forced_reply_retry:
+                    recall_guidance = (
+                        "如果 <working_memory> 缺少回答所需的旧事或细节，可单独输出 "
+                        "<|act:recall:检索词|>，使用简短关键词。深度检索结果会在下一轮提供，再回复。"
+                    )
             tail = _main_tail(
                 profile,
                 now,
@@ -137,6 +148,7 @@ class ContextSnapshot:
                 enable_react,
                 tool_facts,
                 forced_reply_retry,
+                recall_guidance,
                 self.media_context,
                 self.tail_budget,
             )
@@ -701,6 +713,7 @@ def _main_tail(
     enable_react: bool,
     tool_facts: Sequence[ToolExecutionResult],
     forced_reply_retry: bool,
+    recall_guidance: str,
     media_context: str,
     token_budget: int | None,
 ) -> str:
@@ -718,6 +731,8 @@ def _main_tail(
             lines.append("上一次没有可发送内容。请直接回答最近的明确提问。")
     else:
         lines.append(f"如需沉默，只输出 {SILENT_ACTION}。")
+    if recall_guidance:
+        lines.append(recall_guidance)
     if profile.gate.pass_reason_to_main and gate_decision and gate_decision.reason:
         lines.append(f"L1-b gate_reason：{escape(gate_decision.reason[:120], quote=False)}")
     if enable_react:

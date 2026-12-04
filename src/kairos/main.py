@@ -34,6 +34,7 @@ from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_
 from kairos.llm.router import LLMRouter
 from kairos.memory import pg_store
 from kairos.memory.async_worker import AsyncMemoryWorker
+from kairos.memory.embedding import build_embedding_client
 from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import PgMemoryProvider
 from kairos.models import (
@@ -47,6 +48,7 @@ from kairos.models import (
 )
 from kairos.protocols import (
     ActivityPlugin,
+    EmbeddingClient,
     InspirationStore,
     LLMClient,
     MemoryProvider,
@@ -172,8 +174,9 @@ class MultiBotManager:
         self._context_idle.set()
         self._context_operations = 0
         self._closing = False
+        self._embedding_clients: dict[str, EmbeddingClient] = {}
         self.runtimes, self.memory_worker = self._build_runtimes(
-            profiles, bot_llm_clients or {}, slow_llm_clients or {}
+            profiles, bot_llm_clients or {}, slow_llm_clients or {}, self._embedding_clients
         )
 
     def _build_runtimes(
@@ -181,6 +184,7 @@ class MultiBotManager:
         profiles: Sequence[BotProfile],
         bot_llm_clients: Mapping[str, LLMClient],
         slow_llm_clients: Mapping[str, LLMClient],
+        embedding_clients: dict[str, EmbeddingClient],
     ) -> tuple[dict[int, BotRuntime], AsyncMemoryWorker | None]:
         if not 1 <= len(profiles) <= 3:
             raise ValueError("Kairos requires between 1 and 3 active bot profiles.")
@@ -196,6 +200,11 @@ class MultiBotManager:
         workers = {
             bot_id: slow_llm_clients.get(bot_id, client) for bot_id, client in clients.items()
         }
+        for profile in profiles:
+            if profile.memory.enabled and profile.memory.embedding.enabled:
+                client = build_embedding_client(profile.memory.embedding)
+                if client is not None:
+                    embedding_clients[profile.bot_id] = client
         providers = {
             profile.bot_id: PgMemoryProvider(
                 self._memory_store,
@@ -205,6 +214,7 @@ class MultiBotManager:
                 max_persisted_summaries=profile.compaction.max_persisted_summaries,
                 adaptive_store=self._adaptive_store,
                 memory_config=profile.memory,
+                embedding_client=embedding_clients.get(profile.bot_id),
             )
             for profile in profiles
             if profile.memory.enabled
@@ -222,6 +232,7 @@ class MultiBotManager:
                 inspiration_store=self._inspiration_store,
                 adaptive_store=self._adaptive_store,
                 adaptive_providers=providers,
+                embedding_clients=embedding_clients,
                 trace_store=self.trace_store,
             )
         for profile in profiles:
@@ -328,13 +339,21 @@ class MultiBotManager:
                     for key in profile.model_slots().values()
                 ):
                     raise ValueError("Unknown model slot in Bot profile")
-            replacement = self._build_runtimes(checked, bot_llm_clients, slow_llm_clients or {})
-            previous = self.runtimes, self.memory_worker
+            embedding_clients: dict[str, EmbeddingClient] = {}
+            try:
+                replacement = self._build_runtimes(
+                    checked, bot_llm_clients, slow_llm_clients or {}, embedding_clients
+                )
+            except BaseException:
+                await self._stop_runtimes({}, None, embedding_clients)
+                raise
+            previous = self.runtimes, self.memory_worker, self._embedding_clients
             self._available.clear()
 
             async def replace() -> None:
                 await self._context_idle.wait()
                 self.runtimes, self.memory_worker = replacement
+                self._embedding_clients = embedding_clients
                 await self._stop_runtimes(*previous)
                 activated = {
                     self_id
@@ -379,16 +398,26 @@ class MultiBotManager:
         async with self._reload_lock:
             self._closing = True
             await self._context_idle.wait()
-            await self._stop_runtimes(self.runtimes, self.memory_worker)
+            embedding_clients, self._embedding_clients = self._embedding_clients, {}
+            await self._stop_runtimes(self.runtimes, self.memory_worker, embedding_clients)
 
     @staticmethod
     async def _stop_runtimes(
-        runtimes: Mapping[int, BotRuntime], worker: AsyncMemoryWorker | None
+        runtimes: Mapping[int, BotRuntime],
+        worker: AsyncMemoryWorker | None,
+        embedding_clients: Mapping[str, EmbeddingClient],
     ) -> None:
         async with AsyncExitStack() as resources:
+            for client in embedding_clients.values():
+                resources.push_async_callback(client.aclose)
             if worker is not None:
                 resources.push_async_callback(worker.shutdown)
-            await asyncio.gather(*(runtime.shutdown() for runtime in runtimes.values()))
+            results = await asyncio.gather(
+                *(runtime.shutdown() for runtime in runtimes.values()), return_exceptions=True
+            )
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
 
 
 def _exec_current_process() -> None:
