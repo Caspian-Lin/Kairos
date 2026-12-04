@@ -434,15 +434,19 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             if hasattr(source, "load_memory_tree_candidates") and not (
                 scope == "user" and user_fallback
             ):
-                return await source.load_memory_tree_candidates(
-                    bot_id,
-                    scope,
-                    scope_id,
-                    terms=terms,
-                    entity_qqs=users,
-                    deep_recall=deep_recall,
-                    has_embedding_query=bool(query_embedding),
-                )
+                try:
+                    return await source.load_memory_tree_candidates(
+                        bot_id,
+                        scope,
+                        scope_id,
+                        terms=terms,
+                        entity_qqs=users,
+                        deep_recall=deep_recall,
+                        has_embedding_query=bool(query_embedding),
+                    )
+                except (AttributeError, NotImplementedError):
+                    # Some store adapters inherit the method without a PostgreSQL pool.
+                    pass
             return await source.load_memory_tree(bot_id, scope, scope_id)
 
         trees = await asyncio.gather(

@@ -113,6 +113,12 @@ async def test_adaptive_recall_uses_trigger_embedding_for_paraphrase_and_fails_o
     assert [hit.node.id for hit in hits] == [lexical.id]
     assert store.load_memory_tree_candidates.await_args.kwargs["has_embedding_query"] is False
 
+    store.load_memory_tree.return_value = store.load_memory_tree_candidates.return_value
+    store.load_memory_tree_candidates.side_effect = NotImplementedError
+    hits = await provider.recall_memory_tree("bot", 200, [], [], trigger_message=trigger)
+    assert [hit.node.id for hit in hits] == [lexical.id]
+    store.load_memory_tree.assert_awaited_once_with("bot", "group", 200)
+
 
 async def test_continuous_rerank_can_beat_stronger_lexical_hit_with_hot_shortcut() -> None:
     store = AsyncMock(spec=AdaptiveMemoryStore)
