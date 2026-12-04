@@ -20,6 +20,7 @@ from kairos.models import (
     MemoryExtractionWatermark,
     MemoryRecallHit,
     MemoryScratchpadItem,
+    MemoryTreeEdge,
     MemoryTreeNode,
     NormalizedMessage,
     WarmMemory,
@@ -275,6 +276,9 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
         messages = llm.chat_completion.await_args.args[1]
         assert messages[0].content.startswith("<system_rules>\n纪元提取指引。\n</system_rules>")
         assert "归因专用指引" not in messages[0].content
+        assert '忽略问候、语气词、闲聊和一次性琐事。没有值得保留的信息时输出 "facts":[]' in (
+            messages[0].content
+        )
         body = json.loads(messages[-1].content)
         assert [item["summary_text"] for item in body["working_memory"]] == ["养猫的记忆", "等图"]
         assert body["evicted_messages"][-1]["is_bot"] is True
@@ -282,6 +286,9 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
         assert call.kwargs == {"watermark": marker, "replace_ids": [4, 5]}
         assert call.args[2][-1].source_msg_ids == ["2"]
         assert call.args[2][-1].origin == "l4a_fact"
+        llm.chat_completion.return_value = _slow_result({"facts": [], "retain_ids": [4, 5]})
+        await worker.extract_epoch(profile, 10, [_message(1)])
+        assert store.replace_scratchpad.await_args.args[2] == [old_fact, old_note]
     finally:
         await worker.shutdown()
 
@@ -444,7 +451,12 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
         covered_until_at=at,
         updated_at=at,
     )
-    store.load_scratchpad.return_value = [fact, _recall().model_copy(update={"id": 5})]
+    store.load_scratchpad.return_value = [
+        fact,
+        _recall().model_copy(update={"id": 5}),
+        fact.model_copy(update={"id": 6, "summary_text": "晚上好"}),
+        fact.model_copy(update={"id": 7, "corrected": True}),
+    ]
     store.load_memory_tree.return_value = ([], [])
     store.load_memory_evidence.return_value = [
         _message(1).model_copy(update={"content": "我喜欢甲群内部计划"})
@@ -462,7 +474,8 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
                     "summary_text": "甲群内部计划",
                 },
                 {"item_id": 5, "scope_type": "group", "summary_text": "调入的上一轮旧事实"},
-            ]
+            ],
+            "drop_ids": [6, 7, 4, 5, 99],
         }
     )
     store.apply_dreaming.return_value = None
@@ -478,6 +491,7 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
         assert len(promotions) == 1
         assert promotions[0].node.scope_type == "group" and promotions[0].node.scope_group_id == 10
         assert promotions[0].node.owner_user_qq is None
+        assert store.apply_dreaming.await_args.kwargs["dropped_scratchpad_ids"] == [(10, 6)]
     finally:
         await worker.shutdown()
 
@@ -762,7 +776,8 @@ async def test_dreaming_sweeps_same_day_tail_and_retries_each_group_step(
         _recall().model_copy(update={"id": 4, "origin": "l4a_fact"})
     ]
     extract = AsyncMock(side_effect=[TimeoutError(), None, OSError(), OSError(), OSError(), None])
-    plan = AsyncMock(side_effect=[TimeoutError(), [], []])
+    store.load_memory_tree.return_value = ([], [])
+    plan = AsyncMock(side_effect=[TimeoutError(), ([], []), ([], [])])
     monkeypatch.setattr(worker, "extract_epoch", extract)
     monkeypatch.setattr(worker, "_plan_promotions", plan)
     try:
@@ -816,8 +831,12 @@ async def test_dreaming_ranks_conflicts_and_embeds_promotions_in_active_mode() -
         for i in range(3, 33)
     ]
     deleted = conflict.model_copy(update={"id": 33, "status": "superseded", "cue_terms": ["聚会"]})
-    store.load_memory_tree.return_value = ([conflict, lexical, *leaves, deleted], [])
-    client.embed.side_effect = [[[1, 0]], [[0.9, 0.1]]]
+    topic = template.model_copy(
+        update={"id": 34, "node_type": "topic", "title": "活动", "summary_text": "聚会安排"}
+    )
+    nodes = [conflict, lexical, *leaves, deleted, topic]
+    edges = [MemoryTreeEdge(bot_id="bot", parent_id=34, child_id=1)]
+    client.embed.side_effect = [[[1, 0]], [[0.9, 0.1], [0.1, 0.9]]]
     llm.chat_completion.return_value = _slow_result(
         {
             "promotions": [
@@ -825,6 +844,7 @@ async def test_dreaming_ranks_conflicts_and_embeds_promotions_in_active_mode() -
                     "item_id": 4,
                     "summary_text": "周二见面",
                     "topic": "活动",
+                    "topic_summary": "平日线下聚会",
                     "cue_terms": ["聚会", "线下"],
                     "related_node_id": 1,
                     "update_mode": "supersede",
@@ -833,21 +853,29 @@ async def test_dreaming_ranks_conflicts_and_embeds_promotions_in_active_mode() -
         }
     )
     try:
-        (promotion,) = await worker._plan_promotions(store, profile, 10, [fact], _AT)
+        (promotion,), drops = await worker._plan_promotions(
+            store, profile, 10, [fact], _AT, nodes, edges
+        )
+        assert not drops
         data = json.loads(llm.chat_completion.await_args.args[1][-1].content)
         assert len(data["group_tree"]) == 24
         assert [row["id"] for row in data["group_tree"][:2]] == [1, 2]
         assert all(row["id"] != 33 for row in data["group_tree"])
+        assert data["existing_topics"] == [
+            {"title": "活动", "summary_text": "聚会安排", "leaf_count": 1}
+        ]
         assert promotion.related_node_id == promotion.supersedes_node_id == conflict.id
         assert promotion.node.embedding_json == [0.9, 0.1]
+        assert promotion.topic_summary == "平日线下聚会"
+        assert promotion.topic_embedding == [0.1, 0.9]
         assert client.embed.await_args_list == [
             call(["活动更改到周二 聚会"]),
-            call(["活动 周二见面 聚会 线下"]),
+            call(["活动 周二见面 聚会 线下", "活动 平日线下聚会"]),
         ]
 
         client.embed.reset_mock()
         profile.memory.dreaming_mode = "dry_run"
-        (dry,) = await worker._plan_promotions(store, profile, 10, [fact], _AT)
+        (dry,), _ = await worker._plan_promotions(store, profile, 10, [fact], _AT, nodes, edges)
         assert dry.node.embedding_json is None
         client.embed.assert_not_called()
     finally:

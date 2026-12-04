@@ -3,9 +3,9 @@
 import asyncio
 import json
 import re
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from math import isfinite
@@ -19,7 +19,14 @@ from kairos.config import BotProfile, MemoryConfig
 from kairos.harness.compactor import clip_to_tokens
 from kairos.harness.prompt_sections import format_system_rules
 from kairos.memory.embedding import cosine_similarity
-from kairos.memory.pg_store import MemoryPromotion, PgStore
+from kairos.memory.pg_store import (
+    COMPACT_BATCH_MIN,
+    MAX_ACTIVE_LEAVES_PER_TOPIC,
+    MIN_RETAINED_LEAVES_PER_TOPIC,
+    MemoryPromotion,
+    PgStore,
+    TopicCompaction,
+)
 from kairos.memory.provider import (
     _keywords,
     current_speaker_names,
@@ -38,6 +45,7 @@ from kairos.models import (
     MemoryAttributionVerdict,
     MemoryNote,
     MemoryScratchpadItem,
+    MemoryTreeEdge,
     MemoryTreeNode,
     NormalizedMessage,
     UserImpression,
@@ -924,7 +932,9 @@ class AsyncMemoryWorker:
                         profile,
                         f"{group_id}:l4a",
                         "根据离开当前纪元的消息与完整 M1 工作台更新事实。"
-                        "仅从提供的消息提取事实。"
+                        "仅从提供的消息提取持久且有用的信息：长期事实或规则、明确的承诺或计划、"
+                        "稳定的个人偏好或习惯，或对已有记忆的明确纠正。"
+                        '忽略问候、语气词、闲聊和一次性琐事。没有值得保留的信息时输出 "facts":[]。'
                         f"retain_ids 和 facts 各最多 {max_items} 条。每条事实给出 4–10 个检索词，"
                         "涵盖事实原词、同义词、上位类别与口语别称，例如桌游、聚会活动、跑团。仅输出 JSON，"
                         '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
@@ -1398,6 +1408,8 @@ class AsyncMemoryWorker:
                     )
                     groups.update(contexts or {})
                     promotions: list[MemoryPromotion] = []
+                    dropped_ids: list[tuple[int, int]] = []
+                    compactions: list[TopicCompaction] = []
                     changes: list[dict[str, Any]] = []
                 with event.step("dreaming_plan", groups=len(groups)):
                     for group_id in sorted(groups):
@@ -1443,22 +1455,35 @@ class AsyncMemoryWorker:
                                         "count": recalled,
                                     }
                                 )
-                            if eligible:
-                                promotions.extend(
-                                    await _retry_dreaming_step(
-                                        profile.bot_id,
+                            nodes, edges = await store.load_memory_tree(
+                                profile.bot_id, "group", group_id
+                            )
+                            group_promotions, drops = (
+                                await _retry_dreaming_step(
+                                    profile.bot_id,
+                                    group_id,
+                                    "plan_promotions",
+                                    partial(
+                                        self._plan_promotions,
+                                        store,
+                                        profile,
                                         group_id,
-                                        "plan_promotions",
-                                        partial(
-                                            self._plan_promotions,
-                                            store,
-                                            profile,
-                                            group_id,
-                                            eligible,
-                                            now,
-                                        ),
-                                    )
+                                        eligible,
+                                        now,
+                                        nodes,
+                                        edges,
+                                    ),
                                 )
+                                if eligible
+                                else ([], [])
+                            )
+                            promotions.extend(group_promotions)
+                            dropped_ids.extend((group_id, item_id) for item_id in drops)
+                            compactions.extend(
+                                await self._plan_topic_compactions(
+                                    profile, group_id, nodes, edges, group_promotions
+                                )
+                            )
                         except Exception as exc:  # noqa: BLE001 - Continue with other groups.
                             _log.warning(
                                 "memory_dreaming_group_failed",
@@ -1466,21 +1491,34 @@ class AsyncMemoryWorker:
                                 group_id=group_id,
                                 error_type=type(exc).__name__,
                             )
-                with event.step("dreaming_commit", proposals=len(promotions), mode=mode):
-                    record = await store.apply_dreaming(
-                        DreamingAuditRecord(
-                            bot_id=profile.bot_id,
-                            local_date=day,
-                            mode=mode,
-                            created_at=now,
-                            changes=changes,
-                        ),
-                        promotions,
+                    root_impressions = await self._plan_user_root_impressions(
+                        store, profile, promotions
                     )
+                with event.step("dreaming_commit", proposals=len(promotions), mode=mode):
+                    draft = DreamingAuditRecord(
+                        bot_id=profile.bot_id,
+                        local_date=day,
+                        mode=mode,
+                        created_at=now,
+                        changes=changes,
+                    )
+                    if dropped_ids or compactions or root_impressions:
+                        record = await store.apply_dreaming(
+                            draft,
+                            promotions,
+                            dropped_scratchpad_ids=dropped_ids,
+                            topic_compactions=compactions,
+                            user_root_impressions=root_impressions,
+                        )
+                    else:
+                        record = await store.apply_dreaming(draft, promotions)
                     if record is not None and mode == "active":
                         for change in record.changes:
                             if (node_id := _integer(change.get("superseded_node_id"))) is not None:
                                 self._cache.forget_memory_source(profile.bot_id, node_id)
+                            if change.get("action") == "compact_topic":
+                                for node_id in change["compacted_leaf_ids"]:
+                                    self._cache.forget_memory_source(profile.bot_id, node_id)
                         await store.prune_expired_scratchpad(profile.bot_id)
                     return record
 
@@ -1491,8 +1529,9 @@ class AsyncMemoryWorker:
         group_id: int,
         eligible: Sequence[MemoryScratchpadItem],
         now: datetime,
-    ) -> list[MemoryPromotion]:
-        nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+        nodes: Sequence[MemoryTreeNode],
+        edges: Sequence[MemoryTreeEdge],
+    ) -> tuple[list[MemoryPromotion], list[int]]:
         leaves = [
             node
             for node in nodes
@@ -1520,6 +1559,24 @@ class AsyncMemoryWorker:
             }
             for node in conflicts
         ]
+        active_leaf_ids = {leaf.id for leaf in leaves}
+        leaf_counts: dict[int, set[int]] = defaultdict(set)
+        for edge in edges:
+            if edge.edge_kind == "hierarchy" and edge.child_id in active_leaf_ids:
+                leaf_counts[edge.parent_id].add(edge.child_id)
+        topics = [
+            node
+            for node in nodes
+            if node.id is not None and node.node_type == "topic" and node.status == "active"
+        ]
+        existing_topics = [
+            {
+                "title": node.title,
+                "summary_text": node.summary_text[:120],
+                "leaf_count": len(leaf_counts[node.id or 0]),
+            }
+            for node in topics
+        ]
         result = await self._worker_json(
             profile,
             f"{group_id}:l4d",
@@ -1528,18 +1585,27 @@ class AsyncMemoryWorker:
             "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
             "每条事实给出 4–10 个检索词，涵盖同义词、活动或物品类别与口语别称。"
             "同一事实的补充信息用 merge。若新事实取代旧事实，使用 supersede 并指定旧节点 ID。"
+            "归入已有主题的事实必须沿用 existing_topics 中完全相同的主题标题。"
+            "可用 topic_summary 写一句概括该主题的整体印象，融合已有概括与本轮事实。"
+            "将短暂、低价值或重复的条目 ID 放入 drop_ids，保留明确纠正已有记忆的条目用于处理。"
             '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
             '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
-            '"cue_terms":["关键词"],"related_node_id":null,"update_mode":"merge"}]}。',
-            {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            '"topic_summary":"主题概括","cue_terms":["关键词"],"related_node_id":null,'
+            '"update_mode":"merge"}],"drop_ids":[13]}。',
+            {
+                "facts": [item.model_dump(mode="json") for item in eligible],
+                "group_tree": directory,
+                "existing_topics": existing_topics,
+            },
             system_rules=profile.system_rules.l4d,
             model_key=profile.dreaming_model_key,
-            max_tokens=max(1600, len(eligible) * 160),
+            max_tokens=max(1600, len(eligible) * 240),
         )
         if result is None:
-            return []
+            return [], []
         items = {item.id: item for item in eligible}
         known_nodes = {entry["id"] for entry in directory}
+        known_titles = {topic.title.strip().casefold(): topic.title for topic in topics}
         promotions = []
         handled = set()
         for row in _rows(result.get("promotions"), len(eligible)):
@@ -1551,7 +1617,10 @@ class AsyncMemoryWorker:
             if not text:
                 continue
             handled.add(item_id)
-            topic = _bounded_text(row.get("topic"), 36) or "群聊事实"
+            requested_title = row["topic"].strip() if isinstance(row.get("topic"), str) else ""
+            topic = (
+                known_titles.get(requested_title.casefold()) or requested_title[:36] or "群聊事实"
+            )
             cue_terms = _strings(row.get("cue_terms"), 12, 32) or item.cue_terms[:12]
             related = _integer(row.get("related_node_id"))
             supersedes: int | None
@@ -1611,15 +1680,204 @@ class AsyncMemoryWorker:
                 created_at=now,
                 updated_at=now,
             )
-            promotions.append(MemoryPromotion(item_id, group_id, node, topic, related, supersedes))
+            promotions.append(
+                MemoryPromotion(
+                    item_id,
+                    group_id,
+                    node,
+                    topic,
+                    related,
+                    supersedes,
+                    topic_summary=_bounded_text(row.get("topic_summary"), 180),
+                )
+            )
         vectors = await request_embeddings(
             client,
-            [f"{p.topic} {p.node.summary_text} {' '.join(p.node.cue_terms)}" for p in promotions],
+            [f"{p.topic} {p.node.summary_text} {' '.join(p.node.cue_terms)}" for p in promotions]
+            + [f"{p.topic} {p.topic_summary}" for p in promotions if p.topic_summary],
         )
         if vectors is not None:
-            for promotion, vector in zip(promotions, vectors, strict=True):
-                promotion.node.embedding_json = vector
-        return promotions
+            topic_vectors = iter(vectors[len(promotions) :])
+            for index, promotion in enumerate(promotions):
+                promotion.node.embedding_json = vectors[index]
+                if promotion.topic_summary:
+                    promotions[index] = replace(promotion, topic_embedding=next(topic_vectors))
+        dropped = [
+            item_id
+            for item_id in _integer_list(result.get("drop_ids"), len(eligible))
+            if (item := items.get(item_id)) is not None
+            and not item.corrected
+            and item_id not in handled
+        ]
+        return promotions, dropped
+
+    async def _plan_topic_compactions(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        nodes: Sequence[MemoryTreeNode],
+        edges: Sequence[MemoryTreeEdge],
+        promotions: Sequence[MemoryPromotion],
+    ) -> list[TopicCompaction]:
+        parents: dict[int, set[int]] = defaultdict(set)
+        shortcuts = set()
+        for edge in edges:
+            if edge.edge_kind == "hierarchy":
+                parents[edge.child_id].add(edge.parent_id)
+            else:
+                shortcuts.add(edge.child_id)
+        children: dict[int, list[MemoryTreeNode]] = defaultdict(list)
+        for leaf in nodes:
+            if leaf.node_type == "leaf" and leaf.status == "active" and leaf.id not in shortcuts:
+                for parent in parents.get(leaf.id or 0, ()):
+                    children[parent].append(leaf)
+        touched = {
+            node_id
+            for p in promotions
+            for node_id in (p.related_node_id, p.supersedes_node_id)
+            if node_id is not None and p.node.scope_type == "group"
+        }
+        promoted_texts = {p.node.summary_text for p in promotions if p.node.scope_type == "group"}
+        promoted_summaries = {
+            p.topic: p.topic_summary
+            for p in promotions
+            if p.node.scope_type == "group" and p.topic_summary
+        }
+        plans = []
+        for topic in nodes:
+            if topic.id is None or topic.node_type != "topic" or topic.status != "active":
+                continue
+            leaves = children[topic.id]
+            if len(leaves) <= MAX_ACTIVE_LEAVES_PER_TOPIC:
+                continue
+            ranked = sorted(
+                leaves,
+                key=lambda leaf: (
+                    leaf.utility_score,
+                    leaf.last_used_at or leaf.created_at,
+                    leaf.id or 0,
+                ),
+                reverse=True,
+            )
+            overflow = [
+                leaf
+                for leaf in reversed(ranked[MIN_RETAINED_LEAVES_PER_TOPIC:])
+                if leaf.id is not None
+                and parents[leaf.id] == {topic.id}
+                and leaf.id not in touched
+                and leaf.summary_text not in promoted_texts
+            ]
+            if len(overflow) < COMPACT_BATCH_MIN:
+                continue
+            try:
+                result = await _retry_dreaming_step(
+                    profile.bot_id,
+                    group_id,
+                    "compact_topic",
+                    partial(
+                        self._worker_json,
+                        profile,
+                        f"{group_id}:l4d:compact:{topic.id}",
+                        "将较旧的同主题记忆合并成一条简明的历史概要，保留关键事件和仍有用的决定，"
+                        "区分旧信息与当前安排，不添加新事实。topic_summary 写一句主题整体印象，"
+                        "可结合原有的主题概括。仅输出 "
+                        '{"summary_text":"历史概要","cue_terms":["关键词"],"topic_summary":"主题概括"}。',
+                        {
+                            "topic": topic.title,
+                            "topic_summary": promoted_summaries.get(
+                                topic.title, topic.summary_text
+                            ),
+                            "leaves": [leaf.summary_text for leaf in overflow],
+                        },
+                        system_rules=profile.system_rules.l4d,
+                        model_key=profile.dreaming_model_key,
+                        max_tokens=600,
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - Leave this topic intact and continue.
+                _log.warning(
+                    "memory_dreaming_compaction_failed",
+                    bot_id=profile.bot_id,
+                    group_id=group_id,
+                    topic_id=topic.id,
+                    error_type=type(exc).__name__,
+                )
+                continue
+            result = result or {}
+            summary = _bounded_text(result.get("summary_text"), 240)
+            if not summary:
+                continue
+            cue_terms = _strings(result.get("cue_terms"), 12, 32)
+            topic_summary = _bounded_text(result.get("topic_summary"), 180)
+            vectors = await request_embeddings(
+                self._embedding_clients.get(profile.bot_id)
+                if profile.memory.dreaming_mode == "active"
+                else None,
+                [f"{topic.title} {summary} {' '.join(cue_terms)}"]
+                + ([f"{topic.title} {topic_summary}"] if topic_summary else []),
+            )
+            plans.append(
+                TopicCompaction(
+                    group_id=group_id,
+                    topic_id=topic.id,
+                    leaves=overflow,
+                    summary_text=summary,
+                    cue_terms=cue_terms,
+                    embedding=vectors[0] if vectors else None,
+                    topic_summary=topic_summary,
+                    topic_embedding=vectors[1] if vectors and topic_summary else None,
+                )
+            )
+        return plans
+
+    async def _plan_user_root_impressions(
+        self, store: PgStore, profile: BotProfile, promotions: Sequence[MemoryPromotion]
+    ) -> dict[int, str]:
+        by_owner: dict[int, list[MemoryPromotion]] = defaultdict(list)
+        for promotion in promotions:
+            if promotion.node.scope_type == "user" and promotion.node.owner_user_qq is not None:
+                by_owner[promotion.node.owner_user_qq].append(promotion)
+        impressions = {}
+        for qq, updates in by_owner.items():
+            replaced = {p.supersedes_node_id for p in updates if p.supersedes_node_id is not None}
+            summaries = [p.node.summary_text for p in updates]
+            result = None
+            try:
+                nodes, _ = await store.load_memory_tree(profile.bot_id, "user", qq)
+                summaries.extend(
+                    node.summary_text
+                    for node in sorted(nodes, key=lambda node: node.updated_at, reverse=True)
+                    if node.bot_id == profile.bot_id
+                    and node.scope_type == "user"
+                    and node.owner_user_qq == qq
+                    and node.node_type == "leaf"
+                    and node.status in {"active", "hot_shortcut"}
+                    and node.id not in replaced
+                )
+                summaries = list(dict.fromkeys(text.strip() for text in summaries if text.strip()))
+                result = await self._worker_json(
+                    profile,
+                    f"user:{qq}:l4d:impression",
+                    "仅根据这些已经确认的个人偏好，写一到两句自然的整体印象，最多 180 字。"
+                    "不要添加推测、姓名、群名、群内事件或其他个人信息。"
+                    '仅输出 {"summary_text":"整体印象"}。',
+                    {"user_leaves": summaries},
+                    system_rules=profile.system_rules.l4d,
+                    model_key=profile.dreaming_model_key,
+                    max_tokens=400,
+                )
+            except Exception as exc:  # noqa: BLE001 - Use the available personal evidence.
+                _log.warning(
+                    "memory_dreaming_user_impression_failed",
+                    bot_id=profile.bot_id,
+                    owner_user_qq=qq,
+                    error_type=type(exc).__name__,
+                )
+            text = _bounded_text((result or {}).get("summary_text"), 180)
+            if not text:
+                text = "；".join(summaries)[:179].rstrip("；。 ") + "。"
+            impressions[qq] = text
+        return impressions
 
     async def shutdown(self) -> None:
         self._closed = True

@@ -22,7 +22,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from kairos.config import BotProfile, MemoryConfig, PostgresConfig
-from kairos.memory.pg_store import MemoryPromotion, PgStore
+from kairos.memory.async_worker import AsyncMemoryWorker
+from kairos.memory.pg_store import MAX_ACTIVE_LEAVES_PER_TOPIC, MemoryPromotion, PgStore
 from kairos.memory.provider import PgMemoryProvider, memory_path_costs
 from kairos.models import (
     AuditRecord,
@@ -31,6 +32,7 @@ from kairos.models import (
     EmojiCatalogEntry,
     InspirationItem,
     InspirationStatus,
+    LLMResult,
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
     MemoryNote,
@@ -40,6 +42,7 @@ from kairos.models import (
     NormalizedMessage,
     UserImpression,
 )
+from kairos.protocols import EmbeddingClient, LLMClient
 from kairos.runtime.group_session import GroupSession
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -518,6 +521,339 @@ async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
         "dry_run",
         "active",
     }
+
+
+@pytest.mark.pg
+async def test_dreaming_drop_low_salience_is_scoped_and_previewable(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    fact = MemoryScratchpadItem(
+        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="晚上好"
+    )
+    config = runtime_config(MemoryConfig)
+    (item,) = await store.append_scratchpad(bot_id, 200, [fact], config)
+    assert item.id is not None
+    record = DreamingAuditRecord(
+        bot_id=bot_id, local_date=now.date(), mode="dry_run", created_at=now
+    )
+    drops = [(201, item.id), (200, item.id), (200, item.id)]
+    change = {"action": "drop_low_salience", "scratchpad_id": item.id, "group_id": 200}
+    preview = await store.apply_dreaming(record, [], dropped_scratchpad_ids=drops)
+    assert preview is not None and preview.changes == [change]
+    assert await store.load_scratchpad(bot_id, 200) == [item]
+    applied = await store.apply_dreaming(
+        record.model_copy(update={"mode": "active"}), [], dropped_scratchpad_ids=drops
+    )
+    assert applied is not None and applied.changes == [change]
+    (dropped,) = await store.load_scratchpad(bot_id, 200)
+    assert dropped.consolidated_at == now
+    assert await store.load_memory_tree(bot_id, "group", 200) == ([], [])
+    assert await store.list_live_memory_groups(bot_id, []) == []
+
+
+@pytest.mark.pg
+async def test_dreaming_promotes_into_existing_topic_and_recalls_its_summary(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    root_id, leaf = await _leaf(store, bot_id, "测试节点")
+    topic = await store.save_memory_node(
+        leaf.model_copy(update={"id": None, "node_type": "topic", "title": "Screenings"})
+    )
+    assert topic.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=root_id, child_id=topic.id)
+    )
+    config = runtime_config(MemoryConfig)
+    text = "Projector needs an HDMI adapter"
+    (item,) = await store.append_scratchpad(
+        bot_id,
+        200,
+        [
+            MemoryScratchpadItem(
+                bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text=text
+            )
+        ],
+        config,
+    )
+    assert item.id is not None
+    record = DreamingAuditRecord(
+        bot_id=bot_id, local_date=now.date(), mode="active", created_at=now
+    )
+    summary = "Community cinema is arranged as a monthly rotation."
+    promotion = MemoryPromotion(
+        item.id,
+        200,
+        leaf.model_copy(update={"id": None, "title": "Equipment", "summary_text": text}),
+        topic.title,
+        topic_summary=summary,
+        topic_embedding=[1.0, 0.0],
+    )
+    await store.apply_dreaming(record, [promotion])
+    nodes, edges = await store.load_memory_tree(bot_id, "group", 200)
+    (updated_topic,) = [node for node in nodes if node.node_type == "topic"]
+    assert updated_topic.id == topic.id
+    assert updated_topic.summary_text == summary and updated_topic.embedding_json == [1.0, 0.0]
+    assert any(edge.parent_id == topic.id for edge in edges)
+    filtered, _ = await store.load_memory_tree_candidates(
+        bot_id, "group", 200, terms=["rotation"], max_leaves=1
+    )
+    assert {node.id for node in filtered} == {root_id, topic.id}
+    dense, _ = await store.load_memory_tree_candidates(
+        bot_id, "group", 200, has_embedding_query=True, max_leaves=1
+    )
+    assert {node.id for node in dense} == {root_id, topic.id}
+    provider = PgMemoryProvider(None, None, adaptive_store=store, memory_config=config)
+    (macro,) = await provider.recall_memory_tree(bot_id, 200, [], [], query="monthly rotation")
+    assert macro.node == updated_topic
+    (detail,) = await provider.recall_memory_tree(bot_id, 200, [], [], query="HDMI")
+    assert detail.node.summary_text == text
+    await store.save_memory_attributions(
+        [
+            MemoryAttributionRecord(
+                bot_id=bot_id,
+                group_id=200,
+                source_node_id=topic.id,
+                reply_msg_id="reply",
+                reply_text="电影院",
+            )
+        ]
+    )
+    assert await store.load_memory_attributions(bot_id, source_node_id=topic.id) == []
+
+
+@pytest.mark.pg
+async def test_dreaming_compacts_overfull_topic_and_keeps_shortcuts_and_provenance(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    profile = _dreaming_profile(bot_id)
+    root_id, seed = await _leaf(store, bot_id, "起点", created_at=now)
+    topic = await store.save_memory_node(
+        seed.model_copy(update={"id": None, "node_type": "topic", "title": "放映会"})
+    )
+    assert topic.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=root_id, child_id=topic.id)
+    )
+    hot = await store.save_memory_node(
+        seed.model_copy(update={"id": None, "status": "hot_shortcut"})
+    )
+    assert hot.id is not None
+    await store.save_memory_edge(MemoryTreeEdge(bot_id=bot_id, parent_id=topic.id, child_id=hot.id))
+    await store.save_memory_edge(
+        MemoryTreeEdge(
+            bot_id=bot_id, parent_id=root_id, child_id=hot.id, edge_cost=0.8, edge_kind="shortcut"
+        )
+    )
+    for i in range(3):
+        await store.save_memory_attributions(
+            [
+                MemoryAttributionRecord(
+                    bot_id=bot_id,
+                    group_id=200,
+                    source_node_id=hot.id,
+                    reply_msg_id=f"positive-{i}",
+                    reply_text="常用线索",
+                    created_at=now - timedelta(seconds=120),
+                )
+            ],
+        )
+    for attribution in await store.load_ready_attributions(bot_id, now, [200]):
+        assert attribution.id is not None
+        await store.decide_memory_attribution(
+            bot_id, attribution.id, MemoryAttributionVerdict.USED_POSITIVE, "常用"
+        )
+    leaves = []
+    for i in range(MAX_ACTIVE_LEAVES_PER_TOPIC + 2):
+        source_ids = [f"evidence-{i}-{j}" for j in range(8)]
+        for msg_id in source_ids:
+            await store.save_message(_message(msg_id, bot_id=bot_id, created_at=now))
+        node = await store.save_memory_node(
+            seed.model_copy(
+                update={
+                    "id": None,
+                    "created_at": now + timedelta(seconds=i - 30),
+                    "summary_text": f"第 {i} 次活动",
+                    "source_msg_ids": source_ids,
+                    "entity_qqs": [300, 301] if i % 2 else [300],
+                    "cue_terms": ["场次", f"活动 {i}"],
+                    "utility_score": 4.0 if i == 0 else 0.0,
+                }
+            )
+        )
+        assert node.id is not None
+        await store.save_memory_edge(
+            MemoryTreeEdge(bot_id=bot_id, parent_id=topic.id, child_id=node.id)
+        )
+        leaves.append(node)
+
+    llm, embedding = AsyncMock(spec=LLMClient), AsyncMock(spec=EmbeddingClient)
+    llm.chat_completion.return_value = _dreaming_response(
+        {
+            "summary_text": "早期放映轮流选片",
+            "cue_terms": ["选片"],
+            "topic_summary": "轮流筹备群内放映",
+        }
+    )
+    embedding.embed.return_value = [[1.0, 0.0], [0.0, 1.0]]
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store, embedding_clients={bot_id: embedding})
+    now += timedelta(seconds=2)
+    old_tree = await store.load_memory_tree(bot_id, "group", 200)
+    try:
+        profile.memory.dreaming_mode = "dry_run"
+        dry_run = await worker.run_dreaming(profile, at=now)
+        assert dry_run is not None
+        (compaction_preview,) = [
+            change for change in dry_run.changes if change["action"] == "compact_topic"
+        ]
+        selected = leaves[1:8]
+        assert compaction_preview["compacted_leaf_ids"] == [node.id for node in selected]
+        assert compaction_preview["new_leaf_id"] is None
+        assert await store.load_memory_tree(bot_id, "group", 200) == old_tree
+        embedding.embed.assert_not_called()
+
+        profile.memory.dreaming_mode = "active"
+        result = await worker.run_dreaming(profile, at=now)
+        assert result is not None
+        (compacted,) = [change for change in result.changes if change["action"] == "compact_topic"]
+        assert compacted["compacted_leaf_ids"] == compaction_preview["compacted_leaf_ids"]
+        nodes, edges = await store.load_memory_tree(bot_id, "group", 200)
+        by_id = {node.id: node for node in nodes}
+        merged = by_id[compacted["new_leaf_id"]]
+        assert merged.summary_text == "早期放映轮流选片" and merged.embedding_json == [1.0, 0.0]
+        evidence_ids = [msg_id for leaf in selected for msg_id in leaf.source_msg_ids]
+        assert merged.source_msg_ids == evidence_ids[-40:]
+        assert len(await store.load_memory_evidence(bot_id, 200, evidence_ids)) == len(evidence_ids)
+        assert merged.entity_qqs == [300, 301]
+        assert merged.cue_terms == ["选片", "场次", *(f"活动 {i}" for i in range(1, 8))]
+        assert by_id[topic.id].summary_text == "轮流筹备群内放映"
+        assert by_id[hot.id].status == "hot_shortcut"
+        assert any(e.edge_kind == "shortcut" and e.child_id == hot.id for e in edges)
+        assert any(e.parent_id == topic.id and e.child_id == merged.id for e in edges)
+        for ident in compacted["compacted_leaf_ids"]:
+            assert by_id[ident].status == "superseded" and by_id[ident].superseded_by == merged.id
+            assert all(e.edge_cost == 20.0 for e in edges if e.child_id == ident)
+        assert all(by_id[leaf.id].status == "active" for leaf in [leaves[0], *leaves[8:]])
+    finally:
+        await worker.shutdown()
+
+
+@pytest.mark.pg
+@pytest.mark.parametrize("model_distills", [True, False])
+async def test_dreaming_distills_user_root_without_group_private_context(
+    m4_store: tuple[PgStore, str],
+    model_distills: bool,
+) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    profile = _dreaming_profile(bot_id)
+    context = _message(bot_id=bot_id, created_at=now).model_copy(
+        update={"content": "我喜欢桌游", "sender_alias": "U1:甲群昵称"}
+    )
+    qq = context.sender_qq
+    await store.save_message(context)
+    await store.record_user_alias(bot_id, 200, qq, "甲群昵称", now)
+    foreign_profile = await store.record_user_alias(
+        bot_id, 201, qq, "外群历史昵称", now + timedelta(seconds=1)
+    )
+    user_root, _ = await _leaf(store, bot_id, "喜欢绿茶", owner=qq, group_id=None)
+    await _leaf(store, bot_id, "甲群内部计划")
+    (item,) = await store.append_scratchpad(
+        bot_id,
+        200,
+        [
+            MemoryScratchpadItem(
+                bot_id=bot_id,
+                scope_group_id=200,
+                origin="l4a_fact",
+                entity_qqs=[qq],
+                source_msg_ids=[context.msg_id],
+                summary_text=context.content,
+            )
+        ],
+        profile.memory,
+    )
+    expected = "喜欢桌游，也喜欢绿茶。" if model_distills else "喜欢桌游；喜欢绿茶。"
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.side_effect = [
+        _dreaming_response(
+            {
+                "promotions": [
+                    {
+                        "item_id": item.id,
+                        "scope_type": "user",
+                        "privacy": "low",
+                        "owner_user_qq": qq,
+                        "preference": "桌游",
+                        "summary_text": "喜欢桌游",
+                        "topic_summary": "不要同步甲群内部计划",
+                    }
+                ]
+            }
+        ),
+        _dreaming_response({"summary_text": expected if model_distills else ""}),
+    ]
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    try:
+        record = await worker.run_dreaming(profile, at=now)
+        assert record is not None
+        assert llm.chat_completion.await_args.args[0] == "dreaming"
+        assert json.loads(llm.chat_completion.await_args.args[1][-1].content) == {
+            "user_leaves": ["喜欢桌游", "喜欢绿茶"]
+        }
+        (root,) = await store.load_user_memory_roots(bot_id, [qq])
+        assert root.id == user_root and root.summary_text == expected
+        assert record.changes[-1] == {
+            "action": "update_user_root_impression",
+            "owner_user_qq": qq,
+            "summary_text": expected,
+            "node_id": user_root,
+        }
+        (updated_profile,) = await store.load_global_profiles(bot_id, [qq])
+        assert updated_profile.global_traits_summary == root.summary_text
+        assert updated_profile.known_aliases == foreign_profile.known_aliases
+
+        provider = PgMemoryProvider(None, None, adaptive_store=store, memory_config=profile.memory)
+        other_group = context.model_copy(update={"group_id": 201, "sender_alias": "U2:新昵称"})
+        warm = await provider.recall(bot_id, 201, [qq], [other_group, context])
+        (shared_impression,) = warm.impressions
+        assert (
+            shared_impression.nickname == "新昵称"
+            and shared_impression.impression_summary == expected
+        )
+        local = await provider.recall(bot_id, 200, [qq], [context, other_group])
+        assert [item.impression_summary for item in local.impressions] == [expected]
+        assert (await provider.recall(bot_id, 202, [qq], [context, other_group])).impressions == []
+    finally:
+        await worker.shutdown()
+
+
+def _dreaming_profile(bot_id: str) -> BotProfile:
+    return runtime_config(
+        BotProfile,
+        bot_id=bot_id,
+        self_id=100,
+        nickname="小满",
+        persona_prompt="爱聊天",
+        worker_model_key="worker",
+        dreaming_model_key="dreaming",
+        memory=runtime_config(MemoryConfig, enabled=True, dreaming_mode="active"),
+    )
+
+
+def _dreaming_response(payload: dict) -> LLMResult:
+    return LLMResult(
+        content=json.dumps(payload, ensure_ascii=False),
+        model="dreaming",
+        latency_ms=1,
+        prompt_tokens=None,
+        completion_tokens=None,
+    )
 
 
 def _message(

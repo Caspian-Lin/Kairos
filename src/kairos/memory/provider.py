@@ -284,6 +284,21 @@ def current_speaker_names(messages: Sequence[NormalizedMessage]) -> dict[int, st
     }
 
 
+def _scoped_recall_messages(
+    bot_id: str,
+    group_id: int,
+    recent_messages: Sequence[NormalizedMessage],
+    trigger_message: NormalizedMessage | None,
+) -> tuple[list[NormalizedMessage], NormalizedMessage | None]:
+    scoped = [msg for msg in recent_messages if (msg.bot_id, msg.group_id) == (bot_id, group_id)]
+    if trigger_message is not None:
+        if (trigger_message.bot_id, trigger_message.group_id) != (bot_id, group_id):
+            trigger_message = None
+        elif not any(msg.last_msg_id == trigger_message.last_msg_id for msg in scoped):
+            scoped.append(trigger_message)
+    return scoped, trigger_message
+
+
 def render_scratchpad(
     items: Sequence[MemoryScratchpadItem],
     messages: Sequence[NormalizedMessage] | None,
@@ -392,16 +407,9 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         config = self._memory_config
         if store is None or config is None or not self._max_notes:
             return []
-        scoped_messages = [
-            message
-            for message in recent_messages
-            if message.bot_id == bot_id and message.group_id == group_id
-        ]
-        if trigger_message is not None:
-            if (trigger_message.bot_id, trigger_message.group_id) != (bot_id, group_id):
-                trigger_message = None
-            elif not any(msg.last_msg_id == trigger_message.last_msg_id for msg in scoped_messages):
-                scoped_messages.append(trigger_message)
+        scoped_messages, trigger_message = _scoped_recall_messages(
+            bot_id, group_id, recent_messages, trigger_message
+        )
         names = current_speaker_names(scoped_messages)
         users = [qq for qq in dict.fromkeys(active_user_qqs) if qq in names][
             : self._max_impressions
@@ -454,6 +462,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             *(load_tree(store, "user", qq) for qq in users),
         )
         results: list[tuple[float, MemoryRecallHit]] = []
+        parent_topics: dict[int, set[int]] = defaultdict(set)
         for index, (nodes, edges) in enumerate(trees):
             owner = users[index - 1] if index else None
             nodes = [
@@ -486,9 +495,12 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                     and edge.parent_id in topics
                 ):
                     parent_texts[edge.child_id].append(topics[edge.parent_id])
+                    parent_topics[edge.child_id].add(edge.parent_id)
             for node in nodes:
+                is_leaf = node.node_type == "leaf"
+                is_topic = node.node_type == "topic" and node.status == "active"
                 if (
-                    node.node_type != "leaf"
+                    not (is_leaf or is_topic)
                     or node.id not in paths
                     or not node.summary_text.strip()
                 ):
@@ -506,13 +518,15 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                     else 0.0
                 )
                 dense = dense if dense >= _SEMANTIC_FLOOR else 0.0
-                if not (lexical or dense or (owner is not None and user_fallback)):
+                if not (lexical or dense or (is_leaf and owner is not None and user_fallback)):
                     continue
                 relevance = (
                     0.7 * max(lexical, dense) + 0.3 * (0.6 * dense + 0.4 * lexical)
                     if query_embedding
                     else lexical
                 )
+                if is_topic:
+                    relevance *= 0.85
                 cost = paths[node.id]
                 score = relevance - 0.03 * cost + min(0.15, max(0.0, node.utility_score) * 0.02)
                 results.append(
@@ -533,7 +547,17 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 row[1].node.id or 0,
             )
         )
-        return [hit for _, hit in results[: self._max_notes]]
+        selected = []
+        covered_topics: set[int] = set()
+        for _, hit in results:
+            if hit.node.id in covered_topics and hit.node.node_type == "topic":
+                continue
+            selected.append(hit)
+            if len(selected) >= self._max_notes:
+                break
+            if hit.node.id is not None and hit.node.node_type == "leaf":
+                covered_topics.update(parent_topics[hit.node.id])
+        return selected
 
     async def _recall_adaptive(
         self,
@@ -548,7 +572,24 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         config = self._memory_config
         assert store is not None
         users = list(dict.fromkeys(active_user_qqs))[: self._max_impressions]
-        local, global_profiles, summaries, hits = await asyncio.gather(
+        scoped_messages, trigger_message = _scoped_recall_messages(
+            bot_id, group_id, recent_messages, trigger_message
+        )
+        names = current_speaker_names(scoped_messages)
+        speakers = [qq for qq in users if names.get(qq)]
+
+        async def load_roots() -> list[MemoryTreeNode]:
+            if hasattr(store, "load_user_memory_roots"):
+                try:
+                    return await store.load_user_memory_roots(bot_id, speakers)
+                except (AttributeError, NotImplementedError):
+                    pass
+            trees = await asyncio.gather(
+                *(store.load_memory_tree(bot_id, "user", qq) for qq in speakers)
+            )
+            return [node for nodes, _ in trees for node in nodes if node.node_type == "root"]
+
+        local, global_profiles, summaries, hits, roots = await asyncio.gather(
             _load(
                 "impressions",
                 store.load_user_impressions(bot_id, group_id, users) if users else None,
@@ -577,6 +618,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 bot_id,
                 group_id,
             ),
+            _load("user_roots", load_roots() if speakers else None, bot_id, group_id),
         )
         scratchpad = await _load(
             "scratchpad",
@@ -590,20 +632,51 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             scratchpad = await _load(
                 "scratchpad", store.load_scratchpad(bot_id, group_id), bot_id, group_id
             )
-        names = current_speaker_names(
-            [msg for msg in recent_messages if (msg.bot_id, msg.group_id) == (bot_id, group_id)]
-        )
-        local_by_qq = {item.user_qq: item for item in local}
-        traits = {item.user_qq: item for item in global_profiles if item.global_traits_summary}
+        local_by_qq = {
+            item.user_qq: item
+            for item in local
+            if (item.bot_id, item.group_id) == (bot_id, group_id)
+        }
+        traits = {
+            item.user_qq: item
+            for item in global_profiles
+            if item.bot_id == bot_id and item.global_traits_summary.strip()
+        }
+        roots_by_qq = {
+            root.owner_user_qq: root
+            for root in roots
+            if root.bot_id == bot_id
+            and root.scope_type == "user"
+            and root.scope_group_id is None
+            and root.node_type == "root"
+            and root.status == "active"
+            and root.summary_text.strip()
+        }
         impressions = []
         for qq in users:
             current = local_by_qq.get(qq)
             shared = traits.get(qq)
+            root = roots_by_qq.get(qq)
             alias = names.get(qq)
-            if shared is not None and alias is not None:
-                text = shared.global_traits_summary
+            if alias and (source := root or shared) is not None:
+                text = (
+                    source.summary_text
+                    if isinstance(source, MemoryTreeNode)
+                    else source.global_traits_summary
+                )
+                updated_at = source.updated_at
                 if current is not None and current.impression_summary:
-                    text = f"{current.impression_summary} / {text}"
+                    local_text = current.impression_summary.strip()
+                    if root is not None:
+                        # User promotions also fed the legacy local impression.
+                        normalized = text.strip().rstrip("。.!！")
+                        local_text = "；".join(
+                            part
+                            for part in re.split("[；;]", local_text)
+                            if part.strip().rstrip("。.!！") not in normalized
+                        )
+                    if local_text:
+                        text = f"{local_text} / {text}"
                 impressions.append(
                     UserImpression(
                         bot_id=bot_id,
@@ -611,10 +684,10 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                         user_qq=qq,
                         nickname=alias.split(":", 1)[-1],
                         impression_summary=text,
-                        affinity_score=current.affinity_score if current else shared.affinity_score,
-                        updated_at=max(current.updated_at, shared.updated_at)
+                        affinity_score=current.affinity_score
                         if current
-                        else shared.updated_at,
+                        else (shared.affinity_score if shared is not None else 0.0),
+                        updated_at=max(current.updated_at, updated_at) if current else updated_at,
                     )
                 )
             elif current is not None:
