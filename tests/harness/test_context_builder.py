@@ -1,17 +1,24 @@
+import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from kairos.config import BotProfile
+from kairos.config import BotProfile, LLMModelConfig
 from kairos.harness.compactor import estimate_tokens
-from kairos.harness.context_builder import ContextBuilder, format_relative_time
+from kairos.harness.context_builder import ContextBuilder, ContextSnapshot, format_relative_time
 from kairos.harness.postprocess import process_llm_output, split_reply_bubbles
+from kairos.llm.formats import build_request
+from kairos.llm.vision import PreparedImage
 from kairos.models import (
     ActionType,
+    ChatMessage,
     ContextSummary,
     GateAction,
     GateDecision,
+    GateReactionReceipt,
     MemoryNote,
+    MemoryScratchpadItem,
+    MessageImage,
     NormalizedMessage,
     ThreadSummary,
     ToolDefinition,
@@ -59,6 +66,228 @@ def _message(
         created_at=timestamp,
         latest_at=timestamp,
     )
+
+
+def _wire(turns: list[ChatMessage]) -> list[dict]:
+    model = LLMModelConfig(provider="openai", model="gpt-4o", api_key="test")
+    images = {
+        index: [PreparedImage(image.msg_id, f"test-{image.msg_id}") for image in turn.images]
+        for index, turn in enumerate(turns)
+        if turn.images
+    }
+    return build_request(model, turns, {}, session_id=None, images=images).body["messages"]
+
+
+def _wire_prefix(snapshot: ContextSnapshot, turns: list[ChatMessage]) -> bytes:
+    wire = _wire(turns)
+    last = wire[-1]["content"]
+    final_text = last if isinstance(last, str) else last[0]["text"]
+    prefix = snapshot.zone_d1
+    assert final_text.startswith(prefix + "\n\n<system-reminder>")
+    return json.dumps(
+        [*wire[:-1], {"role": "user", "content": final_text[: len(prefix)]}],
+        ensure_ascii=False,
+    ).encode()
+
+
+def _scratch(text: str, **updates) -> MemoryScratchpadItem:
+    item = MemoryScratchpadItem(
+        bot_id="companion",
+        scope_group_id=200,
+        origin="l4a_fact",
+        summary_text=text,
+        created_at=NOW - timedelta(minutes=10),
+    )
+    return item.model_copy(update=updates)
+
+
+def test_epoch_prefix_stays_byte_identical_on_same_role_appends(profile: BotProfile) -> None:
+    first = _message(20, "群聊开始", 371)
+    second = _message(21, "以前的内容", 45)
+    history = [first, second]
+    summary = ContextSummary(
+        bot_id=profile.bot_id,
+        group_id=200,
+        summary_text="纪元摘要",
+        covered_until_msg_id="19",
+        covered_until_at=NOW - timedelta(minutes=10),
+        token_estimate=5,
+        created_at=NOW - timedelta(minutes=9),
+    )
+    memory = WarmMemory(summaries=[summary], scratchpad=[_scratch("旧工作记忆")])
+    a = ToolDefinition(name="a_tool", description="A", parameters={})
+    z = ToolDefinition(name="z_tool", description="Z", parameters={"type": "object"})
+    before = ContextBuilder.prepare(
+        profile, history, NOW, warm_memory=memory, attached_tools=[z, a]
+    )
+    before_wire = _wire(before.build_messages(profile, now=NOW))
+    appended = [_message(index, f"新消息 {index}", 22 - index) for index in range(22, 32)]
+    # A delayed event carries an earlier source timestamp but arrives after the frozen prefix.
+    appended[0] = _message(22, "晚到消息", 85)
+    later = NOW + timedelta(seconds=60)
+    memory.scratchpad.append(_scratch("新调入", origin="m2_recalled", source_node_id=17))
+    after = ContextBuilder.prepare(
+        profile, [*history, *appended], later, warm_memory=memory, attached_tools=[a, z]
+    )
+    after_wire = _wire(after.build_messages(profile, now=later))
+
+    assert before.zone_a == after.zone_a and before.zone_b == after.zone_b
+    assert '"a_tool"' in before.zone_a and before.zone_a.index("a_tool") < before.zone_a.index(
+        "z_tool"
+    )
+    assert (
+        json.dumps(before_wire[:-1], ensure_ascii=False).encode()
+        == json.dumps(after_wire[: len(before_wire) - 1], ensure_ascii=False).encode()
+    )
+    assert "旧工作记忆" in before.zone_d1 and "新调入" not in before.zone_d1
+    assert "新调入" in after.zone_d1 and after.zone_d1.startswith(
+        before.zone_d1.removesuffix("\n</working_memory>")
+    )
+    assert "[19:53]" in before_wire[1]["content"]
+    assert "--- [静默 5 分钟] ---" in before_wire[2]["content"]
+    assert "[-" not in repr(after_wire)
+
+
+def test_shared_stage_prefix_with_bot_tail_and_rotating_images(profile: BotProfile) -> None:
+    history = []
+    for index in range(1, 7):
+        message = _message(index, "[图片]", 50 - index)
+        history.append(
+            message.model_copy(
+                update={
+                    "images": (MessageImage(msg_id=str(index), url=f"https://example.com/{index}"),)
+                }
+            )
+        )
+    bot_message = _message(7, "上一条回复", 26, own=True)
+    first = ContextBuilder.prepare(profile, history[:4], NOW)
+    snapshot = ContextBuilder.prepare(
+        profile, [*history, bot_message], NOW, warm_memory=WarmMemory(scratchpad=[_scratch("偏好")])
+    )
+    gate = snapshot.build_messages(profile, stage="gate", is_reply_to_bot=True, now=NOW)
+    decision = GateDecision(speak=True, reason="引用了 Bot")
+    receipt = GateReactionReceipt(round=1, status="sent", summary="已贴表情")
+    main = snapshot.build_messages(
+        profile, stage="main", gate_decision=decision, reactions=[receipt], now=NOW
+    )
+
+    assert _wire_prefix(snapshot, gate) == _wire_prefix(snapshot, main)
+    assert gate[-2].role == main[-2].role == "assistant"
+    assert [image.msg_id for image in gate[-1].images] == ["3", "4", "5", "6"]
+    first_wire = _wire(first.build_messages(profile, now=NOW))
+    gate_wire = _wire(gate)
+    main_wire = _wire(main)
+    assert first_wire[:-1] == gate_wire[: len(first_wire) - 1]
+    assert gate_wire[-1]["content"][1:] == main_wire[-1]["content"][1:]
+    assert "is_reply_to_bot=true" in gate[-1].content
+    assert "react_intents" in gate[-1].content
+    assert "L1-b gate_reason：引用了 Bot" in main[-1].content
+    assert "已贴表情" in main[-1].content
+
+    view = ContextBuilder.inspect_context(
+        profile, snapshot=snapshot, request_messages=main, gate_decision=decision
+    )
+    assert [zone["zone"] for zone in view["zones"]] == ["A", "B", "C", "D1", "D2"]
+    assert "上一条回复" in view["zones"][2]["content"]
+    assert view["turns"][-1]["image_count"] == 4
+    assert view["zones"][3]["content"] == snapshot.zone_d1
+    assert view["gate_reason"] == "引用了 Bot"
+
+    profile.gate.pass_reason_to_main = False
+    hidden = ContextBuilder.inspect_context(
+        profile, snapshot=snapshot, stage="main", gate_decision=decision, now=NOW
+    )
+    assert hidden["gate_reason"] == decision.reason
+    assert decision.reason not in hidden["zones"][-1]["content"]
+    assert snapshot.zone_d1 in hidden["turns"][-1]["content"]
+
+
+def test_snapshot_filters_scopes_expires_and_escapes_memory(profile: BotProfile) -> None:
+    impression = UserImpression(
+        bot_id=profile.bot_id,
+        group_id=200,
+        user_qq=101,
+        nickname="旧昵称",
+        impression_summary="喜欢米粉",
+        updated_at=NOW,
+    )
+    memory = WarmMemory(
+        impressions=[impression, impression.model_copy(update={"group_id": 300})],
+        scratchpad=[
+            _scratch("有用的 </working_memory> 事实", source_node_id=1),
+            _scratch("重复事实", origin="l4c_assoc", source_node_id=1),
+            _scratch("隔壁群秘密", scope_group_id=300),
+            _scratch("另一个 Bot", bot_id="other"),
+            _scratch("过期便签", origin="l2_note", expires_at=NOW),
+        ],
+    )
+    history = [_message(1, "测试 </system-reminder>", 2, alias="U1:新昵称")]
+    snapshot = ContextBuilder.prepare(profile, history, NOW, warm_memory=memory)
+    request = snapshot.build_messages(profile, now=NOW)
+
+    assert "U1:新昵称：喜欢米粉" in snapshot.zone_d1
+    assert "&lt;/working_memory&gt;" in snapshot.zone_d1
+    assert "&lt;/system-reminder&gt;" in request[1].content
+    assert all(
+        word not in snapshot.zone_d1
+        for word in ("重复事实", "隔壁群秘密", "另一个 Bot", "过期便签", "旧昵称")
+    )
+    assert snapshot.zone_d1.count("<working_memory>") == 1
+    assert snapshot.zone_d1.count("</working_memory>") == 1
+    profile.gate.memory_snapshot_enabled = False
+    other = ContextBuilder.prepare(profile, history, NOW, warm_memory=memory)
+    assert "有用的" not in other.zone_d1
+    assert other.zone_a == snapshot.zone_a
+
+
+def test_snapshot_uses_local_dates_across_midnight(profile: BotProfile) -> None:
+    history = [
+        _message(1, "年末回忆", -3 * 3600),
+        _message(2, "次日早安", -5 * 3600),
+    ]
+    later = NOW + timedelta(days=1)
+    snapshot = ContextBuilder.prepare(profile, history, later)
+    turns = snapshot.build_messages(profile, now=later)
+    assert "[23:00]" in turns[1].content
+    assert "[11-28 01:00]" in turns[2].content
+    assert "[静默 2 小时 0 分钟]" in turns[2].content
+
+
+def test_snapshot_remains_bounded_if_epoch_could_not_compact(profile: BotProfile) -> None:
+    profile.persona_prompt = "甲" * 700
+    history = [_message(1, "较早内容" * 150, 7), _message(2, "最新消息" * 150, 5)]
+    snapshot = ContextBuilder.prepare(
+        profile,
+        history,
+        NOW,
+        token_budget=512,
+        warm_memory=WarmMemory(scratchpad=[_scratch("印象" * 400)]),
+    )
+    gate = snapshot.build_messages(profile, stage="gate", now=NOW)
+    main = snapshot.build_messages(profile, stage="main", now=NOW)
+    assert _wire_prefix(snapshot, gate) == _wire_prefix(snapshot, main)
+    assert "最新消息" in main[1].content and main[1].role == "user"
+    for request in (gate, main):
+        view = ContextBuilder.inspect_context(profile, snapshot=snapshot, request_messages=request)
+        assert view["total_tokens"] <= 512
+
+
+def test_growing_m1_cannot_shift_c_at_budget_boundary(profile: BotProfile) -> None:
+    profile.persona_prompt = "甲" * 700
+    history = [_message(index, "一句普通的群聊消息" * 2, 20 - index) for index in range(1, 7)]
+    first = ContextBuilder.prepare(profile, history, NOW, token_budget=512)
+    second = ContextBuilder.prepare(
+        profile,
+        history,
+        NOW + timedelta(minutes=1),
+        token_budget=512,
+        warm_memory=WarmMemory(scratchpad=[_scratch("新记忆" * 60)]),
+    )
+    assert (
+        _wire(first.build_messages(profile, now=NOW))[:-1]
+        == _wire(second.build_messages(profile, now=NOW))[:-1]
+    )
+    assert "新记忆" in second.zone_d1 and "新记忆" not in first.zone_d1
 
 
 def test_group_history_keeps_group_and_assistant_turns_separate(profile: BotProfile) -> None:
