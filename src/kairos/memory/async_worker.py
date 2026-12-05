@@ -19,6 +19,7 @@ from kairos.config import BotProfile, MemoryConfig
 from kairos.harness.compactor import clip_to_tokens
 from kairos.harness.prompt_sections import format_system_rules
 from kairos.memory.embedding import cosine_similarity
+from kairos.memory.lexical import IndexedNodeInput, LexicalIndex
 from kairos.memory.pg_store import (
     COMPACT_BATCH_MIN,
     MAX_ACTIVE_LEAVES_PER_TOPIC,
@@ -31,7 +32,6 @@ from kairos.memory.provider import (
     _keywords,
     current_speaker_names,
     extract_keywords,
-    lexical_relevance,
     recall_items,
     render_scratchpad,
     request_embeddings,
@@ -1963,12 +1963,28 @@ def _rank_conflicts(
     terms = [_keywords((text,), 24) for text in texts]
     entities = [set(item.entity_qqs) for item in facts]
     corrections = {item.source_node_id for item in facts if item.corrected}
+    lexical_index = LexicalIndex.build(
+        [
+            IndexedNodeInput(
+                doc_id=doc_idx,
+                title=leaf.title,
+                summary_text=leaf.summary_text,
+                cue_terms=leaf.cue_terms,
+            )
+            for doc_idx, leaf in enumerate(leaves)
+        ]
+    )
 
-    def score(node: MemoryTreeNode) -> tuple[bool, float, datetime, int]:
-        text = " ".join([node.title, node.summary_text, *node.cue_terms])
+    prepared_queries = [
+        lexical_index.prepare_query(keywords, query_text=texts[index])
+        for index, keywords in enumerate(terms)
+    ]
+
+    def score(pair: tuple[int, MemoryTreeNode]) -> tuple[bool, float, datetime, int]:
+        doc_idx, node = pair
         relevance = []
-        for index, keywords in enumerate(terms):
-            lexical = lexical_relevance(keywords, text)
+        for index, prepared in enumerate(prepared_queries):
+            lexical = lexical_index.score_prepared(doc_idx, *prepared)
             dense = (
                 cosine_similarity(vectors[index], node.embedding_json)
                 if vectors is not None and node.embedding_json
@@ -1979,7 +1995,8 @@ def _rank_conflicts(
             )
         return node.id in corrections, max(relevance, default=0.0), node.updated_at, node.id or 0
 
-    return sorted(leaves, key=score, reverse=True)[:24]
+    ranked = sorted(enumerate(leaves), key=score, reverse=True)[:24]
+    return [node for _, node in ranked]
 
 
 async def _retry_dreaming_step[Result](

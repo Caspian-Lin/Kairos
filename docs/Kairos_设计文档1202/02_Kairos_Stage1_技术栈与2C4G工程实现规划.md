@@ -95,10 +95,11 @@ flowchart TB
    * `MultiBotManager` 按 Bot 装配客户端并在 `reload()` / `shutdown()` 统一关闭连接池。
 2. **PG 候选预筛（[src/kairos/memory/pg_store.py](../../src/kairos/memory/pg_store.py)）**：
    * 新增 `load_memory_tree_candidates(...)`：SQL 侧先过滤 `status <> 'superseded'`（非深挖再过滤 `folded_archive`）；小树全量精确返回，大树（`> max_leaves=128`）通过 `cue_terms && $terms`、`entity_qqs && $users`、`summary_text % $query`（`pg_trgm`）并联合高效用/近期含向量叶子做有界并集，再补齐祖先 `topic`/`root` 与连通边，避免长期运行后全树拉取撑爆内存。
-3. **Collapsed Hybrid 打分与连续重排（[src/kairos/memory/provider.py](../../src/kairos/memory/provider.py)）**：
-   * **触发消息加权词项提取**：过滤常见中文寒暄与填充词（`晚上好 / 收到 / 哈哈 / 差不多` 等），对 `trigger_message` 给予 3× 权重提取优先关键词。
+3. **词项引擎与 Collapsed Hybrid 打分（[src/kairos/memory/lexical.py](../../src/kairos/memory/lexical.py)、[src/kairos/memory/provider.py](../../src/kairos/memory/provider.py)）**：
+   * **触发消息加权词项提取**：保留数字型号与字母数字代号（如 `5080`、`47q9`、`苔鲸-47q9`、`3d`），过滤中英文口语填充词与动宾动词前缀（如 `吃火锅 → 火锅`），按 `完整词/代号 > 边界词 > 跨界 2-gram` 分层加权，并对 `trigger_message` 给予 3× 权重。
+   * **候选树语料级 BM25F + 领域词典**：每次召回在内存对候选节点构建轻量 `LexicalIndex`——自动汇总节点 `cue_terms`/`title` 作为群内领域词典（精准切出未登录群梗/专名），按字段加权（`title/cue_terms` `1.5×` > `summary_text` `1.0×` > 父 `topic` `0.40×` > 模糊 2-gram `0.35×`），计算群内真实 IDF、BM25 词频饱和与文档长度归一化（`k1=1.2, b=0.6`），并对纯字母英文短词做词边界防护（避免 `ai` 误匹配 `wait`）。
    * **叶子 + 父级 Topic 共同参与**：在 `memory_path_costs(..., budget)` 可达节点中，同时对 `leaf` 与带 `summary_text` 的 `topic` 计算：
-     * 词项相关度 `lexical`（节点正文/`cue_terms` + 父 Topic `cue_terms` + 字符 2-gram + 实体匹配）；
+     * 词项相关度 `lexical`（语料级 BM25F + IDF 覆盖率/最高稀缺词加权 + 实体匹配 `+0.08`，归一化至 `[0, 1]`）；
      * 语义相关度 `dense`：`cosine_similarity(query_emb, node.embedding_json)`，低于 `config.embedding.min_similarity`（默认 `0.56`）归零，防止模型各向异性基线引入无关噪声；
      * 融合相关度：`relevance = 0.7 * max(lexical, dense) + 0.3 * (0.6 * dense + 0.4 * lexical)`（无向量时退回 `lexical`；`topic` 节点再乘 `0.85` 特异性系数）；
      * 连续重排分：`score = relevance - 0.03 * path_cost + min(0.15, max(0.0, utility_score) * 0.02)`。

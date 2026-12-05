@@ -146,7 +146,7 @@ flowchart TB
 
 ## 五、 Stage 1 演进路线图（M4/记忆 v2 vs M5）
 
-* **已完成（M4 + 记忆系统 v2）**：双预设单路径收敛、动态合并窗口、5 段式 KV 复用、常驻 On-Demand Recall、M1=`2×M0`、`<|act:recall:...>` 深挖闭环、Collapsed Hybrid + 可插拔 Embedding（智谱 `embedding-3` 已隔离实测标定，随时可切换本地小模型如 `Qwen3-Embedding-0.6B`）、防膨胀 Dreaming 压缩、零实体树形跨群人物印象、Admin 记忆观测台。
+* **已完成（M4 + 记忆系统 v2）**：双预设单路径收敛、动态合并窗口、5 段式 KV 复用、常驻 On-Demand Recall、M1=`2×M0`、`<|act:recall:...>` 深挖闭环、零依赖语料级 BM25F + 领域词典词项引擎、Collapsed Hybrid + 可插拔 Embedding（智谱 `embedding-3` 已隔离实测标定，随时可切换本地小模型如 `Qwen3-Embedding-0.6B` / `bge-base-zh-v1.5`）、防膨胀 Dreaming 压缩、零实体树形跨群人物印象、Admin 记忆观测台。
 * **后续可选优化与 M5 延后项**：
-  * **词项层进阶**：以轻量中文分词 + 群内节点级 BM25 替代简单 2-gram，与本地小 Embedding 构成更高精度混合检索。
+  * **深挖动作收敛**：待确认后可将 `<|act:think:...>` 从默认 L2 提示词退役、并将 `<|act:recall:...>` 演进为渐进式深挖（必要时自动兜底检索原始群聊归档）。
   * **M5（Phase 3 外部沙箱）**：外部沙箱隔离队列、X/小红书分层查帖、远程图片 SSRF 安全管道与闲时主动分享。

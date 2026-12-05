@@ -353,3 +353,50 @@ def test_scratchpad_budget_expiry_and_current_group_rendering() -> None:
     rendered = render_scratchpad([note, recalled, expired, active], [_message("显卡")], config)
     assert [item.summary_text for item in rendered] == ["跟进", "U1:小明：喜欢显卡"]
     assert recalled.summary_text == "喜欢显卡"
+
+
+async def test_recall_memory_tree_uses_bm25_idf_and_code_tokens_over_common_words() -> None:
+    store = AsyncMock(spec=AdaptiveMemoryStore)
+    root = MemoryTreeNode(
+        id=1, bot_id="bot", scope_type="group", scope_group_id=200, node_type="root", title="根"
+    )
+    decoys = [
+        root.model_copy(
+            update={
+                "id": i,
+                "node_type": "leaf",
+                "title": "群聊活动",
+                "summary_text": f"群里周末活动安排第{i}次记录",
+                "cue_terms": ["群里", "活动", "安排"],
+            }
+        )
+        for i in range(2, 12)
+    ]
+    target = root.model_copy(
+        update={
+            "id": 99,
+            "node_type": "leaf",
+            "title": "硬件清单",
+            "summary_text": "群友计划购买 RTX 5080，接头口令 苔鲸-47Q9",
+            "cue_terms": ["5080", "苔鲸-47Q9"],
+        }
+    )
+    nodes = [root, *decoys, target]
+    edges = [
+        MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=node.id or 0)
+        for node in (*decoys, target)
+    ]
+    store.load_memory_tree.return_value = (nodes, edges)
+    provider = PgMemoryProvider(
+        None, None, adaptive_store=store, memory_config=runtime_config(MemoryConfig)
+    )
+
+    hits = await provider.recall_memory_tree(
+        "bot",
+        200,
+        [],
+        [_message("群里周末活动安排里说的 5080 和 苔鲸-47Q9 是什么？")],
+        trigger_message=_message("群里周末活动安排里说的 5080 和 苔鲸-47Q9 是什么？"),
+    )
+    assert hits
+    assert hits[0].node.id == target.id
