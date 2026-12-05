@@ -17,9 +17,10 @@ from typing import Any
 
 import structlog
 import uvloop
+import yaml
 from structlog.processors import TimeStamper
 
-from kairos.config import BotProfile, PostgresConfig
+from kairos.config import BotProfile, GlobalConfig, PostgresConfig, load_bot_profile
 from kairos.main import MultiBotManager
 from kairos.memory.pg_store import PgStore
 from kairos.models import ChatMessage, LLMResult, MemoryTreeEdge, MemoryTreeNode, RawGroupEvent
@@ -166,33 +167,49 @@ async def _seed_tree(store: PgStore, bot_id: str, group: int) -> None:
     )
 
 
-def _profile(index: int) -> BotProfile:
-    return BotProfile(
-        bot_id=f"bench-{index}",
-        self_id=10_000 + index,
-        nickname="压测 Bot",
-        persona_prompt="你是喜欢摄影的群友，简短回复。",
-        allowed_groups=list(range(1, _GROUPS_PER_BOT + 1)),
-        gate={"enabled": True},
-        gate_model_key="gate",
-        worker_model_key="worker",
-        memory={"enabled": True, "dreaming_mode": "off", "warm_trigger_messages": 3},
-        compaction={"enabled": True},
-        coalesce={
-            "calm_quiet_seconds": 0.02,
-            "active_quiet_seconds": 0.02,
-            "burst_quiet_seconds": 0.02,
-            "calm_max_batch": 20,
-            "active_max_batch": 20,
-            "burst_max_batch": 20,
-        },
+def _benchmark_profile(dsn: str) -> BotProfile:
+    template = Path(__file__).resolve().parents[1] / "config" / "global.example.yaml"
+    config = yaml.safe_load(template.read_text(encoding="utf-8"))
+    config["postgres"]["dsn"] = dsn
+    config["onebot_ws"]["access_token"] = None
+    for model in config["llm_models"].values():
+        model["api_key"] = "benchmark"
+    base = load_bot_profile(GlobalConfig.model_validate(config))
+    return base.model_copy(
+        update={
+            "nickname": "压测 Bot",
+            "persona_prompt": "你是喜欢摄影的群友，简短回复。",
+            "allowed_groups": list(range(1, _GROUPS_PER_BOT + 1)),
+            "gate": base.gate.model_copy(update={"enabled": True}),
+            "gate_model_key": "gate",
+            "chat_model_key": "chat",
+            "worker_model_key": "worker",
+            "memory": base.memory.model_copy(
+                update={"enabled": True, "dreaming_mode": "off", "warm_trigger_messages": 3}
+            ),
+            "compaction": base.compaction.model_copy(update={"enabled": True}),
+            "coalesce": base.coalesce.model_copy(
+                update={
+                    "calm_quiet_seconds": 0.02,
+                    "active_quiet_seconds": 0.02,
+                    "burst_quiet_seconds": 0.02,
+                    "calm_max_batch": 20,
+                    "active_max_batch": 20,
+                    "burst_max_batch": 20,
+                }
+            ),
+        }
     )
 
 
 async def exercise(dsn: str) -> tuple[int, dict[str, Any]]:
+    base = _benchmark_profile(dsn)
+    profiles = [
+        base.model_copy(deep=True, update={"bot_id": f"bench-{index}", "self_id": 10_000 + index})
+        for index in range(_BOTS)
+    ]
     store = PgStore(PostgresConfig(dsn=dsn, pool_min_size=2, pool_max_size=8))
     await store.connect()
-    profiles = [_profile(index) for index in range(_BOTS)]
     model = Model()
     logs, traces = LogRingBuffer(), PipelineTraceStore()
     structlog.configure(
