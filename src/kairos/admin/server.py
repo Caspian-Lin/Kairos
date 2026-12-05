@@ -9,17 +9,16 @@ from mimetypes import guess_type
 from pathlib import Path
 from secrets import compare_digest, token_urlsafe
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import web
 
 from kairos.admin.config_editor import MAX_YAML_BYTES, ConfigConflict, YamlConfigFile
 from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
-from kairos.harness.context_builder import ContextBuilder
-from kairos.harness.normalizer import build_roster
-from kairos.models import PipelineTrace, WarmMemory
-from kairos.protocols import WorkspaceSandboxProtocol
+from kairos.memory.provider import memory_path_costs
+from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
+from kairos.protocols import AdaptiveMemoryStore, WorkspaceSandboxProtocol
 from kairos.sandbox.workspace import is_workspace_image
 from kairos.telemetry.log_buffer import LogRingBuffer, redact_payload
 from kairos.telemetry.trace_store import PipelineTraceStore
@@ -119,6 +118,12 @@ class AdminServer:
                 web.put("/api/config/yaml", self._write_yaml),
                 web.get("/api/bots/{bot_id}/config", self._read_config),
                 web.post("/api/bots/{bot_id}/context-preview", self._preview),
+                web.get("/api/bots/{bot_id}/groups/{group_id}/context", self._group_preview),
+                web.get("/api/bots/{bot_id}/memory/tree", self._memory_tree),
+                web.get("/api/bots/{bot_id}/memory/search", self._memory_search),
+                web.get("/api/bots/{bot_id}/memory/scratchpad", self._memory_scratchpad),
+                web.get("/api/bots/{bot_id}/memory/users", self._memory_users),
+                web.get("/api/bots/{bot_id}/memory/dreaming/logs", self._memory_dreaming),
                 web.post(
                     "/api/bots/{bot_id}/groups/{group_id}/context/{operation:reset|compact}",
                     self._context_operation,
@@ -241,7 +246,10 @@ class AdminServer:
                         **runtime.gate_stats(),
                     },
                     "groups": [
-                        {**group, "group_id_text": str(group["group_id"])}
+                        {
+                            **{key: value for key, value in group.items() if key != "energy"},
+                            "group_id_text": str(group["group_id"]),
+                        }
                         for group in runtime.group_status()
                     ],
                     "configured_group_ids": [str(group_id) for group_id in profile.allowed_groups],
@@ -410,6 +418,7 @@ class AdminServer:
                 "recent_messages_limit": profile.gate.recent_messages_limit,
                 "timeout_seconds": profile.gate.timeout_seconds,
                 "fail_open": profile.gate.fail_open,
+                "pass_reason_to_main": profile.gate.pass_reason_to_main,
             },
             "model_roles": {
                 "chat": profile.chat_model_key,
@@ -441,44 +450,218 @@ class AdminServer:
             if group_id is not None and group_id != exact_group_id:
                 raise web.HTTPBadRequest(text="群号不一致")
             group_id = exact_group_id
-        bot_id = request.match_info["bot_id"]
+        return self._build_preview(request.match_info["bot_id"], group_id)
+
+    async def _group_preview(self, request: web.Request) -> web.Response:
+        return self._build_preview(
+            request.match_info["bot_id"], _parse_group_id(request.match_info["group_id"])
+        )
+
+    def _build_preview(self, bot_id: str, group_id: int | None) -> web.Response:
         try:
             runtime = self.manager.get_runtime(bot_id)
         except KeyError:
             raise web.HTTPNotFound() from None
         if group_id is not None and not runtime._allows_group(group_id):
             raise web.HTTPNotFound(text="该群未获授权")
-        profile = runtime.profile
-        active = runtime.sessions
+        inspected = runtime.preview_context(group_id)
         session = (
-            active.get(group_id) if group_id is not None else next(iter(active.values()), None)
+            runtime.sessions.get(group_id)
+            if group_id is not None
+            else next(iter(runtime.sessions.values()), None)
         )
-        now = datetime.now(UTC)
-        history = list(session.buffer) if session is not None else []
-        warm_memory = None
-        forced_reply = None
-        if session is not None:
-            latest_message = next(
-                (message for message in reversed(history) if not message.is_bot), None
-            )
-            if latest_message is not None:
-                forced_reply = latest_message.is_direct_trigger
-            if session.summaries:
-                warm_memory = WarmMemory(summaries=session.summaries)
-        inspected = ContextBuilder.inspect_context(
-            profile,
-            history,
-            build_roster(history),
-            now,
-            warm_memory=warm_memory,
-            force_reply=forced_reply,
-            token_budget=profile.compaction.input_token_budget,
-        )
+        if session is not None and not inspected.get("gate_reason"):
+            traces = self.traces.list_recent(limit=1, bot_id=bot_id, group_id=session.group_id)
+            for trace in traces:
+                if session.context_reset_at and trace.started_at < session.context_reset_at:
+                    continue
+                for step in trace.steps:
+                    if step.stage == "L1b_model_gate" and isinstance(
+                        reason := step.detail.get("reason"), str
+                    ):
+                        inspected["gate_reason"] = reason
+        inspected["has_session"] = session is not None
         safe = redact_payload(inspected, secrets=self._secrets())
         for field in ("total_tokens", "tool_tokens", "budget_tokens"):
             safe[field] = inspected[field]
-        safe["has_session"] = session is not None
+        for section in ("zones", "system_sections", "turns"):
+            for visible, original in zip(safe.get(section, []), inspected.get(section, [])):
+                if isinstance(visible, dict) and isinstance(original.get("tokens"), int):
+                    visible["tokens"] = original["tokens"]
         return web.json_response(safe)
+
+    def _memory_access(self, request: web.Request) -> tuple[AdaptiveMemoryStore, str, set[int]]:
+        bot_id = request.match_info["bot_id"]
+        try:
+            runtime = self.manager.get_runtime(bot_id)
+        except KeyError:
+            raise web.HTTPNotFound() from None
+        store = self.manager._memory_store
+        if store is None or not hasattr(store, "load_memory_tree"):
+            raise web.HTTPServiceUnavailable(text="当前无法读取记忆存储")
+        return cast(AdaptiveMemoryStore, store), bot_id, set(runtime.profile.allowed_groups)
+
+    def _memory_response(self, payload: dict[str, Any]) -> web.Response:
+        secrets = tuple(self._secrets())
+        return web.json_response(
+            {
+                field: [
+                    redact_payload(_exact_memory_ids(item, field), secrets=secrets)
+                    for item in value
+                ]
+                if isinstance(value, list)
+                else redact_payload(_exact_memory_ids(value, field), secrets=secrets)
+                for field, value in payload.items()
+            }
+        )
+
+    async def _memory_tree(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        scope_type = request.query.get("scope_type", "group")
+        if scope_type not in {"group", "user"}:
+            raise web.HTTPBadRequest(text="记忆树范围无效")
+        scope_id = _parse_group_id(request.query.get("scope_id"))
+        if scope_type == "group":
+            _check_memory_group(scope_id, allowed)
+        budget = request.query.get("budget", "10")
+        if budget not in {"10", "30"}:
+            raise web.HTTPBadRequest(text="预算须为 10 或 30")
+        nodes, edges = await store.load_memory_tree(bot_id, cast(MemoryScope, scope_type), scope_id)
+        costs = memory_path_costs(nodes, edges, float(budget), deep_recall=budget == "30")
+        statuses = {node.id: node.status for node in nodes}
+        payload: dict[str, Any] = {
+            "scope_type": scope_type,
+            "scope_id": scope_id,
+            "budget": int(budget),
+            "nodes": [
+                dict(
+                    node.model_dump(mode="json", exclude={"embedding_json"}),
+                    path_cost=costs.get(node.id) if node.id is not None else None,
+                    visible_under_budget=node.id in costs,
+                )
+                for node in nodes
+            ],
+            "edges": [
+                dict(
+                    edge.model_dump(mode="json"),
+                    path_cost=costs[edge.parent_id] + edge.edge_cost
+                    if edge.parent_id in costs
+                    else None,
+                    status=statuses.get(edge.child_id),
+                    visible_under_budget=(
+                        edge.parent_id in costs
+                        and edge.child_id in costs
+                        and costs[edge.parent_id] + edge.edge_cost <= float(budget)
+                    ),
+                )
+                for edge in edges
+            ],
+        }
+        if "node_id" in request.query:
+            node_id = _parse_group_id(request.query["node_id"])
+            if node_id not in statuses:
+                raise web.HTTPNotFound(text="记忆节点不属于当前范围")
+            attributions, logs = await asyncio.gather(
+                store.load_memory_attributions(
+                    bot_id,
+                    group_id=scope_id if scope_type == "group" else None,
+                    source_node_id=node_id,
+                ),
+                store.load_dreaming_logs(bot_id),
+            )
+            payload["attributions"] = [
+                record.model_dump(mode="json")
+                for record in attributions
+                if not allowed or record.group_id in allowed
+            ]
+            payload["dreaming"] = [
+                _dreaming_log(log.model_dump(mode="json"), allowed, node_id)
+                for log in logs
+                if any(change.get("node_id") == node_id for change in log.changes)
+            ]
+        return self._memory_response(payload)
+
+    async def _memory_search(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        group_id = _optional_id(request, "group_id")
+        if group_id is not None:
+            _check_memory_group(group_id, allowed)
+        status = request.query.get("status")
+        if status not in {None, "active", "hot_shortcut", "folded_archive", "superseded"}:
+            raise web.HTTPBadRequest(text="记忆状态无效")
+        payload = await store.search_memory(
+            bot_id,
+            _memory_query(request),
+            group_id=group_id,
+            user_qq=_optional_id(request, "user_qq"),
+            status=cast(MemoryNodeStatus | None, status),
+            limit=_limit(request, 50, 50),
+        )
+        payload["scratchpad"] = [
+            item
+            for item in payload["scratchpad"]
+            if not allowed or item["scope_group_id"] in allowed
+        ]
+        payload["nodes"] = [
+            {key: value for key, value in item.items() if key != "embedding_json"}
+            for item in payload["nodes"]
+            if not allowed or item["scope_type"] == "user" or item["scope_group_id"] in allowed
+        ]
+        payload["users"] = [_public_user(item, allowed) for item in payload["users"]]
+        return self._memory_response(payload)
+
+    async def _memory_scratchpad(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        group_id = _parse_group_id(request.query.get("group_id"))
+        _check_memory_group(group_id, allowed)
+        now = datetime.now(UTC)
+        items = await store.load_scratchpad(bot_id, group_id)
+        return self._memory_response(
+            {
+                "items": [
+                    dict(
+                        item.model_dump(mode="json"),
+                        ttl_seconds=max(0, int((item.expires_at - now).total_seconds()))
+                        if item.expires_at
+                        else None,
+                    )
+                    for item in items
+                    if item.expires_at is None or item.expires_at > now
+                ],
+            }
+        )
+
+    async def _memory_users(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        query = _memory_query(request)
+        user_qq = _optional_id(request, "user_qq")
+        if user_qq is not None:
+            profiles = await store.load_global_profiles(bot_id, [user_qq])
+        else:
+            profiles = await store.search_global_profiles(bot_id, query, _limit(request, 25, 50))
+        users = []
+        for profile in profiles:
+            impressions = await store.load_group_impressions(bot_id, profile.user_qq)
+            users.append(
+                dict(
+                    _public_user(profile.model_dump(mode="json"), allowed),
+                    impressions=[
+                        item.model_dump(mode="json")
+                        for item in impressions
+                        if not allowed or item.group_id in allowed
+                    ],
+                )
+            )
+        return self._memory_response({"users": users})
+
+    async def _memory_dreaming(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        logs = await store.load_dreaming_logs(bot_id, limit=_limit(request, 50, 50))
+        return self._memory_response(
+            {
+                "logs": [_dreaming_log(log.model_dump(mode="json"), allowed) for log in logs],
+            }
+        )
 
     async def _traces(self, request: web.Request) -> web.Response:
         bot_id, group_id, outcome = _trace_filters(request)
@@ -527,6 +710,75 @@ class AdminServer:
         await _object_body(request)
         asyncio.get_running_loop().call_soon(self._request_restart)
         return web.json_response({"ok": True}, status=202)
+
+
+_MEMORY_ID_FIELDS = {
+    "id",
+    "group_id",
+    "scope_id",
+    "scope_group_id",
+    "origin_group_id",
+    "owner_user_qq",
+    "user_qq",
+    "source_node_id",
+    "scratchpad_id",
+    "node_id",
+    "superseded_node_id",
+    "superseded_by",
+    "parent_id",
+    "child_id",
+    "entity_qqs",
+}
+
+
+def _exact_memory_ids(value: Any, key: str = "") -> Any:
+    if isinstance(value, dict):
+        return {name: _exact_memory_ids(item, name) for name, item in value.items()}
+    if isinstance(value, list):
+        return [_exact_memory_ids(item, key) for item in value]
+    return str(value) if type(value) is int and key in _MEMORY_ID_FIELDS else value
+
+
+def _memory_query(request: web.Request) -> str:
+    query = request.query.get("q", "").strip()
+    if len(query) > 256:
+        raise web.HTTPBadRequest(text="检索词过长")
+    return query
+
+
+def _optional_id(request: web.Request, key: str) -> int | None:
+    return _parse_group_id(request.query[key]) if key in request.query else None
+
+
+def _check_memory_group(group_id: int, allowed: set[int]) -> None:
+    if allowed and group_id not in allowed:
+        raise web.HTTPNotFound(text="该群未获授权")
+
+
+def _public_user(profile: dict[str, Any], allowed: set[int]) -> dict[str, Any]:
+    if not allowed:
+        return profile
+    aliases = [alias for alias in profile["known_aliases"] if alias["group_id"] in allowed]
+    latest = max(aliases, key=lambda alias: alias["last_seen_at"], default=None)
+    return dict(profile, known_aliases=aliases, primary_alias=latest["alias"] if latest else "")
+
+
+def _dreaming_log(
+    record: dict[str, Any], allowed: set[int], node_id: int | None = None
+) -> dict[str, Any]:
+    changes = []
+    for change in record["changes"]:
+        group_id = change.get("group_id", change.get("origin_group_id"))
+        if group_id is None and change.get("scope_type") == "group":
+            group_id = change.get("scope_id")
+        if node_id is not None and change.get("node_id") != node_id:
+            continue
+        if allowed and group_id is not None and group_id not in allowed:
+            continue
+        if allowed and group_id is None and node_id is None and change.get("scope_type") != "user":
+            continue
+        changes.append(change)
+    return dict(record, changes=changes)
 
 
 def _parse_group_id(value: object) -> int:

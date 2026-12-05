@@ -5,6 +5,8 @@ import { ContextActions } from "../components/ContextActions";
 import type { GateStats, StatusPayload } from "../types";
 import { exactGroupId, formatBytes } from "../utils";
 
+const COALESCE_TIERS = { calm: "Calm", active: "Active", burst: "Burst", fast: "Fast" };
+
 function GateSummary({ stats }: { stats: GateStats }) {
   const total = stats.pass_count + stats.silent_count + stats.react_count;
   if (!total && !stats.veto_count) return null;
@@ -109,7 +111,7 @@ export function ControlView({
             <tr>
               <th>Bot 实例</th>
               <th>OneBot 连接</th>
-              <th>活跃群上下文</th>
+              <th>群上下文与合并窗口</th>
               <th>启用特性</th>
               <th>快捷操作</th>
             </tr>
@@ -148,6 +150,13 @@ export function ControlView({
                               <div className="mono">
                                 {groupId ? `群 ${groupId}` : "群号无法精确读取"} · {g.buffered_messages} 条 · ≈ {g.estimated_tokens.toLocaleString()} Token
                               </div>
+                              {g.coalesce_tier && typeof g.inbound_rate_per_min === "number" && (
+                                <div className="chips-row">
+                                  <span className="badge accent">{COALESCE_TIERS[g.coalesce_tier]}</span>
+                                  <span>R = {g.inbound_rate_per_min.toLocaleString()} 条/分钟</span>
+                                  {g.gate_deferred && <span className="badge filtered">RPM 暂缓门控</span>}
+                                </div>
+                              )}
                               {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={() => void refresh()} />}
                             </div>
                           );

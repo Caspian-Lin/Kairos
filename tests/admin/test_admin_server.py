@@ -21,15 +21,23 @@ from kairos.config import (
 )
 from kairos.gateway.onebot_ws import OneBotWSGateway
 from kairos.main import MultiBotManager
+from kairos.memory.pg_store import PgStore
 from kairos.models import (
     BotFsmState,
     ChatMessage,
     ContextSummary,
+    DreamingAuditRecord,
     LLMResult,
+    MemoryAttributionRecord,
+    MemoryScratchpadItem,
+    MemoryTreeEdge,
+    MemoryTreeNode,
     MessageSegment,
     PipelineStep,
     PipelineTrace,
     RawGroupEvent,
+    UserAlias,
+    UserGlobalProfile,
 )
 from kairos.protocols import LLMClient, MessageStore, SummaryStore
 from kairos.sandbox.workspace import BotWorkspaceSandbox
@@ -247,11 +255,12 @@ async def test_context_preview_uses_the_active_profile_and_real_group_session(ad
         async with client.post(endpoint, json={"group_id": 42}) as response:
             assert response.status == 200
             preview = await response.json()
-            assert preview["reminder"].startswith("本轮由 L1-b 放行。")
-            assert preview["reminder"].endswith("核对格式 [REDACTED]")
-            assert preview["has_session"] and "已有群消息" in preview["turns"][0]["content"]
-            assert preview["budget_tokens"] == 65536 and preview["total_tokens"] > 0
-            assert {"system_rules", "persona", "runtime_context"} <= {
+            zones = {part["zone"]: part["content"] for part in preview["zones"]}
+            assert list(zones) == ["A", "B", "C", "D1", "D2"]
+            assert "核对格式 [REDACTED]" in zones["D2"]
+            assert preview["has_session"] and "已有群消息" in zones["C"]
+            assert preview["total_tokens"] > 0
+            assert {"system_rules", "persona", "context_summary"} <= {
                 part["name"] for part in preview["system_sections"]
             }
             assert _TOKEN not in json.dumps(preview)
@@ -280,8 +289,8 @@ async def test_group_selection_includes_configured_groups_without_synthesizing_d
             assert response.status == 200
             preview = await response.json()
             assert preview["has_session"] is False
-            assert preview["system_sections"] and preview["turns"] == []
-            assert preview["reminder"] == ""
+            assert preview["system_sections"]
+            assert next(zone for zone in preview["zones"] if zone["zone"] == "C")["content"] == ""
     assert runtime.sessions == {}
 
 
@@ -405,8 +414,12 @@ async def test_context_preview_includes_live_manual_summary_without_auto_compact
     ):
         assert response.status == 200
         preview = await response.json()
-        assert preview["has_session"] and preview["turns"] == []
-        assert any("手动压缩生成的摘要" in item["content"] for item in preview["system_sections"])
+        assert preview["has_session"]
+        assert next(zone for zone in preview["zones"] if zone["zone"] == "C")["content"] == ""
+        assert any(
+            item["zone"] == "B" and "手动压缩生成的摘要" in item["content"]
+            for item in preview["zones"]
+        )
 
 
 def _append_human(session, msg_id: str, text: str, at: datetime):
@@ -734,3 +747,183 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
         if not service.done():
             controller.stop.set()
             await asyncio.wait_for(service, 3)
+
+
+async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
+    server, url, _ = admin
+    store = Mock(spec=PgStore)
+    server.manager._memory_store = store
+    group_id = 2**53 + 1
+    runtime = server.manager.get_runtime("1")
+    runtime.profile.allowed_groups = [group_id]
+    root, topic, leaf = group_id + 1, group_id + 2, group_id + 3
+    nodes = [
+        MemoryTreeNode(
+            id=node_id,
+            bot_id="1",
+            scope_type="group",
+            scope_group_id=group_id,
+            node_type=kind,
+            title=title,
+            status=status,
+        )
+        for node_id, kind, title, status in [
+            (root, "root", "记忆树", "active"),
+            (topic, "topic", "主题", "active"),
+            (leaf, "leaf", _TOKEN, "folded_archive"),
+        ]
+    ]
+    store.load_memory_tree.return_value = (
+        nodes,
+        [
+            MemoryTreeEdge(bot_id="1", parent_id=root, child_id=topic, edge_cost=3),
+            MemoryTreeEdge(bot_id="1", parent_id=topic, child_id=leaf, edge_cost=12),
+        ],
+    )
+    store.load_memory_attributions.return_value = [
+        MemoryAttributionRecord(
+            id=1,
+            bot_id="1",
+            group_id=group_id,
+            source_node_id=leaf,
+            reply_msg_id="m20",
+            reply_text="答复",
+        )
+    ]
+    store.load_dreaming_logs.return_value = [
+        DreamingAuditRecord(
+            id=1,
+            bot_id="1",
+            local_date=datetime.now(UTC).date(),
+            mode="active",
+            changes=[{"action": "adjust_edge", "node_id": leaf, "edge_cost": 12}],
+        )
+    ]
+    route = f"{url}/api/bots/1/memory/tree"
+    params = {"scope_type": "group", "scope_id": str(group_id)}
+    async with ClientSession() as client:
+        async with client.get(route, params=params) as response:
+            assert response.status == 401
+        async with client.get(route, params=params, headers=_AUTH) as response:
+            normal = await response.json()
+            assert response.status == 200 and normal["budget"] == 10
+            assert normal["nodes"][-1]["id"] == str(leaf)
+            assert normal["nodes"][-1]["title"] == "[REDACTED]"
+            assert normal["nodes"][-1]["visible_under_budget"] is False
+        async with client.get(
+            route, params={**params, "budget": "30", "node_id": str(leaf)}, headers=_AUTH
+        ) as response:
+            deep = await response.json()
+            assert response.status == 200 and deep["budget"] == 30
+            assert deep["nodes"][-1]["visible_under_budget"] is True
+            assert deep["nodes"][-1]["path_cost"] == deep["edges"][-1]["path_cost"] == 15
+            assert deep["attributions"][0]["source_node_id"] == str(leaf)
+            assert deep["dreaming"][0]["changes"][0]["node_id"] == str(leaf)
+        async with client.get(
+            route, params={**params, "scope_id": "42"}, headers=_AUTH
+        ) as response:
+            assert response.status == 404
+        async with client.get(route, params={**params, "budget": "20"}, headers=_AUTH) as response:
+            assert response.status == 400
+    store.load_memory_tree.assert_awaited_with("1", "group", group_id)
+
+
+async def test_memory_alias_search_scratchpad_and_dreaming_are_scoped(admin) -> None:
+    server, url, _ = admin
+    store = Mock(spec=PgStore)
+    server.manager._memory_store = store
+    runtime = server.manager.get_runtime("1")
+    runtime.profile.allowed_groups = [42]
+    now = datetime.now(UTC)
+    qq = 2**53 + 1
+    profile = UserGlobalProfile(
+        bot_id="1",
+        user_qq=qq,
+        primary_alias="受限昵称",
+        known_aliases=[
+            UserAlias(group_id=42, alias="原名", first_seen_at=now, last_seen_at=now),
+            UserAlias(group_id=43, alias="受限昵称", first_seen_at=now, last_seen_at=now),
+        ],
+    )
+    store.search_memory.return_value = {
+        "scratchpad": [],
+        "nodes": [],
+        "users": [profile.model_dump(mode="json")],
+    }
+    store.search_global_profiles.return_value = [profile]
+    store.load_group_impressions.return_value = []
+    store.load_scratchpad.return_value = [
+        MemoryScratchpadItem(
+            id=42,
+            bot_id="1",
+            scope_group_id=42,
+            origin="l2_note",
+            summary_text="等待更新",
+            expires_at=now + timedelta(minutes=60),
+        )
+    ]
+    store.load_dreaming_logs.return_value = [
+        DreamingAuditRecord(
+            id=1,
+            bot_id="1",
+            local_date=now.date(),
+            mode="dry_run",
+            changes=[
+                {"action": "skip_recalled", "group_id": 42, "count": 2},
+                {"action": "skip_recalled", "group_id": 43, "count": 3},
+            ],
+        )
+    ]
+    base = f"{url}/api/bots/1/memory"
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(f"{base}/search", params={"q": "原名"}) as response:
+            users = (await response.json())["users"]
+            assert response.status == 200
+            assert users[0]["user_qq"] == str(qq)
+            assert users[0]["primary_alias"] == "原名"
+            assert [alias["group_id"] for alias in users[0]["known_aliases"]] == ["42"]
+        async with client.get(f"{base}/users", params={"q": "原名"}) as response:
+            assert response.status == 200
+            assert (await response.json())["users"][0]["impressions"] == []
+        async with client.get(f"{base}/scratchpad", params={"group_id": "42"}) as response:
+            (item,) = (await response.json())["items"]
+            assert item["origin"] == "l2_note"
+            assert 3500 < item["ttl_seconds"] <= 3600
+        async with client.get(f"{base}/dreaming/logs") as response:
+            (log,) = (await response.json())["logs"]
+            assert log["mode"] == "dry_run"
+            assert [item["group_id"] for item in log["changes"]] == ["42"]
+    store.search_memory.assert_awaited_once_with(
+        "1", "原名", group_id=None, user_qq=None, status=None, limit=50
+    )
+
+
+async def test_group_context_gate_reason_is_independent_and_redacted(admin) -> None:
+    server, url, _ = admin
+    runtime = server.manager.get_runtime("1")
+    runtime.profile.gate.pass_reason_to_main = False
+    await runtime._get_session(42)
+    trace = _trace().model_copy(
+        update={
+            "steps": [
+                PipelineStep(
+                    stage="L1b_model_gate",
+                    status="ok",
+                    latency_ms=3,
+                    detail={"reason": f"判定 {_TOKEN}"},
+                )
+            ]
+        }
+    )
+    server.traces.record(trace)
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(f"{url}/api/bots/1/groups/42/context") as response:
+            data = await response.json()
+            assert response.status == 200
+            assert data["gate_reason"] == "判定 [REDACTED]"
+            zones = {part["zone"]: part for part in data["zones"]}
+            assert list(zones) == ["A", "B", "C", "D1", "D2"]
+            assert "判定" not in zones["D2"]["content"]
+            assert isinstance(zones["A"]["tokens"], int)
+        async with client.get(f"{url}/api/status") as response:
+            assert "energy" not in (await response.json())["bots"][0]["groups"][0]

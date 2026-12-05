@@ -35,7 +35,7 @@ export const STAGE_META: Record<
   L0_ingest: {
     code: "L0",
     title: "规范化与聚合",
-    subtitle: "映射发言人短 ID、合并连发、写入群缓冲",
+    subtitle: "映射发言人短 ID，写入 M0，按动态窗口合并",
     band: 1,
   },
   L1a_rule_gate: {
@@ -47,19 +47,19 @@ export const STAGE_META: Record<
   L1b_model_gate: {
     code: "L1-b",
     title: "模型门控",
-    subtitle: "为普通消息判断沉默、反馈或放行",
+    subtitle: "一次输出发言决定和表情意图",
     band: 1,
   },
   L1c_reaction: {
     code: "L1-c",
     title: "表情反馈",
-    subtitle: "独立模型选目标消息和表情，执行后回到门控",
+    subtitle: "一次批量匹配并派发表情",
     band: 1,
   },
   hot_memory_and_tools: {
     code: "HotContext",
     title: "读取热记忆",
-    subtitle: "读取历史记录中的热记忆和工具挂载",
+    subtitle: "读取统一 M1 工作台和工具",
     band: 1,
   },
   L2_context_build: {
@@ -169,7 +169,7 @@ export function reasonLabel(reason: unknown): string {
     model_gate: "普通消息进入模型门控",
     reaction_limit: "本轮反馈次数已用完",
     fsm_sleeping: "作息休眠拦截",
-    low_energy: "群精力不足",
+    provider_rpm_limit: "触发 RPM 上限，暂缓门控",
     peer_bot_limit: "同群 Bot 互聊达上限",
     cooldown: "处于发言冷却期",
     mention_only: "仅响应直接提及",
@@ -210,9 +210,9 @@ export function summarizeStep(step: PipelineStep): string {
     }
     case "L1b_model_gate": {
       if (step.status === "skipped") return reasonLabel(d.skip_reason || "gate_disabled");
-      const rounds = Array.isArray(d.rounds) ? `${d.rounds.length} 轮` : "";
+      const intents = Array.isArray(d.react_intents) ? `${d.react_intents.length} 个表情意图` : "";
       const reason = typeof d.reason === "string" && d.reason ? reasonLabel(d.reason) : "";
-      return [gateActionLabel(d.action), rounds, reason].filter(Boolean).join(" · ");
+      return [gateActionLabel(d.action), intents, reason].filter(Boolean).join(" · ");
     }
     case "L1c_reaction": {
       if (step.status === "skipped") return "未触发表情反馈";
@@ -260,7 +260,11 @@ export function summarizeStep(step: PipelineStep): string {
       if (d.vetoed) return "主模型选择沉默";
       if (d.repeated) return `复读拦截 (${d.max_similarity ?? "?"})`;
       if (d.action === "react") return `贴表情 ${emojiLabel(d.emoji_id)}`;
-      return `放行正文 · 相似度 ${d.max_similarity ?? 0}`;
+      const labels = [];
+      if (d.action === "reply") labels.push("放行正文");
+      if (d.think_hint || d.action === "think") labels.push("后台联想");
+      if (d.note_text || d.action === "note") labels.push("M1 便签");
+      return labels.length ? labels.join(" · ") : `相似度 ${d.max_similarity ?? 0}`;
     }
     case "L3_stale_check": {
       if (step.status === "skipped") return reasonLabel(d.skip_reason || "");
@@ -312,6 +316,6 @@ export function stepErrorSummary(step: PipelineStep): string {
       : detail.reason === "gate_fallback_open" ? "本轮已按配置放行" : "";
     return [status, fallback].filter(Boolean).join(" · ");
   }
-  if (step.stage === "L1c_reaction" && !error) return "没有表情反馈发送成功，请查看每轮执行结果";
+  if (step.stage === "L1c_reaction" && !error) return "没有表情反馈发送成功，请查看批量派发回执";
   return errorLabel(error);
 }
