@@ -337,6 +337,7 @@ class WebSubAgent:
             max_turns=config.max_turns,
             timeout_seconds=config.timeout_seconds,
             require_deliverable=True,
+            deliverable_prompt="请使用 finish_research 工具提交最终研究结果。",
         )
         self._skills = SkillStore(_DEFAULT_SKILL, skill_path=config.skill_path)
 

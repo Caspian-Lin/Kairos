@@ -72,3 +72,37 @@ async def test_loop_turn_wall_clock_and_tool_limits() -> None:
     llm.chat_completion.side_effect = lambda *_args, **_kwargs: completion("slow")
     loop = PiStyleAgentLoop(llm, "slot", max_turns=2, timeout_seconds=0.01)
     assert (await loop.run("system", "request", tools)).error_type == "TimeoutError"
+
+
+async def test_loop_per_tool_timeout_override_and_deliverable_prompt() -> None:
+    llm = Mock(spec=LLMClient)
+    llm.chat_completion.side_effect = [
+        completion(content="先想想"),
+        completion("long_step"),
+        completion("done"),
+    ]
+
+    async def long_step() -> SubAgentToolOutput:
+        await asyncio.sleep(0.03)
+        return SubAgentToolOutput("generated")
+
+    async def done() -> SubAgentToolOutput:
+        return SubAgentToolOutput("all set", stop=True, deliverable={"ok": True})
+
+    tools = [
+        SubAgentToolSpec("long_step", "", {}, long_step, timeout_seconds=0.5),
+        SubAgentToolSpec("done", "", {}, done),
+    ]
+    loop = PiStyleAgentLoop(
+        llm,
+        "slot",
+        max_turns=4,
+        timeout_seconds=2,
+        per_tool_timeout_seconds=0.01,
+        require_deliverable=True,
+        deliverable_prompt="请调用 done 提交成品。",
+    )
+    result = await loop.run("system", "request", tools)
+    assert result.summary == "all set" and result.payload == {"ok": True}
+    second_call_messages = llm.chat_completion.await_args_list[1].args[1]
+    assert second_call_messages[-1].content == "请调用 done 提交成品。"

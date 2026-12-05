@@ -25,6 +25,7 @@ class PiStyleAgentLoop:
         timeout_seconds: float,
         per_tool_timeout_seconds: float = 15.0,
         require_deliverable: bool = False,
+        deliverable_prompt: str = "请使用交付工具提交最终结果。",
     ) -> None:
         self._llm = llm
         self._model = model
@@ -32,6 +33,7 @@ class PiStyleAgentLoop:
         self._timeout = timeout_seconds
         self._tool_timeout = per_tool_timeout_seconds
         self._require_deliverable = require_deliverable
+        self._deliverable_prompt = deliverable_prompt
 
     async def run(
         self,
@@ -90,7 +92,7 @@ class PiStyleAgentLoop:
                                     role="assistant",
                                     content=response.content[:4000] or "（无正文）",
                                 ),
-                                ChatMessage(role="user", content="请使用交付工具提交研究结果。"),
+                                ChatMessage(role="user", content=self._deliverable_prompt),
                             )
                         )
                         continue
@@ -139,7 +141,10 @@ class PiStyleAgentLoop:
         try:
             if spec is None:
                 raise ValueError("Unknown tool")
-            async with asyncio.timeout(self._tool_timeout):
+            tool_timeout = (
+                spec.timeout_seconds if spec.timeout_seconds is not None else self._tool_timeout
+            )
+            async with asyncio.timeout(tool_timeout):
                 output = await spec.handler(**call.arguments)
         except Exception as exc:  # noqa: BLE001 - Isolate runner and tool failures from chat.
             error_type = type(exc).__name__

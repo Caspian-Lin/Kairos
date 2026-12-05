@@ -56,6 +56,7 @@ class SubAgentToolSpec:
     description: str
     parameters: dict[str, Any]
     handler: Callable[..., Awaitable[SubAgentToolOutput]]
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

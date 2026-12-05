@@ -1839,14 +1839,25 @@ class BotRuntime:
                     max_bubbles=self.profile.reply_max_bubbles,
                     note_max_chars=self.profile.memory.note_max_chars,
                     think_max_chars=self.profile.memory.associative_hint_max_chars,
+                    strict=self.profile.prompt_style == "strict",
+                    split_lines=True,
                     # The callback path strips async tags and has no submission step.
                 )
                 content, media = await self._resolve_media(processed.content)
+                artwork_relpath = callback.result_payload.get("artwork_path")
                 if media is not None and (
-                    media.kind != "image"
-                    or media.relpath != callback.result_payload.get("artwork_path")
+                    media.kind != "image" or media.relpath != artwork_relpath
                 ):
                     media = None
+                if (
+                    media is None
+                    and job.tool_name == "draw"
+                    and job.status == "succeeded"
+                    and isinstance(artwork_relpath, str)
+                    and images
+                    and images[0].local_path is not None
+                ):
+                    media = _Media("image", artwork_relpath, images[0].local_path)
                 if self._closing or self._context_superseded(
                     session, job.origin_context_generation
                 ):
@@ -1868,9 +1879,43 @@ class BotRuntime:
                     if delta >= 2
                     else snapshot.reply_targets.get(processed.action.target_msg_id or "")
                 )
-                msg_id = await self._send_bubble(session, content, media, reply_to)
+                bubbles = (
+                    split_reply_bubbles(
+                        content,
+                        max_bubbles=self.profile.reply_max_bubbles,
+                        strict=self.profile.prompt_style == "strict",
+                        split_lines=True,
+                    )
+                    if content
+                    else [""]
+                )
+                sent_ids: list[str] = []
+                for index, bubble in enumerate(bubbles):
+                    if index > 0:
+                        await asyncio.sleep(min(1.2, max(0.5, len(bubble) * 0.04)))
+                        if self._closing or self._context_superseded(
+                            session, job.origin_context_generation
+                        ):
+                            break
+                    sent_id = await self._send_bubble(
+                        session,
+                        bubble,
+                        media if index == 0 else None,
+                        reply_to if index == 0 else None,
+                    )
+                    sent_ids.append(sent_id)
+                if not sent_ids:
+                    await manager.suppress_delivery(job)
+                    return
+                msg_id = sent_ids[-1]
                 outcome = "DELIVERED"
-                detail.update(message_id=msg_id, reply_to_msg_id=reply_to, delta=delta)
+                detail.update(
+                    message_id=msg_id,
+                    message_ids=sent_ids,
+                    reply_to_msg_id=reply_to,
+                    delta=delta,
+                    media_relpath=media.relpath if media is not None else None,
+                )
                 # The gateway has acknowledged delivery. Finish recording it during shutdown.
                 receipt = asyncio.create_task(manager.mark_delivered(job, msg_id))
                 try:
@@ -1878,6 +1923,9 @@ class BotRuntime:
                 except asyncio.CancelledError:
                     await receipt
                     raise
+                self._schedule_output_memory(
+                    job.group_id, history, processed.think_hint, processed.note_text
+                )
                 self._queue_epoch(session)
         except Exception as exc:  # noqa: BLE001 - Callback errors stay off the ingress pipeline.
             outcome = "ERROR"

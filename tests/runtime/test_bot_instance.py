@@ -1825,3 +1825,66 @@ async def test_draw_callback_passes_approved_artwork_to_l2_and_sends_image(make_
         reply_to_msg_id=None,
     )
     assert runtime.sessions[_GROUP].buffer[-1].content == "小猫来了。 [图片:artworks/cat.png]"
+
+
+async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(
+    make_case, tmp_path
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from PIL import Image
+
+    from kairos.subagent.manager import AsyncToolManager
+    from kairos.subagent.types import SubAgentRunResult
+
+    profile = _profile()
+    profile.trigger_mode = "mention_only"
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    profile.subagents.enabled = True
+    profile.subagents.draw.enabled = True
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    root = runtime.workspace.root
+    artwork = root / "artworks" / "rain.png"
+    artwork.parent.mkdir(parents=True)
+    Image.new("RGB", (32, 32)).save(artwork)
+    receipt = asyncio.Event()
+
+    async def send_image(*_args, **_kwargs):
+        receipt.set()
+        return "artwork-auto"
+
+    case.sender.send_group_image = AsyncMock(side_effect=send_image)
+    runner = Mock(
+        run=AsyncMock(
+            return_value=SubAgentRunResult(
+                "雨夜小猫画好了",
+                {"artwork_path": "artworks/rain.png"},
+            )
+        )
+    )
+    runtime.async_tool_manager = AsyncToolManager(
+        profile.bot_id,
+        profile.subagents,
+        {"draw": runner},
+        root=tmp_path,
+    )
+
+    async def reply(_slot, messages, **_overrides):
+        if "<tool_callback " in messages[-1].content:
+            return _result("画好啦，我把背景调暖了一点。")
+        return _result("行，我去画。<|tool:draw:雨夜小猫|>")
+
+    case.llm.chat_completion.side_effect = reply
+    await case.manager.handle_group_event(_event("origin", mention=True, text="画张雨夜小猫"))
+    await asyncio.wait_for(case.sends.get(), timeout=2)
+    await asyncio.wait_for(receipt.wait(), timeout=2)
+    case.sender.send_group_image.assert_awaited_once_with(
+        1,
+        _GROUP,
+        artwork,
+        workspace_root=root,
+        caption="画好啦，我把背景调暖了一点。",
+        reply_to_msg_id=None,
+    )
