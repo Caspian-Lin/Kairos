@@ -513,6 +513,42 @@ class PgStore:
         )
         return [(row["id"], _normalized_message(row)) for row in rows]
 
+    async def search_group_messages(
+        self,
+        bot_id: str,
+        group_id: int,
+        terms: Sequence[str],
+        *,
+        exclude_msg_ids: Sequence[str] = (),
+        limit: int = 4,
+    ) -> list[NormalizedMessage]:
+        """Fallback search over persisted verbatim group chat archive."""
+        cleaned = list(dict.fromkeys(term.strip() for term in terms if len(term.strip()) >= 2))[:12]
+        if not cleaned or limit <= 0:
+            return []
+        patterns = [_search_pattern(term) for term in cleaned]
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT id, bot_id, group_id, msg_id, sender_qq, sender_alias, content,
+                   reply_to_msg_id, is_bot, created_at, event_kind
+            FROM group_messages
+            WHERE bot_id = $1 AND group_id = $2 AND event_kind = 'message'
+              AND NOT (msg_id = ANY($3::text[]))
+              AND (content ILIKE ANY($4::text[]) OR content % ANY($5::text[]))
+            ORDER BY (
+                SELECT count(*) FROM unnest($4::text[]) AS pat WHERE content ILIKE pat
+            ) DESC, created_at DESC, id DESC
+            LIMIT $6
+            """,
+            bot_id,
+            group_id,
+            list(exclude_msg_ids),
+            patterns,
+            cleaned,
+            _query_limit(limit),
+        )
+        return [_normalized_message(row) for row in rows]
+
     async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary:
         """Anchor on the last saved receipt after the caller has paused this group's writes."""
         if watermark.summary_text:

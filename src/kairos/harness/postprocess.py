@@ -12,7 +12,8 @@ SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
 _MEMORY_ACTION = re.compile(
-    r"<\|act:(think|note|recall)(?=[:|]|\Z)(.*?)(\|>|(?=<\|act:)|\Z)", re.DOTALL
+    r"<\|(?:act:(think|note|recall)|tool:(recall))(?=[:|]|\Z)(.*?)(\|>|(?=<\|(?:act|tool):)|\Z)",
+    re.DOTALL,
 )
 _CHAT_PREFIX = re.compile(
     r"(?<!\S)<?#[1-9]\d*[ \t]+\[(?:\d{2}-\d{2}[ \t]+)?(?:[01]\d|2[0-3]):[0-5]\d\]"
@@ -56,8 +57,9 @@ def _strip_memory_actions(text: str, limits: dict[str, int]) -> tuple[str, dict[
     actions: dict[str, str] = {}
 
     def capture(match: re.Match[str]) -> str:
-        kind, payload, closing = match.groups()
-        if closing != "|>" or not payload.startswith(":"):
+        act_kind, tool_kind, payload, closing = match.groups()
+        kind = act_kind or tool_kind
+        if not kind or closing != "|>" or not payload.startswith(":"):
             return ""
         if body := " ".join(payload[1:].split())[: limits[kind]].rstrip():
             actions.setdefault(kind, body)

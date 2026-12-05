@@ -27,7 +27,7 @@ from kairos.runtime.fsm import allows_reply_in_state
 
 _log = structlog.get_logger(__name__)
 _RATE_WINDOW_SECONDS = 60.0
-_MEDIA_MARKERS = re.compile(r"\[(?:图片|表情)\]")
+_MEDIA_MARKERS = re.compile(r"\[(?:图片|表情|QQ表情|表情包)(?::[^\[\]]+)?\]")
 _FILLER = re.compile(r"[哈呵嘿嗯哦噢啊喔额欸呃诶唉哇呀呜哼嘻嗷好6~～？?！!。…]+")
 _EMOJI = re.compile(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u200D\uFE0F]+")
 

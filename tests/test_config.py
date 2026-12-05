@@ -115,7 +115,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
         "idle_extract_min_messages": 6,
         "m1_max_items": 80,
         "m1_max_notes": 3,
-        "note_max_chars": 40,
+        "note_max_chars": 80,
         "snapshot_enabled": True,
         "m1_note_ttl_hours": 4.0,
         "memory_snapshot_max_tokens": 2400,

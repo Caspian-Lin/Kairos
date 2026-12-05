@@ -138,8 +138,8 @@ class ContextSnapshot:
                 elif allow_recall_action and not forced_reply_retry:
                     recall_guidance = (
                         "若 <working_memory> 为空、或已有条目与当前问题无关而缺少回答所需的过往事实、旧事或个人偏好，"
-                        "先不要直接答「不知道」或猜测，请仅输出 <|act:recall:检索词|> 检索长期记忆；"
-                        "系统会在下一轮立即提供检索结果，届时再正式回复。"
+                        "先不要直接答「不知道」或猜测，请仅输出 <|tool:recall:检索词|> 发起同步阻塞检索；"
+                        "系统会立即查完并把记忆交给你，届时再正式回复。"
                     )
             tail = _main_tail(
                 profile,
@@ -706,8 +706,13 @@ def _gate_tail(is_reply_to_bot: bool) -> str:
     quote_to_bot = "true" if is_reply_to_bot else "false"
     return (
         f"判断这一轮是否参与群聊。is_reply_to_bot={quote_to_bot}。\n"
-        '只输出一个 JSON 对象 {"speak":false,"react_intents":[],"reason":"简短原因"}。'
-        'react_intents 最多两项，每项为 {"target_msg_id":"#1","mood":"笑哭"}，'
+        '只输出一个 JSON 对象，格式如 {"speak":true,"react_intents":[],"reason":"简短原因"}。\n'
+        "决策原则：\n"
+        "1. 当对方在回应你、追问你、向你提建议/交代短期目标、聊到你感兴趣或接话更自然的话题时，优先 speak=true；"
+        "注意 speak=false 会立刻结束本轮，不会在贴表情后再补充发言。\n"
+        "2. 克制贴表情：已经决定 speak=true 时通常留空 react_intents=[]；"
+        "仅在确实无需发言、纯属轻量表态时才给 1 项 react_intents（最多两项）。\n"
+        '每项 react_intents 为 {"target_msg_id":"#1","mood":"情绪描述"}，'
         "目标必须是历史中带编号的群友发言。mood 不超过 80 字，reason 不超过 120 字。"
     )
 
@@ -735,12 +740,12 @@ def _main_tail(
     if force_reply:
         if (
             recall_guidance
-            and "act:recall:" in recall_guidance
+            and "tool:recall:" in recall_guidance
             and "禁止再次输出" not in recall_guidance
         ):
             lines.append(
                 "本轮由 L1-a 触发词或 @ 直达。信息足够时直接输出群聊回复正文；"
-                "若缺少历史事实，允许先输出 <|act:recall:关键词|> 触发深度检索后再答。"
+                "若缺少历史事实，允许先仅输出 <|tool:recall:关键词|> 触发同步深度检索后再答。"
             )
         else:
             lines.append("本轮由 L1-a 触发词或 @ 直达。必须输出群聊回复正文。")

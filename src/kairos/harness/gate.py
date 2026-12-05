@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from kairos.config import BotProfile
 from kairos.harness.context_builder import configured_reminder_text, format_system_reminder
+from kairos.harness.emoji_catalog import enrich_emoji_entry
 from kairos.harness.prompt_sections import format_system_rules
 from kairos.llm.router import CompletionDeadlines, CompletionTimeout
 from kairos.models import (
@@ -656,6 +657,8 @@ class ModelGate(PreparedGateHook):
                 role="system",
                 content=(
                     (rules + "\n\n" if rules else "") + "你在 L1-c 为已批准的反应意图匹配 QQ 表情。"
+                    "请结合每个候选表情的 name、mood 和 caption（含义与群聊语境用法）选出最贴切的一项，"
+                    "避免把带反讽意味的表情（如死鱼眼微笑）误用于真诚赞美。"
                     "只使用候选表情的 emoji_id 与 emoji_type，保持原目标消息，每条意图最多匹配一次。"
                     '输出 JSON，如 {"reactions":[{"target_msg_id":"' + example_target + '",'
                     '"emoji_id":"76","emoji_type":"1"}]}。没有匹配时返回空数组。'
@@ -674,7 +677,9 @@ class ModelGate(PreparedGateHook):
                             for intent in planned
                         ],
                         "candidate_emojis": [
-                            entry.model_dump(include={"emoji_id", "emoji_type", "name", "mood"})
+                            enrich_emoji_entry(entry).model_dump(
+                                include={"emoji_id", "emoji_type", "name", "mood", "caption"}
+                            )
                             for entry in entries.values()
                         ],
                     },

@@ -44,6 +44,7 @@ from kairos.models import (
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
     MemoryNote,
+    MemoryRecallHit,
     MemoryScratchpadItem,
     MemoryTreeEdge,
     MemoryTreeNode,
@@ -995,7 +996,7 @@ class AsyncMemoryWorker:
                 profile.bot_id,
                 group_id,
                 "l4c",
-                "L4-c 后台联想",
+                "L4-c 后台多跳联想",
                 source_msg_id=messages[-1].last_msg_id if messages else "",
             )
             with event.run():
@@ -1004,53 +1005,120 @@ class AsyncMemoryWorker:
                         names = current_speaker_names(messages)
                         nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
                         directory = _topic_directory(nodes)
+
+                    max_hops = 3
+                    tried_queries: list[str] = []
+                    seen_queries: set[str] = set()
+                    collected_hits: list[MemoryRecallHit] = []
+                    seen_node_ids: set[int] = set()
+                    hops_run = 0
+
                     with event.step("memory_model") as inference:
-                        result = await self._worker_json(
-                            profile,
-                            f"{group_id}:l4c",
-                            '生成最多三个检索词。仅输出 {"queries":["检索词"]}。',
-                            {
-                                "hint": hint,
-                                "recent": _dialogue(messages),
-                                "topics": directory,
-                            },
-                            system_rules=profile.system_rules.l4c,
-                            model_key=model_key,
-                            max_tokens=240,
-                        )
-                        queries = _strings(result.get("queries"), 3, 100) if result else []
-                        if not queries:
-                            inference.status = "filtered"
-                            event.outcome = "BACKGROUND_SKIPPED"
-                            return
-                    async with self._scratchpad_lock(profile.bot_id, group_id):
-                        with event.step("memory_search") as search:
-                            hits = await self._adaptive_providers[
+                        for hop in range(1, max_hops + 1):
+                            if hop == 1:
+                                payload: dict[str, Any] = {
+                                    "hint": hint,
+                                    "recent": _dialogue(messages),
+                                    "topics": directory,
+                                }
+                                prompt = (
+                                    "根据线索、近期对话和主题目录，生成最多三个检索词。"
+                                    "若怀疑还有隐式关联需查看本轮命中后再顺藤摸瓜，将 done 设为 false；"
+                                    '否则设为 true。仅输出 {"queries":["检索词"],"done":true}。'
+                                )
+                            else:
+                                payload = {
+                                    "hint": hint,
+                                    "hop": hop,
+                                    "recent": _dialogue(messages),
+                                    "topics": directory,
+                                    "tried_queries": tried_queries,
+                                    "found_so_far": [
+                                        {
+                                            "title": hit.node.title,
+                                            "summary": hit.node.summary_text[:140],
+                                        }
+                                        for hit in collected_hits[:6]
+                                    ],
+                                }
+                                prompt = (
+                                    "结合已找到的记忆(found_so_far)与主题目录，判断是否需要继续追查隐式关联线索。"
+                                    '够用或无新线索时输出 {"done":true,"queries":[]}；'
+                                    "需要继续深挖时输出最多三个未查过的新检索词，仅输出 JSON。"
+                                )
+                            result = await self._worker_json(
+                                profile,
+                                f"{group_id}:l4c",
+                                prompt,
+                                payload,
+                                system_rules=profile.system_rules.l4c,
+                                model_key=model_key,
+                                max_tokens=240,
+                            )
+                            raw_queries = _strings(result.get("queries"), 3, 100) if result else []
+                            new_queries = [q for q in raw_queries if q not in seen_queries]
+                            done = bool(result.get("done", True)) if result else True
+                            if not new_queries:
+                                if hop == 1:
+                                    inference.status = "filtered"
+                                    event.outcome = "BACKGROUND_SKIPPED"
+                                    return
+                                break
+                            hops_run = hop
+                            for q in new_queries:
+                                seen_queries.add(q)
+                                tried_queries.append(q)
+                            hop_hits = await self._adaptive_providers[
                                 profile.bot_id
                             ].recall_memory_tree(
                                 profile.bot_id,
                                 group_id,
                                 list(names),
                                 messages,
-                                query=" ".join(queries),
+                                deep_recall=hop > 1,
+                                query=" ".join(new_queries),
                             )
-                        search.detail["hits"] = len(hits)
-                        if not hits:
-                            search.status = "filtered"
-                            event.outcome = "BACKGROUND_SKIPPED"
-                        if hits:
+                            added = 0
+                            for hit in hop_hits:
+                                if hit.node.id is not None and hit.node.id not in seen_node_ids:
+                                    seen_node_ids.add(hit.node.id)
+                                    collected_hits.append(hit)
+                                    added += 1
+                            if done or len(collected_hits) >= 5 or (hop > 1 and added == 0):
+                                break
+                        inference.detail["hops_run"] = hops_run
+                        inference.detail["queries"] = tried_queries
+
+                    async with self._scratchpad_lock(profile.bot_id, group_id):
+                        with event.step("memory_search") as search:
+                            search.detail["hits"] = len(collected_hits)
+                            search.detail["hops_run"] = hops_run
+                            search.detail["queries"] = tried_queries
+                            if not collected_hits:
+                                search.status = "filtered"
+                                event.outcome = "BACKGROUND_SKIPPED"
+                        if collected_hits:
                             with event.step("memory_commit"):
                                 updated = await store.append_scratchpad(
                                     profile.bot_id,
                                     group_id,
                                     recall_items(
-                                        profile.bot_id, group_id, hits[:3], associative=True
+                                        profile.bot_id,
+                                        group_id,
+                                        collected_hits[:5],
+                                        associative=True,
                                     ),
                                     profile.memory,
                                 )
                                 self._put_scratchpad(profile.bot_id, group_id, updated)
 
         return self._schedule_adaptive("l4c_association", profile, group_id, associate)
+
+    def last_recall_trace(self, bot_id: str, group_id: int) -> dict[str, Any] | None:
+        provider = self._adaptive_providers.get(bot_id)
+        if provider is None or not hasattr(provider, "last_recall_trace"):
+            return None
+        return provider.last_recall_trace(bot_id, group_id)
 
     async def recall_on_demand(
         self,
@@ -1128,31 +1196,53 @@ class AsyncMemoryWorker:
                 deep_recall=True,
                 query=query,
             )
+            only_coarse_topics = bool(hits) and all(hit.node.node_type == "topic" for hit in hits)
             model_key = profile.association_model_key or profile.worker_model_key
-            if not hits and self._llm is not None and model_key:
+            expanded_queries: list[str] = []
+            if (not hits or only_coarse_topics) and self._llm is not None and model_key:
                 try:
                     async with asyncio.timeout(profile.memory.associative_timeout_seconds):
                         nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+                        payload: dict[str, Any] = {
+                            "query": query,
+                            "topics": _topic_directory(nodes),
+                        }
+                        if only_coarse_topics:
+                            payload["hop1_topics"] = [
+                                {
+                                    "title": hit.node.title,
+                                    "summary": hit.node.summary_text[:120],
+                                }
+                                for hit in hits[:3]
+                            ]
                         result = await self._worker_json(
                             profile,
                             f"{group_id}:deep_recall",
                             "参考主题目录，将查询改写成最多三个同义检索词或匹配的主题名。"
                             '仅输出 {"queries":["检索词"]}。',
-                            {"query": query, "topics": _topic_directory(nodes)},
+                            payload,
                             system_rules=profile.system_rules.l4c,
                             model_key=model_key,
                             max_tokens=240,
                         )
-                        queries = _strings(result.get("queries"), 3, 80) if result else []
-                        if queries:
-                            hits = await provider.recall_memory_tree(
+                        expanded_queries = _strings(result.get("queries"), 3, 80) if result else []
+                        if expanded_queries:
+                            second_hits = await provider.recall_memory_tree(
                                 profile.bot_id,
                                 group_id,
                                 list(names),
                                 messages,
                                 deep_recall=True,
-                                query=" ".join(queries),
+                                query=" ".join(expanded_queries),
                             )
+                            if second_hits:
+                                seen_ids = {hit.node.id for hit in hits if hit.node.id is not None}
+                                merged = list(hits)
+                                for hit in second_hits:
+                                    if hit.node.id is not None and hit.node.id not in seen_ids:
+                                        seen_ids.add(hit.node.id)
+                                        merged.append(hit)
+                                hits = merged if only_coarse_topics else second_hits
                 except Exception as exc:  # noqa: BLE001 - Expansion is a best-effort fallback.
                     _log.warning(
                         "memory_deep_expansion_failed",
@@ -1160,21 +1250,72 @@ class AsyncMemoryWorker:
                         group_id=group_id,
                         error_type=type(exc).__name__,
                     )
-            if not hits:
-                return []
-            updated = await store.append_scratchpad(
-                profile.bot_id,
-                group_id,
-                recall_items(profile.bot_id, group_id, hits),
-                profile.memory,
-            )
-            self._put_scratchpad(profile.bot_id, group_id, updated)
-        source_ids = {hit.node.id for hit in hits}
-        return render_scratchpad(
-            [item for item in updated if item.source_node_id in source_ids],
-            messages,
-            profile.memory,
-        )
+            if hits:
+                updated = await store.append_scratchpad(
+                    profile.bot_id,
+                    group_id,
+                    recall_items(profile.bot_id, group_id, hits),
+                    profile.memory,
+                )
+                self._put_scratchpad(profile.bot_id, group_id, updated)
+                source_ids = {hit.node.id for hit in hits}
+                return render_scratchpad(
+                    [item for item in updated if item.source_node_id in source_ids],
+                    messages,
+                    profile.memory,
+                )
+
+            # Tier-3 fallback: search verbatim persisted group_messages archive when tree misses.
+            if hasattr(store, "search_group_messages"):
+                archive_terms = _keywords((query, *expanded_queries), 12)
+                active_ids = [
+                    msg_id for msg in messages for msg_id in (msg.msg_id, msg.last_msg_id)
+                ]
+                try:
+                    archived = await store.search_group_messages(
+                        profile.bot_id,
+                        group_id,
+                        archive_terms,
+                        exclude_msg_ids=active_ids,
+                        limit=3,
+                    )
+                except (AttributeError, NotImplementedError, Exception):  # noqa: BLE001
+                    archived = []
+                if archived:
+                    archive_items = [
+                        MemoryScratchpadItem(
+                            bot_id=profile.bot_id,
+                            scope_group_id=group_id,
+                            origin="m2_recalled",
+                            source_msg_ids=[msg.last_msg_id],
+                            entity_qqs=[] if msg.is_bot else [msg.sender_qq],
+                            summary_text=(
+                                f"[历史原话 {msg.created_at:%m-%d %H:%M}] "
+                                f"{'我' if msg.is_bot else msg.sender_alias}: {msg.content[:140]}"
+                            ),
+                            cue_terms=archive_terms[:6],
+                        )
+                        for msg in archived
+                    ]
+                    updated = await store.append_scratchpad(
+                        profile.bot_id,
+                        group_id,
+                        archive_items,
+                        profile.memory,
+                    )
+                    self._put_scratchpad(profile.bot_id, group_id, updated)
+                    matched_ids = {msg.last_msg_id for msg in archived}
+                    return render_scratchpad(
+                        [
+                            item
+                            for item in updated
+                            if item.origin == "m2_recalled"
+                            and matched_ids.intersection(item.source_msg_ids)
+                        ],
+                        messages,
+                        profile.memory,
+                    )
+            return []
 
     def start_adaptive_jobs(self, profile: BotProfile) -> None:
         if not self._adaptive_allowed(profile):

@@ -6,12 +6,13 @@ import re
 from collections import defaultdict
 from collections.abc import Awaitable, Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 
 from kairos.config import MemoryConfig
 from kairos.harness.compactor import estimate_tokens
-from kairos.memory.embedding import cosine_similarity
+from kairos.memory.embedding import OpenAICompatibleEmbeddingClient, cosine_similarity
 from kairos.memory.lexical import (
     IndexedNodeInput,
     LexicalIndex,
@@ -57,12 +58,19 @@ __all__ = [
 
 
 async def request_embeddings(
-    client: EmbeddingClient | None, texts: Sequence[str]
+    client: EmbeddingClient | None,
+    texts: Sequence[str],
+    *,
+    is_query: bool = False,
 ) -> list[list[float]] | None:
     if client is None or not texts:
         return None
     try:
-        vectors = await client.embed(texts)
+        vectors = (
+            await client.embed_queries(texts)
+            if is_query and isinstance(client, OpenAICompatibleEmbeddingClient)
+            else await client.embed(texts)
+        )
         return vectors if vectors and len(vectors) == len(texts) else None
     except Exception as exc:  # noqa: BLE001 - Recall and consolidation can use lexical evidence.
         _log.warning("memory_embedding_failed", error_type=type(exc).__name__)
@@ -244,6 +252,10 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         self._adaptive_store = adaptive_store
         self._memory_config = memory_config
         self._embedding_client = embedding_client
+        self._last_recall_traces: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def last_recall_trace(self, bot_id: str, group_id: int) -> dict[str, Any] | None:
+        return self._last_recall_traces.get((bot_id, group_id))
 
     async def recall(
         self,
@@ -327,7 +339,9 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             else _semantic_query(scoped_messages, trigger_message)
         )
         vectors = await request_embeddings(
-            self._embedding_client, [query_text] if query_text else []
+            self._embedding_client,
+            [query_text] if query_text else [],
+            is_query=True,
         )
         query_embedding = vectors[0] if vectors else None
         budget = config.deep_budget if deep_recall else config.normal_budget
@@ -417,11 +431,13 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 candidates.append((doc_idx, node, owner, is_leaf, is_topic, paths[node.id]))
 
         lexical_index = LexicalIndex.build(index_inputs)
+        lexicon_hits = lexical_index.lexicon_matches(query_text) if query_text else []
         prepared_query = lexical_index.prepare_query(
             terms, priority_terms=priority_terms, query_text=query_text
         )
         user_set = set(users)
         semantic_floor = config.embedding.min_similarity
+        scored_debug: dict[int, tuple[float, float, float]] = {}
         for doc_idx, node, owner, is_leaf, is_topic, cost in candidates:
             lexical = lexical_index.score_prepared(
                 doc_idx,
@@ -444,6 +460,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             if is_topic:
                 relevance *= 0.85
             score = relevance - 0.03 * cost + min(0.15, max(0.0, node.utility_score) * 0.02)
+            if node.id is not None:
+                scored_debug[node.id] = (lexical, dense, score)
             results.append(
                 (
                     score,
@@ -472,6 +490,32 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 break
             if hit.node.id is not None and hit.node.node_type == "leaf":
                 covered_topics.update(parent_topics[hit.node.id])
+        self._last_recall_traces[(bot_id, group_id)] = {
+            "mode": "deep" if deep_recall else "on_demand",
+            "budget": budget,
+            "extracted_terms": list(terms),
+            "priority_terms": sorted(priority_terms)[:12],
+            "lexicon_hits": lexicon_hits[:12],
+            "semantic_query": query_text[:200],
+            "embedding_used": bool(query_embedding),
+            "embedding_dim": len(query_embedding) if query_embedding else None,
+            "candidate_count": len(candidates),
+            "matched_count": len(results),
+            "recalled_hits": [
+                {
+                    "node_id": hit.node.id,
+                    "node_type": hit.node.node_type,
+                    "scope_type": hit.node.scope_type,
+                    "title": hit.node.title,
+                    "summary_text": hit.node.summary_text[:160],
+                    "path_cost": round(hit.path_cost, 2),
+                    "lexical": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[0], 3),
+                    "dense": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[1], 3),
+                    "score": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[2], 3),
+                }
+                for hit in selected
+            ],
+        }
         return selected
 
     async def _recall_adaptive(

@@ -91,7 +91,7 @@ flowchart TB
 ### 4.2 Embedding 客户端与 Collapsed Hybrid 混合检索
 
 1. **可插拔 Embedding 客户端（[src/kairos/memory/embedding.py](../../src/kairos/memory/embedding.py)）**：
-   * `OpenAICompatibleEmbeddingClient` 自动补齐 `/embeddings` 路径，支持 `dimensions` 参数、按 `batch_size` 分批、`OrderedDict` 512 条内存 LRU 缓存、指数退避重试与 fail-open 返回 `None`。
+   * `OpenAICompatibleEmbeddingClient` 自动补齐 `/embeddings` 路径，支持 `dimensions`（可为 `null` 以兼容本地固定维度服务如 `llama.cpp`）、`query_prefix`（仅拼接在查询文本前、文档入库不拼接）、`max_input_chars` 自动截断（防止超长输入导致本地服务整批报错）、按 `batch_size` 分批、`OrderedDict` 512 条内存 LRU 缓存、指数退避重试与 fail-open 返回 `None`。
    * `MultiBotManager` 按 Bot 装配客户端并在 `reload()` / `shutdown()` 统一关闭连接池。
 2. **PG 候选预筛（[src/kairos/memory/pg_store.py](../../src/kairos/memory/pg_store.py)）**：
    * 新增 `load_memory_tree_candidates(...)`：SQL 侧先过滤 `status <> 'superseded'`（非深挖再过滤 `folded_archive`）；小树全量精确返回，大树（`> max_leaves=128`）通过 `cue_terms && $terms`、`entity_qqs && $users`、`summary_text % $query`（`pg_trgm`）并联合高效用/近期含向量叶子做有界并集，再补齐祖先 `topic`/`root` 与连通边，避免长期运行后全树拉取撑爆内存。
@@ -111,9 +111,10 @@ flowchart TB
 1. **`L4-a` 淘汰块与空闲提取**：
    * 除 Epoch 压缩、手动重置、04:00 扫尾外，新增每群防抖空闲计时器（`idle_extract_seconds` / `idle_extract_min_messages`），在 `reset_group` / `_invalidate_group` / `shutdown` 时安全取消。
    * 提示词明确写入价值门控（只留持久事实/规则、明确约定/承诺、稳定个人偏好与纠错，无干货返回空）与同义/上位 `cue_terms` 生成；`retain_ids` 与输出上限适配动态 `m1_max_items`。
-2. **`L4-b` 延迟效用归因 & `L4-c` / `recall_deep` 主题目录改写**：
+2. **`L4-b` 延迟效用归因 & `L4-c` 多跳联想 / `recall_deep` 自适应深挖**：
    * `L4-b` 维持延迟批评估与 `contradicted` 即时清缓存。
-   * `recall_deep` 先用 `B_deep=30` 跑混合检索；无命中时取群主题目录（含 `topic.title` + `summary_text` + 前 6 个 `cue_terms`）调一次轻量 JSON 改写查询词并复查，命中后尾追加进 `M1`。
+   * 同步阻塞 `<|tool:recall:检索词|>`（向下兼容 `<|act:recall:...>`）调用 `recall_deep`：先跑 `B_deep=30` 混合检索；无命中或仅命中粗粒度 `topic` 时，调轻量 `L4-c` 改写并复查（自适应 2 跳）；仍无树命中时自动降级检索 `group_messages` 历史原话归档兜底（Tier-3），结果写回 `M1` 后仅重调一次 `L2`。
+   * 异步附带 `<|act:think:线索|>`（仅可附在正常回复末尾，零延迟）触发后台 `L4-c` 自主多跳推理循环（`max_hops=3`，每跳携带 `found_so_far` 直至 `done=true`），串联出的隐式线索写入 `M1` 供下一轮使用。
 3. **`L4-d` Dreaming 防膨胀治理与零实体人物印象**：
    * **差量扫尾**：不再按 `watermark.updated_at.date() < day` 粗判跳过，始终用 `load_unextracted_messages` 按 `watermark` 查未抽取尾块（最新消息静默 `>= 90s` 即扫尾）。
    * **按群重试与隔离**：`_retry_dreaming_step` 对单群 `extract_epoch` / `_plan_promotions` / 压缩步骤提供指数退避重试，单群失败记录日志不中断其他群。

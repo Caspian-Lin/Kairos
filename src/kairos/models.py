@@ -216,6 +216,7 @@ class EmojiCatalogEntry(BaseModel):
     emoji_type: str = "1"
     name: str
     mood: str = ""
+    caption: str = ""
     source: Literal["qface", "napcat", "unicode", "observed"] = "qface"
     verified: bool = False
     consecutive_failures: int = Field(default=0, ge=0)

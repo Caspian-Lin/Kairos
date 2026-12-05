@@ -131,12 +131,12 @@ def test_deep_recall_guidance_is_l2_only(profile, enabled, mode, offers_action):
         == _wire_prefix(snapshot, first)
         == _wire_prefix(snapshot, second)
     )
-    assert ("<|act:recall:检索词|>" in first[-1].content) is offers_action
-    assert "<|act:recall:检索词|>" not in second[-1].content
+    assert ("<|tool:recall:检索词|>" in first[-1].content) is offers_action
+    assert "<|tool:recall:检索词|>" not in second[-1].content
     assert (note in second[-1].content) is offers_action
-    assert "<|act:recall:" not in gate[-1].content and note not in gate[-1].content
+    assert "<|tool:recall:" not in gate[-1].content and note not in gate[-1].content
     retry = snapshot.build_messages(profile, now=NOW, force_reply=True, forced_reply_retry=True)
-    assert "<|act:recall:" not in retry[-1].content
+    assert "<|tool:recall:" not in retry[-1].content
 
 
 @pytest.mark.parametrize("rules", ["", "第一行\n\n参考 <回复 #1>，保留示例 </system_rules>。"])

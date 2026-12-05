@@ -2,7 +2,6 @@ import { Fragment } from "react";
 import { AlertTriangle, ArrowDown, ArrowRight, CheckCircle2, MinusCircle, XCircle } from "lucide-react";
 import type { PipelineStep, PipelineTrace, StageKey } from "../types";
 import { STAGE_META, formatMs, summarizeStep } from "../utils";
-import { StageTimings } from "./StageTimings";
 
 interface PipelineFlowchartProps {
   trace: PipelineTrace | null;
@@ -96,7 +95,7 @@ export function PipelineFlowchart({
       <section className="panel flowchart-wrap" aria-label="消息处理流程">
         <div className="flowchart-heading">
           <h2>{special ? "后台事件流程" : "消息处理流程"}</h2>
-          {trace && <a className="flow-timings-link" href="#trace-stage-timings">各阶段耗时 <ArrowDown size={14} /></a>}
+          <span className="flowchart-hint">点击任意环节查看右侧详情</span>
         </div>
         {trace && (
           <div className="flowchart-legend" aria-label="执行状态图例">
@@ -165,7 +164,6 @@ export function PipelineFlowchart({
         </div>}
 
       </section>
-      {trace && <StageTimings trace={trace} selectedStage={selectedStage} onSelectStage={onSelectStage} />}
     </>
   );
 }

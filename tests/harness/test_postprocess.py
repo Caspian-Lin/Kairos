@@ -119,3 +119,18 @@ def test_recall_preserves_silence_reaction_and_repeat_handling() -> None:
     repeated = process_llm_output("明天见" + recall, ["明天见"])
     assert repeated.repeated_dropped and repeated.content == ""
     assert repeated.recall_query == "旧线索"
+
+
+def test_tool_recall_syntax_is_primary_and_cleanly_stripped() -> None:
+    standalone = process_llm_output("<|tool:recall:   苔鲸-47Q9\n 接头口令  |>", [])
+    assert standalone.action.action == ActionType.RECALL
+    assert standalone.content == ""
+    assert standalone.recall_query == "苔鲸-47Q9 接头口令"
+
+    mixed = process_llm_output("我先想想。<|tool:recall:上次聚餐|><|act:note:查聚餐|>", [])
+    assert mixed.content == "我先想想。"
+    assert mixed.recall_query == "上次聚餐"
+    assert mixed.note_text == "查聚餐"
+
+    broken = process_llm_output("好的。<|tool:recall:   |> <|tool:recall:未闭合", [])
+    assert broken.content == "好的。" and broken.recall_query is None

@@ -3055,3 +3055,141 @@ details.operation-json { margin-top: var(--space-2); padding: var(--space-2); }
   .memory-overview { animation: none; }
   .memory-view .memory-stage-button:hover { transform: none; }
 }
+
+/* Pipeline Inspector & Merged Collapsible Timings */
+@media (min-width: 1220px) {
+  .trace-layout[data-focused="false"] .trace-workspace {
+    grid-template-columns: minmax(0, 1.05fr) minmax(360px, 0.95fr);
+    gap: var(--space-3);
+    align-items: start;
+  }
+  .trace-layout[data-focused="false"] .trace-selection {
+    position: sticky;
+    top: calc(var(--header-height) + 0.5rem);
+    max-height: calc(100dvh - var(--header-height) - 1.25rem);
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+}
+
+.flowchart-hint {
+  font-size: var(--text-caption);
+  color: var(--ink-muted);
+}
+
+.merged-timings {
+  overflow: hidden;
+}
+
+.merged-timings-toggle {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: 10px var(--panel-inset);
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-subtle);
+  color: var(--ink);
+  text-align: left;
+}
+.merged-timings-toggle:hover {
+  background: var(--surface-hover, var(--surface));
+}
+.merged-timings-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-meta);
+  font-weight: 650;
+}
+.merged-timings-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  font-size: var(--text-caption);
+  color: var(--ink-secondary);
+}
+.merged-timings-summary strong {
+  color: var(--ink);
+}
+.merged-timings-body {
+  border-top: 1px solid var(--line);
+}
+.merged-stage-op-timings {
+  border-top: 1px solid var(--line);
+  padding: var(--space-3) var(--panel-inset);
+  background: var(--surface-subtle);
+}
+.merged-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+  font-size: var(--text-meta);
+}
+
+.stage-focus-banner {
+  padding: 10px 12px;
+  border: 1px solid var(--accent-border, var(--line));
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft, var(--surface-subtle));
+  display: grid;
+  gap: 6px;
+}
+.stage-focus-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-meta);
+}
+.stage-focus-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--text-caption);
+  color: var(--ink-secondary);
+}
+.stage-focus-reason {
+  margin: 0;
+  font-size: var(--text-meta);
+  color: var(--ink);
+  line-height: 1.5;
+}
+
+.memory-trace-box {
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+  display: grid;
+  gap: 8px;
+}
+.memory-trace-query {
+  margin: 0;
+  font-size: var(--text-meta);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.memory-term-groups {
+  display: grid;
+  gap: 6px;
+}
+.memory-read-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 8px;
+}
+
+.raw-vs-parsed-grid {
+  display: grid;
+  gap: var(--space-2);
+}
+@media (min-width: 1520px) {
+  .raw-vs-parsed-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
