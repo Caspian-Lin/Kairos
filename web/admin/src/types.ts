@@ -290,6 +290,10 @@ export type MemoryScope = "group" | "user";
 export type MemoryBudget = 10 | 30;
 export type MemoryStatus = "active" | "hot_shortcut" | "folded_archive" | "superseded";
 export type MemoryOrigin = "l4a_fact" | "m2_recalled" | "l4c_assoc" | "l2_note";
+export type MemoryVerdict = "pending" | "used_positive" | "ignored" | "contradicted";
+export type DreamingMode = "off" | "dry_run" | "active";
+export type DreamingAction = "promote" | "supersede" | "adjust_edge" | "compact_topic"
+  | "drop_low_salience" | "skip_recalled" | "update_user_root_impression";
 
 export interface MemoryNode {
   id: string;
@@ -302,7 +306,16 @@ export interface MemoryNode {
   node_type: "root" | "topic" | "leaf";
   cue_terms: string[];
   source_msg_ids: string[];
+  entity_qqs: string[];
+  has_embedding?: boolean;
+  embedding_dim?: number;
+  utility_score: number;
+  superseded_by: string | null;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
   path_cost: number | null;
+  full_path_cost?: number | null;
   visible_under_budget: boolean;
 }
 
@@ -323,12 +336,22 @@ export interface MemoryNote {
   summary_text: string;
   source_node_id: string | null;
   ttl_seconds?: number | null;
+  cue_terms: string[];
+  source_msg_ids: string[];
+  entity_qqs: string[];
+  corrected: boolean;
+  created_at: string;
+  last_accessed_at: string | null;
+  expires_at: string | null;
+  consolidated_at: string | null;
 }
 
 export interface MemoryUser {
   user_qq: string;
   primary_alias: string;
   global_traits_summary: string;
+  root_impression?: string;
+  user_leaf_count?: number;
   known_aliases: {
     group_id: string;
     alias: string;
@@ -340,29 +363,54 @@ export interface MemoryUser {
 
 export interface MemoryAttribution {
   id: string;
-  verdict: "pending" | "used_positive" | "ignored" | "contradicted";
+  verdict: MemoryVerdict;
   group_id: string;
+  source_node_id: string;
   reply_msg_id: string;
+  reply_text: string;
   reason: string;
+  created_at: string;
   decided_at: string | null;
+  applied_at: string | null;
+}
+
+export interface MemoryEvidence {
+  msg_id: string;
+  last_msg_id: string;
+  sender_qq: string;
+  sender_alias: string;
+  content: string;
+  created_at: string;
+  is_bot: boolean;
+}
+
+export interface DreamingChange {
+  action?: string;
+  node_id?: string;
+  superseded_node_id?: string | null;
+  topic_id_text?: string;
+  new_leaf_id_text?: string;
+  compacted_leaf_ids_text?: string[];
+  scope_id?: string;
+  scope_type?: MemoryScope;
+  owner_user_qq?: string;
+  title?: string;
+  summary_text?: string;
+  edge_cost?: number;
+  from_cost?: number;
+  status?: MemoryStatus;
+  hot_shortcut?: boolean;
+  group_id?: string;
+  origin_group_id?: string;
+  count?: number;
 }
 
 export interface DreamingLog {
   id: string;
   local_date: string;
-  mode: "dry_run" | "active";
-  changes: {
-    action?: string;
-    node_id?: string;
-    superseded_node_id?: string | null;
-    title?: string;
-    edge_cost?: number;
-    from_cost?: number;
-    status?: MemoryStatus;
-    hot_shortcut?: boolean;
-    group_id?: string;
-    count?: number;
-  }[];
+  mode: Exclude<DreamingMode, "off">;
+  created_at: string;
+  changes: DreamingChange[];
 }
 
 export interface MemoryTree {
@@ -373,10 +421,89 @@ export interface MemoryTree {
   edges: MemoryEdge[];
   attributions?: MemoryAttribution[];
   dreaming?: DreamingLog[];
+  evidence_messages?: MemoryEvidence[];
 }
 
 export interface MemorySearch {
   scratchpad: MemoryNote[];
   nodes: MemoryNode[];
   users: MemoryUser[];
+}
+
+export interface MemoryUsersPage {
+  users: MemoryUser[];
+  next_cursor?: string | null;
+}
+
+export interface MemoryConfig {
+  enabled: boolean;
+  m0_ring_buffer_size: number;
+  m1_max_items: number;
+  m1_max_notes: number;
+  m1_snapshot_max_tokens: number;
+  m1_snapshot_enabled: boolean;
+  warm_trigger_messages: number;
+  on_demand_recall_enabled: boolean;
+  on_demand_timeout_seconds: number;
+  deep_recall_mode: "action" | "tool" | "off";
+  normal_budget: number;
+  deep_budget: number;
+  idle_extract_seconds: number;
+  idle_extract_min_messages: number;
+  dreaming_mode: DreamingMode;
+  dreaming_hour_local: number;
+  embedding: {
+    enabled: boolean; provider: string; model: string; dimensions: number | null; min_similarity: number;
+  };
+  model_slots: Record<"l4a" | "l4b" | "l4c" | "l4d", string | null>;
+}
+
+export interface MemoryOverview {
+  config: MemoryConfig;
+  m0: {
+    group_id: string;
+    buffer_messages: number;
+    ring_buffer_size: number;
+    summaries_count: number;
+    watermark: { covered_until_msg_id: string; covered_until_at: string; updated_at: string } | null;
+  } | null;
+  m1: {
+    total_items: number;
+    max_items: number;
+    estimated_tokens: number;
+    max_tokens: number;
+    by_origin: Record<MemoryOrigin, number>;
+    corrected_count: number;
+    expiring_count: number;
+  } | null;
+  m2: {
+    total_nodes: number;
+    topics: number;
+    leaves: number;
+    by_status: Record<MemoryStatus, number>;
+    embedded_nodes: number;
+    embeddable_nodes: number;
+    shortcut_edges: number;
+    known_users_count: number;
+  } | null;
+  l4: {
+    attributions: Record<MemoryVerdict, number> & { total: number; recent: MemoryAttribution[] };
+    dreaming_latest: (Omit<DreamingLog, "changes"> & {
+      total_changes: number;
+      by_action: Record<DreamingAction, number>;
+    }) | null;
+    recent_events: MemoryEvent[];
+  };
+}
+
+export interface MemoryEvent {
+  trace_id: string;
+  event_type: "message" | "l4a" | "l4b" | "l4c" | "l4d" | "note";
+  group_id: string;
+  started_at: string;
+  total_latency_ms: number;
+  outcome: string;
+  input_preview: string;
+  summary: string;
+  steps: PipelineStep[];
 }

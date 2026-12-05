@@ -3,10 +3,11 @@ import type {
   DreamingLog,
   MemoryBudget,
   MemoryNote,
+  MemoryOverview,
   MemoryScope,
   MemorySearch,
   MemoryTree,
-  MemoryUser,
+  MemoryUsersPage,
   ConfigYaml,
   ContextOperationResult,
   HistoryPage,
@@ -105,11 +106,12 @@ export interface ApiClient {
   ) => Promise<RequestContext>;
   resetContext: (botId: string, groupId: string, clearHot: boolean) => Promise<ContextOperationResult>;
   compactContext: (botId: string, groupId: string) => Promise<ContextOperationResult>;
+  getMemoryOverview: (botId: string, groupId: string, signal?: AbortSignal) => Promise<MemoryOverview>;
   getMemoryTree: (botId: string, scope: MemoryScope, scopeId: string, budget: MemoryBudget,
     nodeId?: string, signal?: AbortSignal) => Promise<MemoryTree>;
   searchMemory: (botId: string, query: URLSearchParams, signal?: AbortSignal) => Promise<MemorySearch>;
   getMemoryScratchpad: (botId: string, groupId: string, signal?: AbortSignal) => Promise<{items: MemoryNote[]}>;
-  getMemoryUsers: (botId: string, userQQ: string, signal?: AbortSignal) => Promise<{users: MemoryUser[]}>;
+  getMemoryUsers: (botId: string, userQQ: string, signal?: AbortSignal, afterQQ?: string) => Promise<MemoryUsersPage>;
   getDreamingLogs: (botId: string, signal?: AbortSignal) => Promise<{logs: DreamingLog[]}>;
   getWorkspace: (botId: string, signal?: AbortSignal) => Promise<WorkspacePayload>;
   getWorkspaceImage: (botId: string, relPath: string, signal?: AbortSignal) => Promise<Blob>;
@@ -238,6 +240,8 @@ export function createApiClient(
         method: "POST",
         body: "{}",
       }),
+    getMemoryOverview: (botId, groupId, signal) =>
+      getJson<MemoryOverview>(memoryPath(botId, "overview", groupId ? new URLSearchParams({ group_id: groupId }) : undefined), { signal }),
     getMemoryTree: (botId, scope, scopeId, budget, nodeId, signal) => {
       const params = new URLSearchParams({ scope_type: scope, scope_id: scopeId, budget: String(budget) });
       if (nodeId) params.set("node_id", nodeId);
@@ -246,8 +250,10 @@ export function createApiClient(
     searchMemory: (botId, query, signal) => getJson<MemorySearch>(memoryPath(botId, "search", query), { signal }),
     getMemoryScratchpad: (botId, groupId, signal) =>
       getJson<{items: MemoryNote[]}>(memoryPath(botId, "scratchpad", new URLSearchParams({group_id: groupId})), { signal }),
-    getMemoryUsers: (botId, userQQ, signal) =>
-      getJson<{users: MemoryUser[]}>(memoryPath(botId, "users", new URLSearchParams({user_qq: userQQ})), { signal }),
+    getMemoryUsers: (botId, userQQ, signal, afterQQ = "") => {
+      const params = userQQ ? new URLSearchParams({ user_qq: userQQ }) : new URLSearchParams({ after_qq: afterQQ, limit: "50" });
+      return getJson<MemoryUsersPage>(memoryPath(botId, "users", params), { signal });
+    },
     getDreamingLogs: (botId, signal) => getJson<{logs: DreamingLog[]}>(memoryPath(botId, "dreaming/logs"), { signal }),
     getWorkspace: (botId, signal) =>
       getJson<WorkspacePayload>(`/api/bots/${encodeURIComponent(botId)}/workspace`, { signal }),
