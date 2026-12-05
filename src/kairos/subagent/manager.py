@@ -104,7 +104,14 @@ class AsyncToolManager:
         job_id = uuid4().hex
         if tool.name == "draw" and self._draw_max_file_bytes is not None:
             workspace = JobWorkspace(
-                self._root, self.bot_id, job_id, max_file_bytes=self._draw_max_file_bytes
+                self._root,
+                self.bot_id,
+                job_id,
+                max_file_bytes=self._draw_max_file_bytes,
+                max_total_bytes=max(
+                    12 * 1024**2,
+                    self._draw_max_file_bytes * (self._config.draw.max_generations + 1),
+                ),
             )
         else:
             workspace = JobWorkspace(self._root, self.bot_id, job_id)
