@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from secrets import compare_digest
 from typing import Any, Never
@@ -18,7 +19,7 @@ import structlog
 from aiohttp import WSCloseCode, WSMsgType, web
 
 from kairos.config import OneBotWSConfig
-from kairos.models import MessageSegment, RawGroupEvent
+from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
 from kairos.telemetry.log_buffer import redact_payload
 
 _log = structlog.get_logger()
@@ -49,11 +50,14 @@ class OneBotWSGateway:
         self,
         config: OneBotWSConfig,
         on_group_event: Callable[[RawGroupEvent], Awaitable[None]] | None = None,
+        *,
+        on_emoji_like_notice: Callable[[EmojiLikeNoticeEvent], Awaitable[None]] | None = None,
     ) -> None:
         self.config = config
         self.on_group_event = on_group_event
         self.on_bot_online: Callable[[int], Awaitable[None]] | None = None
         self.on_group_poke: Callable[[int, int], Awaitable[None]] | None = None
+        self.on_emoji_like_notice = on_emoji_like_notice
         self.pending_echoes: dict[str, _PendingEcho] = {}
         self._connections: dict[int, web.WebSocketResponse] = {}
         self._sockets: set[web.WebSocketResponse] = set()
@@ -218,6 +222,17 @@ class OneBotWSGateway:
             if pending.socket is socket and not pending.future.done():
                 pending.future.set_result(payload)
             return
+        if (
+            payload.get("post_type") == "notice"
+            and payload.get("notice_type") == "group_msg_emoji_like"
+        ):
+            callback_emoji = self.on_emoji_like_notice
+            if callback_emoji is not None:
+                for notice in _group_emoji_like_events(self_id, payload):
+                    self._track(
+                        self._dispatch_status(self_id, socket, partial(callback_emoji, notice))
+                    )
+            return
         if (callback_poke := self.on_group_poke) is not None:
             group_id = _group_poke_target(self_id, payload)
             if group_id is not None:
@@ -344,20 +359,33 @@ class OneBotWSGateway:
         return None
 
     async def set_msg_emoji_like(
-        self, self_id: int, message_id: str, emoji_id: str, *, set_like: bool = True
+        self,
+        self_id: int,
+        message_id: str,
+        emoji_id: str,
+        *,
+        set_like: bool = True,
+        emoji_type: str | None = None,
     ) -> None:
         if not isinstance(message_id, str) or not message_id.strip():
             raise ValueError("message_id must be a non-empty string")
         if not isinstance(emoji_id, str) or not emoji_id.strip():
             raise ValueError("emoji_id must be a non-empty string")
-        await self._call_action(
+        params = {"message_id": message_id.strip(), "emoji_id": emoji_id.strip(), "set": set_like}
+        if emoji_type is not None:
+            if not isinstance(emoji_type, str) or not emoji_type.strip():
+                raise ValueError("emoji_type must be a non-empty string")
+            params["emoji_type"] = emoji_type.strip()
+        response = await self._call_action(
             self_id,
             "set_msg_emoji_like",
-            {"message_id": message_id.strip(), "emoji_id": emoji_id.strip(), "set": set_like},
+            params,
             "set a message emoji reaction",
             message_id=message_id.strip(),
             emoji_id=emoji_id.strip(),
         )
+        if isinstance(data := response.get("data"), dict) and data.get("result") is False:
+            raise OneBotSendError(f"Bot {self_id} rejected the set_msg_emoji_like action")
 
     async def _call_action(
         self,
@@ -574,6 +602,56 @@ def _group_poke_target(self_id: int, payload: dict[str, Any]) -> int | None:
     if group_id > 0 and target == self_id and sender != self_id:
         return group_id
     return None
+
+
+def _group_emoji_like_events(self_id: int, payload: dict[str, Any]) -> list[EmojiLikeNoticeEvent]:
+    try:
+        group_id = _integer(payload["group_id"])
+        user_qq = _integer(payload["user_id"])
+        message_id = _message_id(payload["message_id"]).strip()
+        is_add = payload["is_add"]
+        if group_id <= 0 or user_qq <= 0 or not message_id or type(is_add) is not bool:
+            raise ValueError("Invalid emoji notice")
+    except (KeyError, ValueError):
+        _log.warning("onebot_invalid_emoji_like_notice", self_id=self_id)
+        return []
+
+    likes = payload.get("likes")
+    if likes is None:
+        likes = [payload]
+    if not isinstance(likes, list):
+        return []
+    events = []
+    seen = set()
+    for like in likes:
+        if not isinstance(like, dict):
+            continue
+        try:
+            emoji_id = _message_id(like["emoji_id"]).strip()
+            raw_type = like.get("emoji_type", payload.get("emoji_type"))
+            emoji_type = None if raw_type is None else _message_id(raw_type).strip()
+            if not emoji_id.isascii() or not emoji_id.isdigit() or len(emoji_id) > 12:
+                continue
+            if emoji_type is not None and emoji_type not in {"1", "2"}:
+                continue
+        except (KeyError, ValueError):
+            continue
+        key = (emoji_id, emoji_type)
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append(
+            EmojiLikeNoticeEvent(
+                self_id=self_id,
+                group_id=group_id,
+                message_id=message_id,
+                user_qq=user_qq,
+                emoji_id=emoji_id,
+                emoji_type=emoji_type,
+                is_add=is_add,
+            )
+        )
+    return events
 
 
 def _group_event(self_id: int, payload: dict[str, Any]) -> RawGroupEvent:
