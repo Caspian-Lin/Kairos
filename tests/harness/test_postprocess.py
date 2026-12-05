@@ -134,3 +134,22 @@ def test_tool_recall_syntax_is_primary_and_cleanly_stripped() -> None:
 
     broken = process_llm_output("好的。<|tool:recall:   |> <|tool:recall:未闭合", [])
     assert broken.content == "好的。" and broken.recall_query is None
+
+
+def test_bare_and_trailing_chat_metadata_are_stripped_and_flagged() -> None:
+    trailing = process_llm_output("QQ安全检查又开始了？\n\n<#59 [12-05 18:16]>", [])
+    assert trailing.content == "QQ安全检查又开始了？"
+    assert trailing.stripped_metadata is True
+
+    bare = process_llm_output("快去睡吧。\n<#40>不然明天头发该掉光了。\n<#41>", [])
+    assert bare.content == "快去睡吧。\n不然明天头发该掉光了。"
+    assert bare.stripped_metadata is True
+
+    strict_echo = process_llm_output("收到。\n<#12 [18:16]>", [], strict=True)
+    assert strict_echo.content == "收到。"
+    assert strict_echo.stripped_metadata is True
+
+    clean = process_llm_output("<回复 #34> 好呀", [])
+    assert clean.content == "好呀"
+    assert clean.action.target_msg_id == "#34"
+    assert clean.stripped_metadata is False

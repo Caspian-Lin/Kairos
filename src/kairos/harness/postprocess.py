@@ -20,6 +20,10 @@ _CHAT_PREFIX = re.compile(
     r"[ \t]*(?:\[U\d+:[^\]\r\n]*\][ \t]*[:：]?[ \t]*)?"
     r"(?:[（(]回复[ \t]+#[1-9]\d*[)）])?>?[ \t]*"
 )
+_BARE_CHAT_REF = re.compile(r"(?<!\S)<#[1-9]\d*>[ \t]*")
+_REACTION_ECHO = re.compile(
+    r"(?<!\S)<\[(?:\d{2}-\d{2}[ \t]+)?(?:[01]\d|2[0-3]):[0-5]\d\][ \t]*\[贴表情：[^<>]*\]>[ \t]*"
+)
 _CHAT_QUOTE = re.compile(r"<回复[ \t]+#[1-9]\d*[：:][^<>]*>|<引用较早消息>")
 _REPLY_TARGET = re.compile(r"^<回复[ \t]+(#[1-9]\d*)>\s*")
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
@@ -32,6 +36,7 @@ class PostProcessResult:
     vetoed: bool = False
     repeated_dropped: bool = False
     max_similarity: float = 0.0
+    stripped_metadata: bool = False
     action: BotAction = field(default_factory=lambda: BotAction(action=ActionType.SILENT))
 
     @property
@@ -80,9 +85,18 @@ def _is_structured_reply(text: str) -> bool:
 
 
 def strip_chat_prefixes(text: str) -> str:
-    if not (_CHAT_PREFIX.search(text) or _CHAT_QUOTE.search(text)) or _is_structured_reply(text):
+    if not (
+        _CHAT_PREFIX.search(text)
+        or _BARE_CHAT_REF.search(text)
+        or _REACTION_ECHO.search(text)
+        or _CHAT_QUOTE.search(text)
+    ) or _is_structured_reply(text):
         return text
-    return _CHAT_PREFIX.sub("", _CHAT_QUOTE.sub("", text)).strip()
+    cleaned = _CHAT_QUOTE.sub("", text)
+    cleaned = _REACTION_ECHO.sub("", cleaned)
+    cleaned = _CHAT_PREFIX.sub("", cleaned)
+    cleaned = _BARE_CHAT_REF.sub("", cleaned)
+    return cleaned.strip()
 
 
 def split_reply_target(text: str) -> tuple[str | None, str]:
@@ -111,8 +125,11 @@ def process_llm_output(
     think_hint = actions.get("think")
     note_text = actions.get("note")
     recall_query = actions.get("recall")
-    if not strict:
-        text = strip_chat_prefixes(text)
+    stripped_metadata = False
+    cleaned_text = strip_chat_prefixes(text)
+    if cleaned_text != text:
+        stripped_metadata = True
+        text = cleaned_text
     reply_target, text = split_reply_target(text)
     if text == SILENT_ACTION:
         return PostProcessResult(content="", vetoed=True)
@@ -182,6 +199,7 @@ def process_llm_output(
     return PostProcessResult(
         content=text,
         max_similarity=round(max_similarity, 3),
+        stripped_metadata=stripped_metadata,
         action=BotAction(
             action=ActionType.REPLY,
             content=text,

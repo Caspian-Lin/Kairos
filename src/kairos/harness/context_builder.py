@@ -123,6 +123,7 @@ class ContextSnapshot:
         forced_reply_retry: bool = False,
         allow_recall_action: bool = True,
         deep_recall_note: str | None = None,
+        metadata_echo_warning: bool = False,
         now: datetime | None = None,
     ) -> list[ChatMessage]:
         if stage == "gate":
@@ -152,6 +153,7 @@ class ContextSnapshot:
                 recall_guidance,
                 self.media_context,
                 self.tail_budget,
+                metadata_echo_warning=metadata_echo_warning,
             )
             configured = profile.system_reminders.l2
         # Keep the live image window in the tail. Rotating that window cannot
@@ -619,7 +621,10 @@ def _absolute_dialogue(
             metadata = " ".join(part for part in (f"<{reference} [{clock}]{alias}>", quote) if part)
             if role == "assistant":
                 spoken = escape(strip_chat_prefixes(message.content), quote=False)
-                body = "\n".join(part for part in (spoken, metadata) if part)
+                # Keep assistant turns pure spoken text so models do not imitate <#N [HH:MM]> headers.
+                body = spoken
+                for source_id in source_ids:
+                    references[source_id] = (reference, spoken)
             else:
                 body = " ".join(part for part in (metadata, content) if part)
         if previous_activity is not None:
@@ -728,15 +733,22 @@ def _main_tail(
     recall_guidance: str,
     media_context: str,
     token_budget: int | None,
+    *,
+    metadata_echo_warning: bool = False,
 ) -> str:
     local = (datetime.now(UTC) if now is None else _utc(now)).astimezone(
         ZoneInfo(profile.schedule.timezone)
     )
     lines = [
         f"当前本地时间 {local:%H:%M}。",
-        "<> 内是群聊特殊标记。普通回复只写正文。",
+        "<> 内是系统标注的群聊元信息，严禁在回复中自行输出 <#编号 [时间]> 或 <#编号>；普通回复只写纯正文。",
         "要引用历史消息，在回复开头写 <回复 #编号>，例如 <回复 #34> 好。",
     ]
+    if metadata_echo_warning:
+        lines.append(
+            "纠错提醒：上一轮回复误输出了系统编号/时间标记（如 <#59 [18:16]> 或 <#59>）。"
+            "请勿模仿历史消息头，直接输出自然回复正文。"
+        )
     if force_reply:
         if (
             recall_guidance

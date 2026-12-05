@@ -1463,6 +1463,7 @@ class BotRuntime:
                 forced_reply_retry=forced_reply_retry,
                 allow_recall_action=worker is not None,
                 deep_recall_note=deep_recall_note,
+                metadata_echo_warning=session.recent_metadata_echo,
                 now=context_time,
             )
 
@@ -1608,6 +1609,7 @@ class BotRuntime:
         if not self.fsm.allows_ambient_reply(addressed=forced_reply)[0]:
             return "FSM_SLEEPING"
         trace.start("postprocess")
+        session.recent_metadata_echo = processed.stripped_metadata
         if empty_after_retry:
             processed = process_output(fallback or SILENT_ACTION)
         reply_text, media = await self._resolve_media(processed.content)
@@ -1638,6 +1640,7 @@ class BotRuntime:
             think_hint=processed.think_hint,
             note_text=processed.note_text,
             recall_query=processed.recall_query,
+            stripped_metadata=processed.stripped_metadata,
         )
         if action_type in {ActionType.THINK, ActionType.NOTE}:
             self._schedule_output_memory(

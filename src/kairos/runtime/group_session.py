@@ -243,6 +243,7 @@ class GroupSession:
         self._timer: TimerHandle | None = None
         self._trigger_task: Task[None] | None = None
         self.running_window: CoalesceStatus | None = None
+        self.recent_metadata_echo = False
         self._closed = False
 
     def warmup(
