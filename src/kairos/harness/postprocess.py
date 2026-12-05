@@ -2,17 +2,18 @@
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 
-from kairos.models import ActionType, BotAction
+from kairos.models import ASYNC_TOOL_NAMES, ActionType, AsyncToolName, AsyncToolRequest, BotAction
 
 SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
-_MEMORY_ACTION = re.compile(
-    r"<\|(?:act:(think|note|recall)|tool:(recall))(?=[:|]|\Z)(.*?)(\|>|(?=<\|(?:act|tool):)|\Z)",
+_TOOL_OR_MEMORY_ACTION = re.compile(
+    rf"<\|(?:act:(think|note|recall)|tool:(recall|{'|'.join(ASYNC_TOOL_NAMES)}))"
+    r"(?=[:|>\s]|\Z)(.*?)(\|>|(?=<\|(?:act|tool):)|\Z)",
     re.DOTALL,
 )
 _CHAT_PREFIX = re.compile(
@@ -51,6 +52,10 @@ class PostProcessResult:
     def recall_query(self) -> str | None:
         return self.action.recall_query
 
+    @property
+    def async_tools(self) -> tuple[AsyncToolRequest, ...]:
+        return self.action.async_tools
+
 
 def _character_grams(text: str) -> set[str]:
     if len(text) < 2:
@@ -58,7 +63,7 @@ def _character_grams(text: str) -> set[str]:
     return {text[index : index + 2] for index in range(len(text) - 1)}
 
 
-def _strip_memory_actions(text: str, limits: dict[str, int]) -> tuple[str, dict[str, str]]:
+def _strip_tool_and_memory_actions(text: str, limits: dict[str, int]) -> tuple[str, dict[str, str]]:
     actions: dict[str, str] = {}
 
     def capture(match: re.Match[str]) -> str:
@@ -70,7 +75,7 @@ def _strip_memory_actions(text: str, limits: dict[str, int]) -> tuple[str, dict[
             actions.setdefault(kind, body)
         return ""
 
-    content = _MEMORY_ACTION.sub(capture, text).strip()
+    content = _TOOL_OR_MEMORY_ACTION.sub(capture, text).strip()
     return content, actions
 
 
@@ -114,13 +119,16 @@ def process_llm_output(
     note_max_chars: int,
     think_max_chars: int,
     recall_max_chars: int = 256,
+    async_tool_acks: Mapping[AsyncToolName, str] | None = None,
     enable_react: bool = True,
     strict: bool = False,
     split_lines: bool = False,
 ) -> PostProcessResult:
     """Recognize standalone actions and preserve ordinary reply text."""
-    text, actions = _strip_memory_actions(
-        raw_text, {"note": note_max_chars, "think": think_max_chars, "recall": recall_max_chars}
+    text, actions = _strip_tool_and_memory_actions(
+        raw_text,
+        {"note": note_max_chars, "think": think_max_chars, "recall": recall_max_chars}
+        | dict.fromkeys(ASYNC_TOOL_NAMES, 1000),
     )
     think_hint = actions.get("think")
     note_text = actions.get("note")
@@ -133,8 +141,28 @@ def process_llm_output(
     reply_target, text = split_reply_target(text)
     if text == SILENT_ACTION:
         return PostProcessResult(content="", vetoed=True)
+    acks = async_tool_acks or {}
+    async_tools = tuple(
+        AsyncToolRequest(name=name, text=actions[name])
+        for name in ASYNC_TOOL_NAMES
+        if name in actions
+    )
+    enabled = tuple(tool for tool in async_tools if tool.name in acks)
+    if not text and async_tools and not recall_query:
+        opening = " ".join(acks[tool.name] for tool in enabled)
+        return PostProcessResult(
+            content=opening,
+            action=BotAction(
+                action=ActionType.REPLY,
+                content=opening,
+                target_msg_id=reply_target,
+                async_tools=async_tools,
+                think_hint=think_hint,
+                note_text=note_text,
+            ),
+        )
     if not text:
-        if actions:
+        if recall_query or think_hint or note_text:
             if recall_query:
                 action = ActionType.RECALL
             elif think_hint:
@@ -172,6 +200,7 @@ def process_llm_output(
     )
     if (
         similarity_threshold < 1.0
+        and not enabled
         and len(bubbles) > 1
         and bubbles == list(recent_bot_replies[-len(bubbles) :])
     ):
@@ -189,7 +218,7 @@ def process_llm_output(
         union = generated_grams | recent_grams
         similarity = len(generated_grams & recent_grams) / len(union) if union else 0.0
         max_similarity = max(max_similarity, similarity)
-        if similarity > similarity_threshold:
+        if not enabled and similarity > similarity_threshold:
             return PostProcessResult(
                 content="",
                 repeated_dropped=True,
@@ -207,6 +236,7 @@ def process_llm_output(
             think_hint=think_hint,
             note_text=note_text,
             recall_query=recall_query,
+            async_tools=async_tools,
         ),
     )
 

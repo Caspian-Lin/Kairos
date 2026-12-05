@@ -150,7 +150,9 @@ def _image_content(
     if api_format == "gemini_generate_content":
         parts = [{"text": text}]
     for image in images:
-        label = f"群消息 {image.reference} 的图片" if image.reference else "群聊图片"
+        label = image.label or (
+            f"群消息 {image.reference} 的图片" if image.reference else "群聊图片"
+        )
         url = f"data:image/jpeg;base64,{image.data}"
         match api_format:
             case "gemini_generate_content":

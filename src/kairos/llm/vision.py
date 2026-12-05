@@ -6,13 +6,15 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from io import BytesIO
 from itertools import islice
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image, ImageOps
 
 from kairos.config import LLMModelConfig
-from kairos.models import MAX_CHAT_IMAGES, ChatMessage
+from kairos.models import MAX_CHAT_IMAGES, ChatMessage, MessageImage
+from kairos.sandbox.workspace import _absolute_directory, _parent, _read_bytes
 
 _QQ_IMAGE_HOSTS = {"gchat.qpic.cn", "multimedia.nt.qq.com.cn", "gxh.vip.qq.com"}
 _MAX_SOURCE_BYTES = 8 * 1024 * 1024
@@ -46,6 +48,7 @@ class PreparedImage:
     msg_id: str
     data: str = field(repr=False)
     reference: str | None = None
+    label: str | None = None
 
 
 def supports_vision(config: LLMModelConfig) -> bool:
@@ -88,44 +91,40 @@ async def prepare_images(
         for image in reversed(messages[index].images)
     )
     selected = list(reversed(list(islice(recent_images, MAX_CHAT_IMAGES))))
-    urls = list(dict.fromkeys(image.url for _, image in selected))
-    prepared = await asyncio.gather(*(_download_image(client, url, image_slots) for url in urls))
-    by_url = dict(zip(urls, prepared, strict=True))
+
+    def key(image: MessageImage) -> tuple[Path | None, Path | None, int | None, str]:
+        if image.local_path is not None:
+            return image.local_path, image.allowed_root, image.max_edge, ""
+        return None, None, None, image.url
+
+    unique = {key(image): image for _, image in selected}
+    prepared = await asyncio.gather(
+        *(_prepare_image(client, image, image_slots) for image in unique.values())
+    )
+    by_source = dict(zip(unique, prepared, strict=True))
     turns: dict[int, list[PreparedImage]] = {}
     for index, image in selected:
-        if data := by_url[image.url]:
-            turns.setdefault(index, []).append(PreparedImage(image.msg_id, data, image.reference))
+        if data := by_source[key(image)]:
+            turns.setdefault(index, []).append(
+                PreparedImage(image.msg_id, data, image.reference, image.label)
+            )
     return turns
 
 
-async def _download_image(
-    client: httpx.AsyncClient, url: str, image_slots: asyncio.Semaphore
+async def _prepare_image(
+    client: httpx.AsyncClient, image: MessageImage, image_slots: asyncio.Semaphore
 ) -> str | None:
     try:
-        parsed = urlsplit(url)
-        if parsed.scheme != "https" or parsed.netloc not in _QQ_IMAGE_HOSTS or parsed.fragment:
-            return None
-        request = httpx.Request("GET", url, headers={"Accept": "image/*"})
         async with asyncio.timeout(2.0):
             await image_slots.acquire()
-            decode = None
+            decode: asyncio.Future[str | None] | None = None
             try:
-                response = await client.send(
-                    request, auth=None, follow_redirects=False, stream=True
-                )
-                try:
-                    response.raise_for_status()
-                    data = bytearray()
-                    async for chunk in response.aiter_bytes(chunk_size=65536):
-                        if len(data) + len(chunk) > _MAX_SOURCE_BYTES:
-                            return None
-                        data.extend(chunk)
-                finally:
-                    await response.aclose()
-                decode = asyncio.get_running_loop().run_in_executor(
-                    _IMAGE_DECODER, _static_image, data
-                )
-                return await asyncio.shield(decode)
+                loop = asyncio.get_running_loop()
+                if image.local_path is not None:
+                    decode = loop.run_in_executor(_IMAGE_DECODER, _local_image, image)
+                elif (data := await _download_image(client, image.url)) is not None:
+                    decode = loop.run_in_executor(_IMAGE_DECODER, _static_image, data)
+                return await asyncio.shield(decode) if decode is not None else None
             finally:
                 if decode is None or decode.done():
                     image_slots.release()
@@ -148,17 +147,49 @@ async def _download_image(
         return None
 
 
-def _static_image(data: bytearray) -> str | None:
+async def _download_image(client: httpx.AsyncClient, url: str) -> bytearray | None:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc not in _QQ_IMAGE_HOSTS or parsed.fragment:
+        return None
+    request = httpx.Request("GET", url, headers={"Accept": "image/*"})
+    response = await client.send(request, auth=None, follow_redirects=False, stream=True)
+    try:
+        response.raise_for_status()
+        data = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=65536):
+            if len(data) + len(chunk) > _MAX_SOURCE_BYTES:
+                return None
+            data.extend(chunk)
+        return data
+    finally:
+        await response.aclose()
+
+
+def _local_image(image: MessageImage) -> str | None:
+    if image.allowed_root is None or image.local_path is None:
+        return None
+    root = image.allowed_root.absolute()
+    path = image.local_path if image.local_path.is_absolute() else root / image.local_path
+    parts = path.relative_to(root).parts
+    if not parts or ".." in parts:
+        return None
+    with _absolute_directory(root) as directory, _parent(directory, parts[:-1]) as parent:
+        data = _read_bytes(parent, parts[-1], _MAX_SOURCE_BYTES)
+    max_edge = min(1024, max(1, image.max_edge if image.max_edge is not None else _MAX_EDGE))
+    return _static_image(data, max_edge)
+
+
+def _static_image(data: bytes | bytearray, max_edge: int = _MAX_EDGE) -> str | None:
     with Image.open(BytesIO(data), formats=("JPEG", "PNG", "GIF", "WEBP", "BMP")) as source:
-        if source.format == "JPEG":
-            source.draft("RGB", (_MAX_EDGE, _MAX_EDGE))
         if source.width * source.height > _MAX_SOURCE_PIXELS:
             return None
+        if source.format == "JPEG":
+            source.draft("RGB", (max_edge, max_edge))
         if source.mode in {"LA", "RGBA"}:
             # Pillow copies the full alpha image before filtered resizing.
-            intermediate = 2 * _MAX_EDGE
+            intermediate = 2 * max_edge
             source.thumbnail((intermediate, intermediate), Image.Resampling.NEAREST)
-        source.thumbnail((_MAX_EDGE, _MAX_EDGE), Image.Resampling.LANCZOS)
+        source.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
         frame = ImageOps.exif_transpose(source).convert("RGBA")
         rgb = Image.new("RGB", frame.size, "white")
         rgb.paste(frame, mask=frame.getchannel("A"))

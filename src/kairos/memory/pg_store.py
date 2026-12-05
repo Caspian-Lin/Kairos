@@ -34,6 +34,7 @@ from kairos.models import (
     UserGlobalProfile,
     UserImpression,
 )
+from kairos.subagent.types import ToolJobRecord
 
 _INSERT_MESSAGE = """
     INSERT INTO group_messages (
@@ -456,6 +457,111 @@ class PgStore:
         if pool is None:
             raise RuntimeError("PgStore has no open connection pool.")
         return pool
+
+    async def create_tool_job(self, job: ToolJobRecord) -> None:
+        await self._connected_pool().execute(
+            """
+            INSERT INTO tool_jobs (
+                id, bot_id, group_id, tool_name, status, request_text, requester_qq,
+                requester_alias, origin_msg_id, origin_context_generation, origin_seq,
+                workspace_dir, created_at, expires_at
+            ) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9,$10,$11,$12,$13)
+            """,
+            job.id,
+            job.bot_id,
+            job.group_id,
+            job.tool_name,
+            job.request_text,
+            job.requester_qq,
+            job.requester_alias,
+            job.origin_msg_id,
+            job.origin_context_generation,
+            job.origin_seq,
+            job.workspace_dir,
+            job.created_at,
+            job.expires_at,
+        )
+
+    async def mark_tool_job_running(self, job: ToolJobRecord) -> bool:
+        return bool(
+            await self._connected_pool().fetchval(
+                """
+            UPDATE tool_jobs SET status = 'running', started_at = $2
+            WHERE id = $1 AND status = 'queued' AND expires_at > $2
+            RETURNING true
+            """,
+                job.id,
+                job.started_at,
+            )
+        )
+
+    async def finish_tool_job(self, job: ToolJobRecord) -> bool:
+        if job.status in {"queued", "running"}:
+            raise ValueError("Expected a terminal job status")
+        return bool(
+            await self._connected_pool().fetchval(
+                """
+            UPDATE tool_jobs
+            SET status = $2, finished_at = $3, result_summary = $4, result_payload = $5::jsonb,
+                error_type = $6
+            WHERE id = $1 AND delivered_msg_id IS NULL
+                AND (status IN ('queued', 'running')
+                    OR ($2 IN ('cancelled', 'expired') AND status IN ('succeeded', 'failed')))
+            RETURNING true
+            """,
+                job.id,
+                job.status,
+                job.finished_at,
+                job.result_summary,
+                json.dumps(job.result_payload, ensure_ascii=False),
+                job.error_type,
+            )
+        )
+
+    async def mark_tool_job_delivered(self, job_id: str, msg_id: str) -> bool:
+        return bool(
+            await self._connected_pool().fetchval(
+                """
+            UPDATE tool_jobs SET delivered_msg_id = $2
+            WHERE id = $1 AND status IN ('succeeded', 'failed')
+                AND (delivered_msg_id IS NULL OR delivered_msg_id = $2)
+            RETURNING true
+            """,
+                job_id,
+                msg_id,
+            )
+        )
+
+    async def cancel_stale_tool_jobs(self, bot_id: str) -> int:
+        status = await self._connected_pool().execute(
+            """
+            UPDATE tool_jobs
+            SET status = CASE WHEN expires_at <= now() THEN 'expired' ELSE 'cancelled' END,
+                finished_at = COALESCE(finished_at, now()), error_type = 'interrupted'
+            WHERE bot_id = $1 AND delivered_msg_id IS NULL
+                AND status IN ('queued', 'running')
+            """,
+            bot_id,
+        )
+        return int(status.rsplit(" ", 1)[-1])
+
+    async def list_recent_tool_jobs(
+        self,
+        bot_id: str,
+        group_id: int,
+        *,
+        limit: int = 20,
+    ) -> list[ToolJobRecord]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT * FROM tool_jobs WHERE bot_id = $1 AND group_id = $2
+            ORDER BY created_at DESC LIMIT $3
+            """,
+            bot_id,
+            group_id,
+            _query_limit(limit),
+        )
+        return [ToolJobRecord.model_validate(_json_row(row, "result_payload")) for row in rows]
 
     async def save_message(self, msg: NormalizedMessage) -> int | Literal[False]:
         row = await self._connected_pool().fetchrow(

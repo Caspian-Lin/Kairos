@@ -1655,3 +1655,173 @@ async def test_configurable_poke_reply(make_case, poke_reply: str, expected: str
         case.sender.send_group_msg.assert_awaited_once_with(
             1, _GROUP, expected, reply_to_msg_id=None
         )
+
+
+@pytest.mark.parametrize("reset", [False, True])
+async def test_async_tool_callback_keeps_group_live_and_does_not_reenter(
+    make_case,
+    tmp_path,
+    reset,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from kairos.subagent.manager import AsyncToolManager
+    from kairos.subagent.types import SubAgentRunResult
+
+    profile = _profile()
+    profile.trigger_mode = "mention_only"
+    profile.subagents.enabled = True
+    profile.subagents.web.enabled = True
+    profile.subagents.max_concurrent_web_per_group = 1
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    started = asyncio.Event()
+    resolve = asyncio.Event()
+    callback_done = asyncio.Event()
+    waiting_job = None
+
+    async def run(request):
+        nonlocal waiting_job
+        waiting_job = request.job
+        assert request.workspace.root.is_dir()
+        assert request.job.request_text == "促销日期"
+        assert "能帮我查一下促销吗" in request.group_excerpt
+        started.set()
+        await resolve.wait()
+        return SubAgentRunResult(
+            "六月开始",
+            {"sources": ["https://example.com/sale"], "caveats": "时区另计"},
+        )
+
+    actual_callback = runtime.handle_tool_completion
+
+    async def capture(job):
+        await actual_callback(job)
+        callback_done.set()
+
+    runtime.handle_tool_completion = capture
+    runner = Mock(run=AsyncMock(side_effect=run))
+    runtime.async_tool_manager = AsyncToolManager(
+        profile.bot_id,
+        profile.subagents,
+        {"web": runner},
+        root=tmp_path,
+        trace_store=case.traces,
+    )
+    observed = []
+
+    async def reply(_slot, messages, **_overrides):
+        observed.append(messages)
+        if "<tool_callback " in messages[-1].content:
+            assert "<|tool:web:任务描述|>" not in messages[-1].content
+            assert "六月开始" in messages[-1].content
+            assert "https://example.com/sale" in messages[-1].content
+            assert "能帮我查一下促销吗" in messages[-1].content
+            assert any("群聊继续 11" in message.content for message in messages)
+            return _result("查到了，六月开始。<|tool:web:不要再次发起|><|tool:draw:也不要|>")
+        assert "<|tool:web:任务描述|>" in messages[-1].content
+        return _result("<|tool:web:促销日期|>" if reset else "行，我查一下。 <|tool:web:促销日期|>")
+
+    case.llm.chat_completion.side_effect = reply
+    await case.manager.handle_group_event(_event("origin", mention=True, text="能帮我查一下促销吗"))
+    opening = await asyncio.wait_for(case.sends.get(), timeout=2)
+    assert opening == (1, _GROUP, "我去查一下，稍等。" if reset else "行，我查一下。", None)
+    await asyncio.wait_for(started.wait(), timeout=2)
+    session = runtime.sessions[_GROUP]
+    assert not session.pipeline_lock.locked()
+    for index in range(12):
+        await case.manager.handle_group_event(
+            _event(f"chat-{index}", sender=100 + index, text=f"群聊继续 {index}")
+        )
+    # A second addressed turn proceeds while the first job waits and gets a clean busy reply.
+    await case.manager.handle_group_event(_event("second", mention=True, text="还能继续查吗"))
+    second = await asyncio.wait_for(case.sends.get(), timeout=2)
+    assert second[2] == "这个任务现在排满了，等会儿再试吧。"
+    if reset:
+        await runtime.manual_reset_group_context(_GROUP)
+    resolve.set()
+    await asyncio.wait_for(callback_done.wait(), timeout=2)
+    assert waiting_job is not None
+    job_traces = {trace.event_type: trace for trace in case.traces.list_recent()}
+    assert job_traces["tool_job"].outcome == "succeeded"
+    if reset:
+        assert len(observed) == 2 and case.sends.empty()
+        assert waiting_job.status == "cancelled"
+        assert job_traces["tool_callback"].outcome == "CANCELLED"
+    else:
+        assert len(observed) == 3
+        assert case.sends.get_nowait() == (1, _GROUP, "查到了，六月开始。", "origin")
+        assert session.buffer[-1].reply_to_msg_id == "origin"
+        assert waiting_job.delivered_msg_id == session.buffer[-1].msg_id
+        assert job_traces["tool_callback"].outcome == "DELIVERED"
+        await runtime.handle_tool_completion(waiting_job)
+        assert case.sends.empty()
+    runner.run.assert_awaited_once()
+
+
+async def test_draw_callback_passes_approved_artwork_to_l2_and_sends_image(make_case, tmp_path):
+    from unittest.mock import AsyncMock
+
+    from PIL import Image
+
+    from kairos.subagent.manager import AsyncToolManager
+    from kairos.subagent.types import SubAgentRunResult
+
+    profile = _profile()
+    profile.trigger_mode = "mention_only"
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    profile.subagents.enabled = True
+    profile.subagents.draw.enabled = True
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    root = runtime.workspace.root
+    artwork = root / "artworks" / "cat.png"
+    artwork.parent.mkdir(parents=True)
+    Image.new("RGB", (32, 32)).save(artwork)
+    receipt = asyncio.Event()
+
+    async def send_image(*_args, **_kwargs):
+        receipt.set()
+        return "artwork-receipt"
+
+    case.sender.send_group_image = AsyncMock(side_effect=send_image)
+    runner = Mock(
+        run=AsyncMock(
+            return_value=SubAgentRunResult(
+                "画好了",
+                {"artwork_path": "artworks/cat.png", "review_notes": "通过"},
+            )
+        )
+    )
+    runtime.async_tool_manager = AsyncToolManager(
+        profile.bot_id,
+        profile.subagents,
+        {"draw": runner},
+        root=tmp_path,
+    )
+
+    async def reply(_slot, messages, **_overrides):
+        tail = messages[-1]
+        if "<tool_callback " in tail.content:
+            assert len(tail.images) == 1
+            assert tail.images[0].local_path == artwork
+            assert tail.images[0].allowed_root == root
+            assert "审阅说明：通过" in tail.content
+            return _result("小猫来了。<|act:image:artworks/cat.png|>")
+        return _result("<|tool:draw:小猫|>")
+
+    case.llm.chat_completion.side_effect = reply
+    await case.manager.handle_group_event(_event("origin", mention=True, text="画一只小猫"))
+    opening = await asyncio.wait_for(case.sends.get(), timeout=2)
+    assert opening[2] == "我去画一张，稍等一下。"
+    await asyncio.wait_for(receipt.wait(), timeout=2)
+    case.sender.send_group_image.assert_awaited_once_with(
+        1,
+        _GROUP,
+        artwork,
+        workspace_root=root,
+        caption="小猫来了。",
+        reply_to_msg_id=None,
+    )
+    assert runtime.sessions[_GROUP].buffer[-1].content == "小猫来了。 [图片:artworks/cat.png]"

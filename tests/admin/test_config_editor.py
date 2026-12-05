@@ -13,7 +13,9 @@ from kairos.config import ConfigSyntaxError, load_bot_profile, load_global_confi
 def _test_yaml() -> str:
     anya = preset_settings()
     del anya["persona_prompt"]
+    del anya["subagents"]
     strict = preset_settings("strict")
+    del strict["subagents"]
     strict["l2"]["reminder"] = "核对格式"
     return (
         """# configuration heading
@@ -183,3 +185,22 @@ def test_save_validates_and_reloads_stage_fields(editor: tuple[YamlConfigFile, P
     with pytest.raises(ValueError, match=r"l4d\.hour_local"):
         tool.save(updated.replace("hour_local: 5", "hour_local: 25", 1), revision)
     assert tool.read() == (updated, revision)
+
+
+def test_admin_yaml_masks_literal_web_key_and_preserves_it_on_save(editor) -> None:
+    tool, path = editor
+    original = _YAML.replace(
+        "  strict:\n",
+        '    subagents: &agents {web: {api_key: &web_key "test-literal-web-key"}}\n  strict:\n',
+    ).replace("# end of file", "    subagents: *agents\n# end of file")
+    path.write_text(original)
+    source, revision, error = tool.read_for_admin()
+    assert error is None
+    assert "test-literal-web-key" not in source
+    assert '&web_key "[stored web API key 0]"' in source
+    updated = source.replace("old-model", "new-model")
+    tool.save(updated, revision)
+    assert path.read_text() == original.replace("old-model", "new-model")
+    assert (
+        load_bot_profile(load_global_config(path)).subagents.web.api_key == "test-literal-web-key"
+    )

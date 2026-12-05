@@ -38,6 +38,7 @@ from kairos.memory.embedding import build_embedding_client
 from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import PgMemoryProvider
 from kairos.models import (
+    AsyncToolName,
     ChatMessage,
     ContextOperationResult,
     EmojiLikeNoticeEvent,
@@ -61,6 +62,9 @@ from kairos.protocols import (
 )
 from kairos.runtime.bot_instance import BotRuntime
 from kairos.sandbox.workspace import BotWorkspaceSandbox
+from kairos.subagent.manager import AsyncToolManager
+from kairos.subagent.types import SubAgentRunner
+from kairos.subagent.web_agent import TavilySearchProvider, WebSubAgent
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
@@ -236,6 +240,25 @@ class MultiBotManager:
                 trace_store=self.trace_store,
             )
         for profile in profiles:
+            tool_manager = None
+            if profile.subagents.enabled:
+                runners: dict[AsyncToolName, SubAgentRunner] = {}
+                web = profile.subagents.web
+                if web.enabled and self._activity_http_client is not None:
+                    runners["web"] = WebSubAgent(
+                        workers[profile.bot_id],
+                        profile.subagents.model or profile.chat_model_key,
+                        web,
+                        TavilySearchProvider(web, self._activity_http_client),
+                    )
+                tool_manager = AsyncToolManager(
+                    profile.bot_id,
+                    profile.subagents,
+                    runners,
+                    root=Path(profile.workspace.root_dir),
+                    store=self._store,
+                    trace_store=self.trace_store,
+                )
             workspace = (
                 BotWorkspaceSandbox(profile.bot_id, profile.workspace)
                 if profile.workspace.enabled
@@ -279,8 +302,18 @@ class MultiBotManager:
                 inspiration_store=self._inspiration_store,
                 slow_llm=workers[profile.bot_id],
                 activities=activities,
+                async_tool_manager=tool_manager,
             )
         return runtimes, worker
+
+    async def start_tool_jobs(self) -> None:
+        await asyncio.gather(
+            *(
+                runtime.async_tool_manager.start()
+                for runtime in self.runtimes.values()
+                if runtime.async_tool_manager is not None
+            )
+        )
 
     def get_runtime(self, bot_id: str) -> BotRuntime:
         for runtime in self.runtimes.values():
@@ -332,6 +365,10 @@ class MultiBotManager:
                 settings = profile.model_dump(exclude_unset=True)
                 if profile.image_gen.api_key:
                     settings.setdefault("image_gen", {})["api_key"] = profile.image_gen.api_key
+                if profile.subagents.web.api_key:
+                    settings.setdefault("subagents", {}).setdefault("web", {})["api_key"] = (
+                        profile.subagents.web.api_key
+                    )
                 checked.append(BotProfile.model_validate(settings))
             for profile in checked:
                 if profile.llm and any(
@@ -355,6 +392,7 @@ class MultiBotManager:
                 self.runtimes, self.memory_worker = replacement
                 self._embedding_clients = embedding_clients
                 await self._stop_runtimes(*previous)
+                await self.start_tool_jobs()
                 activated = {
                     self_id
                     for self_id, runtime in previous[0].items()
@@ -454,14 +492,18 @@ async def run(
     loop = asyncio.get_running_loop()
     controller = RestartController() if restart_controller is None else restart_controller
     stop = controller.stop
+    secrets = _admin_secrets(config, profiles)
     if config.admin_ui.enabled:
         config_path = Path(config_path).resolve()
-        secrets = _admin_secrets(config, profiles)
         if log_buffer is None:
             log_buffer = LogRingBuffer(config.admin_ui.log_buffer_size, secrets=secrets)
             _configure_logging(config.logging, log_buffer)
         if trace_store is None:
             trace_store = PipelineTraceStore(config.admin_ui.trace_buffer_size, secrets=secrets)
+    if log_buffer is not None:
+        log_buffer.set_secrets(secrets)
+    if trace_store is not None:
+        trace_store.set_secrets(secrets)
     async with AsyncExitStack() as resources:
         if os.name == "posix":
             for signum in (signal.SIGINT, signal.SIGTERM):
@@ -516,6 +558,8 @@ async def run(
             tool_secrets=lambda: _admin_secrets(config, active_profiles),
         )
         resources.push_async_callback(manager.shutdown)
+        if any(profile.subagents.enabled for profile in profiles):
+            await manager.start_tool_jobs()
         gateway.on_group_event = manager.handle_group_event
         gateway.on_bot_online = manager.handle_bot_online
         gateway.on_group_poke = manager.handle_group_poke
@@ -597,6 +641,13 @@ def _admin_secrets(config: GlobalConfig, profiles: Sequence[BotProfile]) -> set[
     values.update(model.api_key for model in config.llm_models.values())
     values.update(model.api_key for profile in profiles for model in profile.llm.values())
     values.update(profile.image_gen.api_key for profile in profiles)
+    values.update(profile.subagents.web.api_key for profile in profiles)
+    if config.bot is not None:
+        values.update(
+            preset.subagents.web.api_key
+            for preset in (config.bot.anya, config.bot.strict)
+            if preset is not None
+        )
     values.update(
         value
         for name, value in os.environ.items()

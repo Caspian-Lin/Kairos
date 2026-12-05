@@ -89,6 +89,16 @@ def _parent(root: int, parts: Sequence[str], *, create: bool = False) -> Iterato
         yield parent
 
 
+@contextmanager
+def _absolute_directory(path: Path, *, create: bool = False) -> Iterator[int]:
+    """Open every path component without following links, including ancestors."""
+    path = path.absolute()
+    if ".." in path.parts:
+        raise WorkspacePathError("Directory traversal is not allowed")
+    with _directory(path.anchor) as anchor, _parent(anchor, path.parts[1:], create=create) as fd:
+        yield fd
+
+
 def _check_file(info: os.stat_result, limit: int) -> None:
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise WorkspacePathError("Workspace files must be regular files without links")

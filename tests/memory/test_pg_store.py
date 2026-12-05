@@ -1125,6 +1125,9 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
 
     upgrade(config, "head", sql=True)
     upgrade_sql = output.getvalue()
+    assert "CREATE TABLE tool_jobs" in upgrade_sql
+    assert "ON tool_jobs (bot_id, group_id, created_at DESC)" in upgrade_sql
+    assert "ON tool_jobs (bot_id, status)" in upgrade_sql
     assert "CREATE TABLE group_messages" in upgrade_sql
     assert "CREATE TABLE decision_audit_logs" in upgrade_sql
     assert "uq_group_messages_bot_group_msgid UNIQUE (bot_id, group_id, msg_id)" in upgrade_sql
@@ -1142,6 +1145,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     output.truncate()
     downgrade(config, "head:base", sql=True)
     downgrade_sql = output.getvalue()
+    assert "DROP TABLE tool_jobs" in downgrade_sql
     assert "DROP INDEX idx_audit_logs_bot_group_ts" in downgrade_sql
     assert "DROP TABLE decision_audit_logs" in downgrade_sql
     assert "DROP INDEX idx_group_messages_bot_group_ts" in downgrade_sql
@@ -1690,3 +1694,53 @@ async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_re
         finally:
             await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
             await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_tool_jobs_lifecycle_and_interrupted_recovery(m4_store) -> None:
+    from kairos.subagent.types import ToolJobRecord
+
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    first = ToolJobRecord(
+        id=uuid4().hex,
+        bot_id=bot_id,
+        group_id=200,
+        tool_name="web",
+        request_text="research",
+        requester_qq=10,
+        requester_alias="requester",
+        origin_msg_id="2",
+        origin_context_generation=5,
+        origin_seq=17,
+        created_at=now,
+        expires_at=now + timedelta(minutes=3),
+    )
+    second = first.model_copy(update={"id": uuid4().hex, "created_at": now + timedelta(seconds=1)})
+    expired = first.model_copy(update={"id": uuid4().hex, "expires_at": now - timedelta(seconds=1)})
+    try:
+        for job in (first, second, expired):
+            await store.create_tool_job(job)
+        first.started_at = second.started_at = expired.started_at = now
+        assert await store.mark_tool_job_running(first)
+        assert await store.mark_tool_job_running(second)
+        assert not await store.mark_tool_job_running(expired)
+        first.status = "succeeded"
+        first.finished_at = now
+        first.result_summary = "verified"
+        first.result_payload = {"sources": ["https://example.com"]}
+        assert await store.finish_tool_job(first)
+        assert not await store.finish_tool_job(first)
+        assert await store.mark_tool_job_delivered(first.id, "receipt")
+        assert await store.mark_tool_job_delivered(first.id, "receipt")
+        assert not await store.mark_tool_job_delivered(first.id, "different")
+        assert await store.cancel_stale_tool_jobs(bot_id) == 2
+        recent = await store.list_recent_tool_jobs(bot_id, 200)
+        assert recent[0].id == second.id and recent[0].status == "cancelled"
+        records = {job.id: job for job in recent}
+        assert records[expired.id].status == "expired"
+        assert records[first.id].delivered_msg_id == "receipt"
+        assert records[first.id].result_payload == first.result_payload
+        assert not await store.list_recent_tool_jobs(bot_id, 201)
+    finally:
+        await store._connected_pool().execute("DELETE FROM tool_jobs WHERE bot_id = $1", bot_id)

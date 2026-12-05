@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from enum import StrEnum
+from pathlib import Path
 from typing import Any, Literal, Self
 
 from pydantic import (
@@ -22,8 +23,12 @@ MAX_CHAT_IMAGES = 4
 @dataclass(frozen=True, slots=True)
 class MessageImage:
     msg_id: str
-    url: str = field(repr=False)
+    url: str = field(default="", repr=False)
     reference: str | None = None
+    local_path: Path | None = None
+    allowed_root: Path | None = None
+    label: str | None = None
+    max_edge: int | None = None
 
 
 class MessageSegment(BaseModel):
@@ -126,6 +131,15 @@ class ActionType(StrEnum):
     RECALL = "recall"
 
 
+type AsyncToolName = Literal["web", "draw"]
+ASYNC_TOOL_NAMES: tuple[AsyncToolName, ...] = ("web", "draw")
+
+
+class AsyncToolRequest(BaseModel):
+    name: AsyncToolName
+    text: str
+
+
 class BotAction(BaseModel):
     action: ActionType
     content: str = ""
@@ -134,6 +148,7 @@ class BotAction(BaseModel):
     think_hint: str | None = None
     note_text: str | None = None
     recall_query: str | None = None
+    async_tools: tuple[AsyncToolRequest, ...] = ()
 
 
 class GateAction(StrEnum):
@@ -242,7 +257,9 @@ class PipelineStep(BaseModel):
     detail: dict[str, Any] = Field(default_factory=dict)
 
 
-type PipelineEventType = Literal["message", "epoch", "reset", "l4a", "l4b", "l4c", "l4d", "note"]
+type PipelineEventType = Literal[
+    "message", "epoch", "reset", "l4a", "l4b", "l4c", "l4d", "note", "tool_job", "tool_callback"
+]
 
 
 class PipelineTrace(BaseModel):

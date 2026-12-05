@@ -458,6 +458,62 @@ class StageSystemRules(_ConfigModel):
     l4d: str = ""
 
 
+class WebSubAgentConfig(_ConfigModel):
+    enabled: bool = False
+    provider: Literal["tavily", "custom_http"] = "tavily"
+    base_url: str | None = None
+    api_key: str = Field(default="", repr=False, exclude=True)
+    max_turns: int = Field(default=8, gt=0)
+    max_fetches: int = Field(default=5, ge=0)
+    timeout_seconds: float = Field(default=60.0, gt=0)
+    skill_path: str = ""
+    fallback_ack: str = "我去查一下，稍等。"
+
+
+class DrawSubAgentConfig(_ConfigModel):
+    enabled: bool = False
+    backend: Literal["sd_cpp_server", "sd_cpp_cli"] = "sd_cpp_server"
+    endpoint: str = "http://127.0.0.1:17860"
+    model: str = "sd-cpp-local"
+    require_empty_loras: bool = True
+    default_width: int = Field(default=512, gt=0)
+    default_height: int = Field(default=512, gt=0)
+    max_width: int = Field(default=1024, gt=0)
+    max_height: int = Field(default=1024, gt=0)
+    default_steps: int = Field(default=20, gt=0)
+    max_steps: int = Field(default=40, gt=0)
+    default_cfg_scale: float = Field(default=3.0, gt=0)
+    per_generation_timeout_seconds: float = Field(default=120.0, gt=0)
+    max_generations: int = Field(default=3, gt=0)
+    max_turns: int = Field(default=10, gt=0)
+    timeout_seconds: float = Field(default=300.0, gt=0)
+    skill_path: str = ""
+    note_path: str = ""
+    note_max_chars: int = Field(default=4000, gt=0)
+    fallback_ack: str = "我去画一张，稍等一下。"
+
+    @model_validator(mode="after")
+    def validate_generation_bounds(self) -> Self:
+        if (
+            self.default_width > self.max_width
+            or self.default_height > self.max_height
+            or self.default_steps > self.max_steps
+        ):
+            raise ValueError("Draw defaults must fit within the configured maxima")
+        return self
+
+
+class SubAgentsConfig(_ConfigModel):
+    enabled: bool = False
+    model: str = ""
+    max_concurrent_web_per_group: int = Field(default=2, gt=0)
+    max_concurrent_draw_per_group: int = Field(default=1, gt=0)
+    job_ttl_minutes: int = Field(default=15, gt=0)
+    workspace_keep_recent: int = Field(default=20, ge=0)
+    web: WebSubAgentConfig = Field(default_factory=WebSubAgentConfig)
+    draw: DrawSubAgentConfig = Field(default_factory=DrawSubAgentConfig)
+
+
 class BotProfile(_ConfigModel):
     """Validated runtime settings. The file-facing schema is BotPresetConfig."""
 
@@ -476,6 +532,7 @@ class BotProfile(_ConfigModel):
     allowed_groups: list[int] = Field(default_factory=list)
     llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
     chat_model_key: str
+    subagents: SubAgentsConfig = Field(default_factory=SubAgentsConfig)
     gate_model_key: str | None = None
     reaction_model_key: str | None = None
     worker_model_key: str | None = None
@@ -513,6 +570,11 @@ class BotProfile(_ConfigModel):
             "l4c": self.association_model_key,
             "l4d": self.dreaming_model_key,
             "activity": self.activity_model_key,
+            **(
+                {"subagents": self.subagents.model}
+                if self.subagents.enabled and self.subagents.model
+                else {}
+            ),
         }
 
 
@@ -660,6 +722,7 @@ class BotPresetConfig(_ConfigModel):
     workspace: WorkspaceConfig
     activity: ActivityStageConfig
     image_gen: ImageGenConfig
+    subagents: SubAgentsConfig = Field(default_factory=SubAgentsConfig)
 
     @property
     def m1_max_items(self) -> int:
@@ -961,6 +1024,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         activity=ActivityConfig(**behavior.activity.model_dump(exclude={"model"})),
         activity_model_key=behavior.activity.model or None,
         image_gen=behavior.image_gen,
+        subagents=behavior.subagents,
     )
     for stage, key in profile.model_slots().items():
         if key is not None and key not in config.llm_models:

@@ -420,6 +420,45 @@ bot:
       timeout_seconds: 30.0
       # 正数，单次生成的超时秒数。
 
+    subagents: &subagents
+      enabled: false
+      model: "" # 空值沿用 L2 模型槽
+      max_concurrent_web_per_group: 2
+      max_concurrent_draw_per_group: 1
+      job_ttl_minutes: 15
+      workspace_keep_recent: 20
+      web:
+        enabled: false
+        provider: tavily
+        base_url: null # custom_http 填写兼容 Tavily Search 的基础 URL
+        api_key: "" # 启用 Tavily 时可填写 "${TAVILY_API_KEY}"
+        max_turns: 8
+        max_fetches: 5
+        timeout_seconds: 60.0
+        skill_path: ""
+        fallback_ack: "我去查一下，稍等。"
+      draw:
+        enabled: false # 预留，接入绘画运行器后生效
+        backend: sd_cpp_server
+        endpoint: "http://127.0.0.1:17860"
+        model: sd-cpp-local
+        require_empty_loras: true
+        default_width: 512
+        default_height: 512
+        max_width: 1024
+        max_height: 1024
+        default_steps: 20
+        max_steps: 40
+        default_cfg_scale: 3.0
+        per_generation_timeout_seconds: 120.0
+        max_generations: 3
+        max_turns: 10
+        timeout_seconds: 300.0
+        skill_path: ""
+        note_path: ""
+        note_max_chars: 4000
+        fallback_ack: "我去画一张，稍等一下。"
+
   strict:
   # 验收预设。别名共用上方同一阶段的配置。需独立设置时，可在该阶段用 << 合并别名并覆写 system_rules。
     nickname: 验收测试员
@@ -479,4 +518,5 @@ bot:
     activity: *activity
     # 采用上方活动设置。
     image_gen: *image_gen
+    subagents: *subagents
     # 采用上方图片生成设置。
