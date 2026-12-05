@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import logging
+from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -12,12 +14,23 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 
 from aiohttp import web
+from asyncpg import InterfaceError, PostgresError
 
 from kairos.admin.config_editor import MAX_YAML_BYTES, ConfigConflict, YamlConfigFile
-from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
+from kairos.config import AdminUIConfig, BotProfile, ConfigError, ConfigSyntaxError
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
+from kairos.harness.compactor import estimate_tokens
+from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import memory_path_costs
-from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
+from kairos.models import (
+    DreamingAuditRecord,
+    MemoryAttributionRecord,
+    MemoryAttributionVerdict,
+    MemoryNodeStatus,
+    MemoryScope,
+    MemoryScratchpadItem,
+    PipelineTrace,
+)
 from kairos.protocols import AdaptiveMemoryStore, GroupHistoryStore, WorkspaceSandboxProtocol
 from kairos.sandbox.workspace import is_workspace_image
 from kairos.telemetry.log_buffer import LogRingBuffer, redact_payload
@@ -27,6 +40,18 @@ if TYPE_CHECKING:
     from kairos.main import MultiBotManager
 
 _STATIC_DIR = Path(__file__).with_name("static").resolve()
+_log = logging.getLogger(__name__)
+_MEMORY_READ_ERRORS = (InterfaceError, PostgresError, RuntimeError, OSError, ValueError)
+_MEMORY_EVENTS = {"l4a", "l4b", "l4c", "l4d", "note"}
+_DREAMING_ACTIONS = (
+    "promote",
+    "supersede",
+    "adjust_edge",
+    "compact_topic",
+    "drop_low_salience",
+    "skip_recalled",
+    "update_user_root_impression",
+)
 _STATIC = _STATIC_DIR / "index.html"
 _ASSETS_DIR = (_STATIC_DIR / "assets").resolve()
 _LOCAL_LOGIN_PATH = "/api/auth/local"
@@ -121,6 +146,7 @@ class AdminServer:
                 web.get("/api/bots/{bot_id}/groups/{group_id}/context", self._group_preview),
                 web.get("/api/bots/{bot_id}/history/groups", self._history_groups),
                 web.get("/api/bots/{bot_id}/groups/{group_id}/history", self._group_history),
+                web.get("/api/bots/{bot_id}/memory/overview", self._memory_overview),
                 web.get("/api/bots/{bot_id}/memory/tree", self._memory_tree),
                 web.get("/api/bots/{bot_id}/memory/search", self._memory_search),
                 web.get("/api/bots/{bot_id}/memory/scratchpad", self._memory_scratchpad),
@@ -576,18 +602,133 @@ class AdminServer:
             raise web.HTTPServiceUnavailable(text="当前无法读取记忆存储")
         return cast(AdaptiveMemoryStore, store), bot_id, set(runtime.profile.allowed_groups)
 
-    def _memory_response(self, payload: dict[str, Any]) -> web.Response:
-        secrets = tuple(self._secrets())
-        return web.json_response(
-            {
-                field: [
+    def _memory_response(self, payload: dict[str, Any], bot_id: str) -> web.Response:
+        config = self.manager.get_runtime(bot_id).profile.memory
+        secrets = (*self._secrets(), config.embedding.api_key)
+
+        def sanitize(field: str, value: Any) -> Any:
+            if isinstance(value, list):
+                return [
                     redact_payload(_exact_memory_ids(item, field), secrets=secrets)
                     for item in value
                 ]
-                if isinstance(value, list)
-                else redact_payload(_exact_memory_ids(value, field), secrets=secrets)
-                for field, value in payload.items()
+            return redact_payload(_exact_memory_ids(value, field), secrets=secrets)
+
+        safe = {field: sanitize(field, value) for field, value in payload.items() if field != "l4"}
+        if "l4" in payload:
+            safe["l4"] = {field: sanitize(field, value) for field, value in payload["l4"].items()}
+        # These allowlisted overview fields are numeric capacity measurements.
+        for section, field in (("config", "m1_snapshot_max_tokens"), ("m1", "estimated_tokens")):
+            if isinstance(payload.get(section), dict):
+                safe[section][field] = payload[section][field]
+        return web.json_response(safe)
+
+    async def _memory_overview(self, request: web.Request) -> web.Response:
+        store, bot_id, allowed = self._memory_access(request)
+        group_id = _optional_id(request, "group_id")
+        if group_id is not None:
+            _check_memory_group(group_id, allowed)
+        runtime = self.manager.get_runtime(bot_id)
+        config = _memory_config(runtime.profile)
+        groups = {group_id} if group_id is not None else allowed
+        attributions, logs = await asyncio.gather(
+            _attribution_overview(store, bot_id, groups),
+            store.load_dreaming_logs(bot_id, limit=1),
+        )
+        latest = None
+        if logs:
+            (record,) = await _public_dreaming_logs(store, bot_id, allowed, logs[:1])
+            changes = record.pop("changes")
+            actions = Counter(
+                "supersede"
+                if change.get("action") == "promote" and change.get("superseded_node_id")
+                else change.get("action")
+                for change in changes
+            )
+            latest = dict(
+                record,
+                total_changes=len(changes),
+                by_action={action: actions[action] for action in _DREAMING_ACTIONS},
+            )
+        events = []
+        for trace in self.traces.list_recent(
+            limit=self.config.trace_buffer_size, bot_id=bot_id, include_context=False
+        ):
+            if groups and trace.group_id not in groups and trace.group_id != 0:
+                continue
+            event = _memory_event(trace)
+            if event is not None:
+                events.append(event)
+                if len(events) == 12:
+                    break
+
+        m0 = m1 = m2 = None
+        if group_id is not None:
+            session = runtime.sessions.get(group_id)
+            watermark, items, (nodes, edges), known_users = await asyncio.gather(
+                _extraction_watermark(store, bot_id, group_id),
+                _live_scratchpad(store, bot_id, group_id, datetime.now(UTC)),
+                store.load_memory_tree(bot_id, "group", group_id),
+                _known_users_count(store, bot_id, group_id),
+            )
+            m0 = {
+                "group_id": group_id,
+                "buffer_messages": len(session.buffer) if session else 0,
+                "ring_buffer_size": (session.buffer.maxlen if session else None)
+                or runtime.profile.ring_buffer_size,
+                "summaries_count": len(session.summaries) if session else 0,
+                "watermark": watermark,
             }
+            origins = Counter(item.origin for item in items)
+            m1 = {
+                "total_items": len(items),
+                "max_items": config["m1_max_items"],
+                "estimated_tokens": sum(estimate_tokens(item.summary_text) for item in items),
+                "max_tokens": config["m1_snapshot_max_tokens"],
+                "by_origin": {
+                    origin: origins[origin]
+                    for origin in ("l4a_fact", "m2_recalled", "l4c_assoc", "l2_note")
+                },
+                "corrected_count": sum(item.corrected for item in items),
+                "expiring_count": sum(item.expires_at is not None for item in items),
+            }
+            types = Counter(node.node_type for node in nodes)
+            statuses = Counter(node.status for node in nodes)
+            embeddable = [
+                node
+                for node in nodes
+                if node.status != "superseded"
+                and (
+                    node.node_type == "leaf"
+                    or (node.node_type == "topic" and node.summary_text.strip())
+                )
+            ]
+            m2 = {
+                "total_nodes": len(nodes),
+                "topics": types["topic"],
+                "leaves": types["leaf"],
+                "by_status": {
+                    status: statuses[status]
+                    for status in ("active", "hot_shortcut", "folded_archive", "superseded")
+                },
+                "embedded_nodes": sum(bool(node.embedding_json) for node in embeddable),
+                "embeddable_nodes": len(embeddable),
+                "shortcut_edges": sum(edge.edge_kind == "shortcut" for edge in edges),
+                "known_users_count": known_users,
+            }
+        return self._memory_response(
+            {
+                "config": config,
+                "m0": m0,
+                "m1": m1,
+                "m2": m2,
+                "l4": {
+                    "attributions": attributions,
+                    "dreaming_latest": latest,
+                    "recent_events": events,
+                },
+            },
+            bot_id,
         )
 
     async def _memory_tree(self, request: web.Request) -> web.Response:
@@ -603,6 +744,7 @@ class AdminServer:
             raise web.HTTPBadRequest(text="预算须为 10 或 30")
         nodes, edges = await store.load_memory_tree(bot_id, cast(MemoryScope, scope_type), scope_id)
         costs = memory_path_costs(nodes, edges, float(budget), deep_recall=budget == "30")
+        full_costs = memory_path_costs(nodes, edges, float("inf"), deep_recall=True)
         statuses = {node.id: node.status for node in nodes}
         payload: dict[str, Any] = {
             "scope_type": scope_type,
@@ -611,7 +753,10 @@ class AdminServer:
             "nodes": [
                 dict(
                     node.model_dump(mode="json", exclude={"embedding_json"}),
+                    has_embedding=bool(node.embedding_json),
+                    embedding_dim=len(node.embedding_json or ()),
                     path_cost=costs.get(node.id) if node.id is not None else None,
+                    full_path_cost=full_costs.get(node.id) if node.id is not None else None,
                     visible_under_budget=node.id in costs,
                 )
                 for node in nodes
@@ -634,7 +779,8 @@ class AdminServer:
         }
         if "node_id" in request.query:
             node_id = _parse_group_id(request.query["node_id"])
-            if node_id not in statuses:
+            selected = next((node for node in nodes if node.id == node_id), None)
+            if selected is None:
                 raise web.HTTPNotFound(text="记忆节点不属于当前范围")
             attributions, logs = await asyncio.gather(
                 store.load_memory_attributions(
@@ -650,11 +796,40 @@ class AdminServer:
                 if not allowed or record.group_id in allowed
             ]
             payload["dreaming"] = [
-                _dreaming_log(log.model_dump(mode="json"), allowed, node_id)
+                record
                 for log in logs
-                if any(change.get("node_id") == node_id for change in log.changes)
+                if (record := _dreaming_log(log.model_dump(mode="json"), allowed, node_id))[
+                    "changes"
+                ]
             ]
-        return self._memory_response(payload)
+            if (
+                scope_type == "group"
+                and selected.source_msg_ids
+                and hasattr(store, "load_memory_evidence")
+            ):
+                try:
+                    messages = await store.load_memory_evidence(
+                        bot_id, scope_id, selected.source_msg_ids[:20]
+                    )
+                except _MEMORY_READ_ERRORS:
+                    _log.warning("Memory evidence unavailable for node %s", node_id)
+                    messages = []
+                payload["evidence_messages"] = [
+                    message.model_dump(
+                        mode="json",
+                        include={
+                            "msg_id",
+                            "last_msg_id",
+                            "sender_qq",
+                            "sender_alias",
+                            "content",
+                            "created_at",
+                            "is_bot",
+                        },
+                    )
+                    for message in messages
+                ]
+        return self._memory_response(payload, bot_id)
 
     async def _memory_search(self, request: web.Request) -> web.Response:
         store, bot_id, allowed = self._memory_access(request)
@@ -683,14 +858,14 @@ class AdminServer:
             if not allowed or item["scope_type"] == "user" or item["scope_group_id"] in allowed
         ]
         payload["users"] = [_public_user(item, allowed) for item in payload["users"]]
-        return self._memory_response(payload)
+        return self._memory_response(payload, bot_id)
 
     async def _memory_scratchpad(self, request: web.Request) -> web.Response:
         store, bot_id, allowed = self._memory_access(request)
         group_id = _parse_group_id(request.query.get("group_id"))
         _check_memory_group(group_id, allowed)
         now = datetime.now(UTC)
-        items = await store.load_scratchpad(bot_id, group_id)
+        items = await _live_scratchpad(store, bot_id, group_id, now)
         return self._memory_response(
             {
                 "items": [
@@ -701,25 +876,52 @@ class AdminServer:
                         else None,
                     )
                     for item in items
-                    if item.expires_at is None or item.expires_at > now
                 ],
-            }
+            },
+            bot_id,
         )
 
     async def _memory_users(self, request: web.Request) -> web.Response:
         store, bot_id, allowed = self._memory_access(request)
         query = _memory_query(request)
         user_qq = _optional_id(request, "user_qq")
+        next_cursor = None
         if user_qq is not None:
             profiles = await store.load_global_profiles(bot_id, [user_qq])
+        elif "after_qq" in request.query and not query and isinstance(store, PgStore):
+            limit = _limit(request, 25, 50)
+            cursor = request.query["after_qq"]
+            ids = await store._connected_pool().fetch(
+                "SELECT user_qq FROM user_global_profiles WHERE bot_id = $1 AND user_qq > $2 "
+                "ORDER BY user_qq LIMIT $3",
+                bot_id,
+                _parse_group_id(cursor, label="分页游标") if cursor else 0,
+                limit + 1,
+            )
+            profiles = await store.load_global_profiles(
+                bot_id, [row["user_qq"] for row in ids[:limit]]
+            )
+            if len(ids) > limit:
+                next_cursor = str(ids[limit - 1]["user_qq"])
         else:
             profiles = await store.search_global_profiles(bot_id, query, _limit(request, 25, 50))
         users = []
         for profile in profiles:
             impressions = await store.load_group_impressions(bot_id, profile.user_qq)
+            try:
+                nodes, _ = await store.load_memory_tree(bot_id, "user", profile.user_qq)
+            except _MEMORY_READ_ERRORS:
+                _log.warning("Personal memory unavailable for QQ %s", profile.user_qq)
+                nodes = []
             users.append(
                 dict(
                     _public_user(profile.model_dump(mode="json"), allowed),
+                    root_impression=next(
+                        (node.summary_text for node in nodes if node.node_type == "root"), ""
+                    ),
+                    user_leaf_count=sum(
+                        node.node_type == "leaf" and node.status == "active" for node in nodes
+                    ),
                     impressions=[
                         item.model_dump(mode="json")
                         for item in impressions
@@ -727,15 +929,17 @@ class AdminServer:
                     ],
                 )
             )
-        return self._memory_response({"users": users})
+        payload: dict[str, Any] = {"users": users}
+        if "after_qq" in request.query:
+            payload["next_cursor"] = next_cursor
+        return self._memory_response(payload, bot_id)
 
     async def _memory_dreaming(self, request: web.Request) -> web.Response:
         store, bot_id, allowed = self._memory_access(request)
         logs = await store.load_dreaming_logs(bot_id, limit=_limit(request, 50, 50))
         return self._memory_response(
-            {
-                "logs": [_dreaming_log(log.model_dump(mode="json"), allowed) for log in logs],
-            }
+            {"logs": await _public_dreaming_logs(store, bot_id, allowed, logs)},
+            bot_id,
         )
 
     async def _traces(self, request: web.Request) -> web.Response:
@@ -809,15 +1013,195 @@ _MEMORY_ID_FIELDS = {
     "parent_id",
     "child_id",
     "entity_qqs",
+    "sender_qq",
 }
 
 
 def _exact_memory_ids(value: Any, key: str = "") -> Any:
     if isinstance(value, dict):
-        return {name: _exact_memory_ids(item, name) for name, item in value.items()}
+        return {
+            name: _exact_memory_ids(item, name)
+            for name, item in value.items()
+            if name not in {"embedding_json", "api_key"}
+        }
     if isinstance(value, list):
         return [_exact_memory_ids(item, key) for item in value]
     return str(value) if type(value) is int and key in _MEMORY_ID_FIELDS else value
+
+
+def _memory_config(profile: BotProfile) -> dict[str, Any]:
+    memory = profile.memory
+    slots = profile.model_slots()
+    return {
+        **memory.model_dump(
+            mode="json",
+            include={
+                "enabled",
+                "m1_max_items",
+                "m1_max_notes",
+                "warm_trigger_messages",
+                "on_demand_recall_enabled",
+                "on_demand_timeout_seconds",
+                "deep_recall_mode",
+                "normal_budget",
+                "deep_budget",
+                "idle_extract_seconds",
+                "idle_extract_min_messages",
+                "dreaming_mode",
+                "dreaming_hour_local",
+            },
+        ),
+        "m0_ring_buffer_size": profile.ring_buffer_size,
+        "m1_snapshot_max_tokens": memory.memory_snapshot_max_tokens,
+        "m1_snapshot_enabled": memory.snapshot_enabled,
+        "embedding": memory.embedding.model_dump(
+            mode="json",
+            include={
+                "enabled",
+                "provider",
+                "model",
+                "dimensions",
+                "min_similarity",
+            },
+        ),
+        "model_slots": {key: slots[key] for key in ("l4a", "l4b", "l4c", "l4d")},
+    }
+
+
+async def _live_scratchpad(
+    store: AdaptiveMemoryStore, bot_id: str, group_id: int, now: datetime
+) -> list[MemoryScratchpadItem]:
+    items = await store.load_scratchpad(bot_id, group_id)
+    return [item for item in items if item.expires_at is None or item.expires_at > now]
+
+
+async def _extraction_watermark(
+    store: AdaptiveMemoryStore, bot_id: str, group_id: int
+) -> dict[str, Any] | None:
+    if not hasattr(store, "load_extraction_watermark"):
+        return None
+    try:
+        watermark = await store.load_extraction_watermark(bot_id, group_id)
+    except _MEMORY_READ_ERRORS:
+        _log.warning("Extraction watermark unavailable for group %s", group_id)
+        return None
+    return (
+        watermark.model_dump(
+            mode="json", include={"covered_until_msg_id", "covered_until_at", "updated_at"}
+        )
+        if watermark is not None
+        else None
+    )
+
+
+async def _known_users_count(store: AdaptiveMemoryStore, bot_id: str, group_id: int) -> int:
+    if isinstance(store, PgStore):
+        return int(
+            await store._connected_pool().fetchval(
+                """
+                SELECT count(*) FROM user_global_profiles AS p WHERE p.bot_id = $1 AND (
+                    p.known_aliases @> jsonb_build_array(jsonb_build_object('group_id', $2::bigint))
+                    OR EXISTS (SELECT 1 FROM user_impressions AS i
+                               WHERE i.bot_id = p.bot_id AND i.user_qq = p.user_qq AND i.group_id = $2)
+                )
+            """,
+                bot_id,
+                group_id,
+            )
+        )
+    profiles = await store.search_global_profiles(bot_id, "", 250)
+    return sum(
+        any(alias.group_id == group_id for alias in profile.known_aliases) for profile in profiles
+    )
+
+
+async def _attribution_overview(
+    store: AdaptiveMemoryStore, bot_id: str, groups: set[int]
+) -> dict[str, Any]:
+    if isinstance(store, PgStore):
+        pool = store._connected_pool()
+        scope = (
+            "WHERE bot_id = $1 AND (cardinality($2::bigint[]) = 0 OR group_id = ANY($2::bigint[]))"
+        )
+        args = (bot_id, sorted(groups))
+        counts, rows = await asyncio.gather(
+            pool.fetch(
+                f"SELECT verdict, count(*) AS total FROM memory_attribution_log {scope} GROUP BY verdict",
+                *args,
+            ),
+            pool.fetch(
+                f"SELECT * FROM memory_attribution_log {scope} ORDER BY created_at DESC, id DESC LIMIT 8",
+                *args,
+            ),
+        )
+        distribution = {row["verdict"]: row["total"] for row in counts}
+        recent = [MemoryAttributionRecord.model_validate(dict(row)) for row in rows]
+    else:
+        records = await store.load_memory_attributions(
+            bot_id, group_id=next(iter(groups)) if len(groups) == 1 else None, limit=250
+        )
+        scoped = [record for record in records if not groups or record.group_id in groups]
+        distribution = dict(Counter(record.verdict.value for record in scoped))
+        recent = sorted(
+            scoped, key=lambda record: (record.created_at, record.id or 0), reverse=True
+        )[:8]
+    return {
+        "total": sum(distribution.values()),
+        **{
+            verdict.value: distribution.get(verdict.value, 0)
+            for verdict in MemoryAttributionVerdict
+        },
+        "recent": [record.model_dump(mode="json") for record in recent],
+    }
+
+
+def _memory_event(trace: PipelineTrace) -> dict[str, Any] | None:
+    if trace.event_type not in _MEMORY_EVENTS and trace.event_type != "message":
+        return None
+    on_demand = any(step.detail.get("on_demand_recalled") is True for step in trace.steps)
+    deep_recall = any(
+        step.detail.get("deep_recall_reinvoked") is True
+        or step.stage == "deep_recall_memory"
+        or step.detail.get("tool_name") == "deep_recall_memory"
+        or (
+            isinstance(calls := step.detail.get("tool_calls"), list)
+            and "deep_recall_memory" in calls
+        )
+        or (
+            isinstance(results := step.detail.get("tool_results"), list)
+            and any(
+                isinstance(result, dict) and result.get("tool_name") == "deep_recall_memory"
+                for result in results
+            )
+        )
+        for step in trace.steps
+    )
+    if trace.event_type == "message" and not (on_demand or deep_recall):
+        return None
+    return {
+        **trace.model_dump(
+            mode="json",
+            include={
+                "trace_id",
+                "event_type",
+                "group_id",
+                "started_at",
+                "total_latency_ms",
+                "outcome",
+                "input_preview",
+                "steps",
+            },
+        ),
+        "summary": " · ".join(
+            label
+            for found, label in (
+                (on_demand, "On-Demand"),
+                (deep_recall, "Deep Recall"),
+            )
+            if found
+        )
+        or (trace.steps[-1].stage if trace.steps else trace.outcome),
+    }
 
 
 def _memory_query(request: web.Request) -> str:
@@ -844,6 +1228,45 @@ def _public_user(profile: dict[str, Any], allowed: set[int]) -> dict[str, Any]:
     return dict(profile, known_aliases=aliases, primary_alias=latest["alias"] if latest else "")
 
 
+async def _public_dreaming_logs(
+    store: AdaptiveMemoryStore, bot_id: str, allowed: set[int], logs: list[DreamingAuditRecord]
+) -> list[dict[str, Any]]:
+    records = [log.model_dump(mode="json") for log in logs]
+    # Daily edge adjustments record only a node ID. Resolve its scope in one read
+    # so older records can be authorized and linked to the correct tree.
+    unscoped = [
+        change
+        for record in records
+        for change in record["changes"]
+        if not any(
+            change.get(field) is not None for field in ("scope_type", "group_id", "origin_group_id")
+        )
+    ]
+    adjust_ids = {
+        change["node_id"]
+        for change in unscoped
+        if change.get("action") == "adjust_edge" and type(change.get("node_id")) is int
+    }
+    scopes = {}
+    if adjust_ids and isinstance(store, PgStore):
+        rows = await store._connected_pool().fetch(
+            "SELECT id, scope_type, scope_group_id, owner_user_qq FROM memory_tree_nodes "
+            "WHERE bot_id = $1 AND id = ANY($2::bigint[])",
+            bot_id,
+            sorted(adjust_ids),
+        )
+        scopes = {
+            row["id"]: (row["scope_type"], row["scope_group_id"] or row["owner_user_qq"])
+            for row in rows
+        }
+    for change in unscoped:
+        if change.get("action") == "update_user_root_impression" and change.get("owner_user_qq"):
+            change.update(scope_type="user", scope_id=change["owner_user_qq"])
+        elif change.get("action") == "adjust_edge" and (scope := scopes.get(change.get("node_id"))):
+            change.update(scope_type=scope[0], scope_id=scope[1])
+    return [_dreaming_log(record, allowed) for record in records]
+
+
 def _dreaming_log(
     record: dict[str, Any], allowed: set[int], node_id: int | None = None
 ) -> dict[str, Any]:
@@ -852,13 +1275,33 @@ def _dreaming_log(
         group_id = change.get("group_id", change.get("origin_group_id"))
         if group_id is None and change.get("scope_type") == "group":
             group_id = change.get("scope_id")
-        if node_id is not None and change.get("node_id") != node_id:
+        compacted = change.get("compacted_leaf_ids") or []
+        if (
+            node_id is not None
+            and not any(
+                change.get(field) == node_id
+                for field in (
+                    "node_id",
+                    "superseded_node_id",
+                    "new_leaf_id",
+                    "topic_id",
+                )
+            )
+            and node_id not in compacted
+        ):
             continue
         if allowed and group_id is not None and group_id not in allowed:
             continue
         if allowed and group_id is None and node_id is None and change.get("scope_type") != "user":
             continue
-        changes.append(change)
+        exact_ids: dict[str, Any] = {
+            f"{field}_text": str(change[field])
+            for field in ("new_leaf_id", "topic_id")
+            if change.get(field) is not None
+        }
+        if compacted:
+            exact_ids["compacted_leaf_ids_text"] = [str(value) for value in compacted]
+        changes.append(dict(change, **exact_ids))
     return dict(record, changes=changes)
 
 
