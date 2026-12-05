@@ -37,6 +37,12 @@ async def test_loop_tool_results_and_vision_use_normal_user_turns() -> None:
     result = await loop.run("system", "user request", tools)
     assert result.summary == "finished" and result.payload == {"sources": ["example"]}
     assert [step.stage for step in result.steps] == [
+        "subagent_llm_1",
+        "subagent_tool_1_1",
+        "subagent_llm_2",
+        "subagent_tool_2_1",
+    ]
+    assert [step.detail["kind"] for step in result.steps] == [
         "subagent_llm",
         "subagent_tool",
         "subagent_llm",
@@ -106,3 +112,29 @@ async def test_loop_per_tool_timeout_override_and_deliverable_prompt() -> None:
     assert result.summary == "all set" and result.payload == {"ok": True}
     second_call_messages = llm.chat_completion.await_args_list[1].args[1]
     assert second_call_messages[-1].content == "请调用 done 提交成品。"
+
+
+async def test_loop_stops_early_after_repeated_empty_deliverable_turns() -> None:
+    llm = Mock(spec=LLMClient)
+    llm.chat_completion.side_effect = [
+        completion("broken"),
+        completion(content="工具连不上，画不了。"),
+        completion(content="仍然无法完成，请稍后再试。"),
+        completion(content="不应走到这里"),
+    ]
+
+    async def broken() -> SubAgentToolOutput:
+        raise ConnectionError("refused")
+
+    tools = [SubAgentToolSpec("broken", "", {}, broken)]
+    loop = PiStyleAgentLoop(
+        llm,
+        "slot",
+        max_turns=8,
+        timeout_seconds=2,
+        require_deliverable=True,
+    )
+    result = await loop.run("system", "request", tools)
+    assert llm.chat_completion.await_count == 3
+    assert result.error_type == "ConnectionError"
+    assert "仍然无法完成" in result.summary

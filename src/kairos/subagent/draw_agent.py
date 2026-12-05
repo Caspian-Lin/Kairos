@@ -27,6 +27,7 @@ from kairos.subagent.types import (
     SubAgentToolSpec,
 )
 from kairos.subagent.workspace import tool_parameters
+from kairos.telemetry.operations import start_operation
 
 GPU_DRAW_SLOT = asyncio.Semaphore(1)
 MAX_DRAW_IMAGE_BYTES = 5 * 1024**2
@@ -122,29 +123,47 @@ class SdCppServerBackend:
         config = self._config
         _validate_generation(config, prompt, width, height)
         response_limit = 4 * ((self._max_file_bytes + 2) // 3) + 32 * 1024
-        async with asyncio.timeout(config.per_generation_timeout_seconds):
-            async with self._gpu_slot:
-                if config.require_empty_loras:
-                    await self._check_loras()
-                await self._check_model()
-                response = await read_response(
-                    self._client,
-                    "POST",
-                    f"{self._endpoint}/v1/images/generations",
-                    response_limit,
-                    request_body={
-                        "model": config.model,
-                        "prompt": prompt.strip(),
-                        "n": 1,
-                        "size": f"{width}x{height}",
-                        "response_format": "b64_json",
-                    },
+        operation = start_operation("tool", "sd_cpp_generate")
+        try:
+            async with asyncio.timeout(config.per_generation_timeout_seconds):
+                async with self._gpu_slot:
+                    if operation is not None:
+                        operation.mark("slot_acquired")
+                    if config.require_empty_loras:
+                        await self._check_loras()
+                    await self._check_model()
+                    if operation is not None:
+                        operation.mark("request_dispatched")
+                    response = await read_response(
+                        self._client,
+                        "POST",
+                        f"{self._endpoint}/v1/images/generations",
+                        response_limit,
+                        request_body={
+                            "model": config.model,
+                            "prompt": prompt.strip(),
+                            "n": 1,
+                            "size": f"{width}x{height}",
+                            "response_format": "b64_json",
+                        },
+                    )
+                    if operation is not None:
+                        operation.mark("response_complete")
+                    if config.require_empty_loras:
+                        await self._check_loras()
+                data = await asyncio.to_thread(
+                    _decode_image,
+                    response,
+                    self._max_file_bytes,
+                    config.max_width * config.max_height,
                 )
-                if config.require_empty_loras:
-                    await self._check_loras()
-            return await asyncio.to_thread(
-                _decode_image, response, self._max_file_bytes, config.max_width * config.max_height
-            )
+        except Exception as exc:
+            if operation is not None:
+                operation.finish("error", error_type=type(exc).__name__)
+            raise
+        if operation is not None:
+            operation.finish("ok")
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,7 +334,7 @@ class DrawSubAgent:
         tools = [
             SubAgentToolSpec(
                 "sd_generate",
-                "用自然语言生成一张草稿。单独调用，下一轮查看附图并自审。",
+                "用连贯完整的自然语言段落生成一张草稿（勿堆砌逗号标签、勿写分辨率数字、勿用“或”二选一）。单独调用，下一轮查看附图并严格自审。",
                 generation_params,
                 sd_generate,
                 timeout_seconds=config.per_generation_timeout_seconds,

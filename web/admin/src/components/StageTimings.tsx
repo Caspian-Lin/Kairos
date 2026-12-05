@@ -1,32 +1,33 @@
 import { useState } from "react";
 import { ChevronDown, ChevronRight, Clock } from "lucide-react";
 import type { PipelineOperation, PipelineStep, PipelineTrace } from "../types";
-import { STAGE_META, formatMs } from "../utils";
+import { formatMs, getStageMeta, stepKey } from "../utils";
 import { OperationTimingDetails } from "./OperationDetails";
 
 interface StageTimingsProps {
   trace: PipelineTrace;
   activeStep: PipelineStep | null;
   activeOperations: PipelineOperation[];
-  selectedStage: string;
-  onSelectStage: (stage: string) => void;
+  selectedStepKey: string;
+  onSelectStep: (key: string) => void;
 }
 
 export function StageTimings({
   trace,
   activeStep,
   activeOperations,
-  selectedStage,
-  onSelectStage,
+  selectedStepKey,
+  onSelectStep,
 }: StageTimingsProps) {
   const [open, setOpen] = useState(false);
 
   let previousEnd = 0;
-  const intervals = trace.steps.map((step) => {
-    if (step.status === "skipped") return { step, offset: null };
+  const intervals = trace.steps.map((step, index) => {
+    const key = stepKey(step, index);
+    if (step.status === "skipped") return { step, key, offset: null };
     const offset = step.offset_ms ?? previousEnd;
     previousEnd = Math.max(previousEnd, offset + step.latency_ms);
-    return { step, offset };
+    return { step, key, offset };
   });
   const scale = Math.max(trace.total_latency_ms, previousEnd, 1);
   const ticks = [0, 0.5, 1];
@@ -34,7 +35,7 @@ export function StageTimings({
   const slowest = trace.steps
     .filter((step) => step.status !== "skipped" && step.latency_ms > 0)
     .sort((a, b) => b.latency_ms - a.latency_ms)[0];
-  const activeMeta = activeStep ? STAGE_META[activeStep.stage]?.title ?? activeStep.stage : "";
+  const activeMeta = activeStep ? getStageMeta(activeStep).title : "";
 
   return (
     <section
@@ -62,7 +63,7 @@ export function StageTimings({
           )}
           {slowest && (
             <span>
-              最慢 {STAGE_META[slowest.stage]?.title ?? slowest.stage} <strong>{formatMs(slowest.latency_ms)}</strong>
+              最慢 {getStageMeta(slowest).title} <strong>{formatMs(slowest.latency_ms)}</strong>
             </span>
           )}
         </span>
@@ -81,22 +82,25 @@ export function StageTimings({
               </div>
               <span>耗时</span>
             </div>
-            {intervals.map(({ step, offset }) => {
-              const title = STAGE_META[step.stage]?.title ?? step.stage;
+            {intervals.map(({ step, key, offset }) => {
+              const meta = getStageMeta(step);
+              const title = meta.code && meta.code !== meta.title && (step.stage.startsWith("subagent_") || step.stage === "subagent_llm" || step.stage === "subagent_tool")
+                ? `${meta.code} · ${meta.title}`
+                : meta.title;
               const started = offset === null ? "" : `+${formatMs(offset)}`;
               const duration = offset === null ? "未执行" : formatMs(step.latency_ms);
               const startPct = offset === null ? 0 : Math.min((offset / scale) * 100, 100);
               return (
                 <button
-                  key={step.stage}
+                  key={key}
                   className="timing-grid timing-row"
                   type="button"
                   data-status={step.status}
-                  aria-pressed={selectedStage === step.stage}
+                  aria-pressed={selectedStepKey === key}
                   aria-label={[`${title}耗时`, duration, started && `开始偏移 ${started}`]
                     .filter(Boolean)
                     .join("，")}
-                  onClick={() => onSelectStage(step.stage)}
+                  onClick={() => onSelectStep(key)}
                 >
                   <span className="timing-name">
                     {title}

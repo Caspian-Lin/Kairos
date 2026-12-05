@@ -12,7 +12,7 @@ SILENT_ACTION = "<|act:silent|>"
 REACT_ACTION = re.compile(r"<\|act:react:(#[1-9][0-9]*|m?-?[0-9]+):([0-9]+)\|>")
 _INVALID_REACT_ACTION = re.compile(r"<\|act:react:[^\r\n|]*\|>")
 _TOOL_OR_MEMORY_ACTION = re.compile(
-    rf"<\|(?:act:(think|note|recall)|tool:(recall|{'|'.join(ASYNC_TOOL_NAMES)}))"
+    rf"<?<\|(?:act:(think|note|recall)|tool:(recall|{'|'.join(ASYNC_TOOL_NAMES)}))"
     r"(?=[:|>\s]|\Z)(.*?)(\|>|(?=<\|(?:act|tool):)|\Z)",
     re.DOTALL,
 )
@@ -26,7 +26,8 @@ _REACTION_ECHO = re.compile(
     r"(?<!\S)<\[(?:\d{2}-\d{2}[ \t]+)?(?:[01]\d|2[0-3]):[0-5]\d\][ \t]*\[贴表情：[^<>]*\]>[ \t]*"
 )
 _CHAT_QUOTE = re.compile(r"<回复[ \t]+#[1-9]\d*[：:][^<>]*>|<引用较早消息>")
-_REPLY_TARGET = re.compile(r"^<回复[ \t]+(#[1-9]\d*)>\s*")
+_REPLY_TARGET = re.compile(r"^<+回复[ \t]+(#[1-9]\d*)>\s*")
+_DANGLING_TAG_NOISE = re.compile(r"^[<>|\s]+$")
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n+")
 _EXPLICIT_SPLIT = re.compile(r"(?m)^\|\|[ \t]*\r?$")
 
@@ -147,6 +148,8 @@ def process_llm_output(
         for name in ASYNC_TOOL_NAMES
         if name in actions
     )
+    if async_tools and _DANGLING_TAG_NOISE.fullmatch(text):
+        text = ""
     enabled = tuple(tool for tool in async_tools if tool.name in acks)
     if not text and async_tools and not recall_query:
         opening = " ".join(acks[tool.name] for tool in enabled)

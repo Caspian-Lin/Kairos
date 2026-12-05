@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import structlog
@@ -26,6 +27,7 @@ from kairos.subagent.types import (
     ToolJobStore,
 )
 from kairos.subagent.workspace import JobWorkspace
+from kairos.telemetry.operations import capture_operations
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
@@ -98,6 +100,8 @@ class AsyncToolManager:
         origin_seq: int,
         group_excerpt: str,
         on_completion: Callable[[ToolJobRecord], Awaitable[None]],
+        *,
+        origin_trace_id: str = "",
     ) -> ToolJobRecord | None:
         if origin.bot_id != self.bot_id or not self.has_capacity(origin.group_id, tool.name):
             return None
@@ -128,6 +132,7 @@ class AsyncToolManager:
             origin_context_generation=context_generation,
             origin_seq=origin_seq,
             origin_excerpt=origin.content[:400],
+            origin_trace_id=origin_trace_id,
             workspace_dir=str(workspace.root),
             created_at=now,
             expires_at=now + timedelta(minutes=self._config.job_ttl_minutes),
@@ -159,6 +164,7 @@ class AsyncToolManager:
         job, workspace = request.job, request.workspace
         stored = prepared = False
         result = SubAgentRunResult()
+        operations: list[dict[str, Any]] = []
         try:
             try:
                 await self.start()
@@ -171,14 +177,15 @@ class AsyncToolManager:
                 job.started_at = datetime.now(UTC)
                 if job.started_at >= job.expires_at:
                     await self._finish(job, "expired", "ttl", stored)
-                    self._trace(job, result)
+                    self._trace(job, result, operations)
                     return
                 if self._store is not None and not await self._store.mark_tool_job_running(job):
                     raise RuntimeError("The queued job could not transition to running")
                 job.status = "running"
                 remaining = (job.expires_at - datetime.now(UTC)).total_seconds()
-                async with asyncio.timeout(remaining):
-                    result = await self._runners[job.tool_name].run(request)
+                with capture_operations(operations):
+                    async with asyncio.timeout(remaining):
+                        result = await self._runners[job.tool_name].run(request)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - Report job failures without interrupting chat.
@@ -190,7 +197,7 @@ class AsyncToolManager:
             else:
                 status = "failed" if result.error_type else "succeeded"
             await self._finish(job, status, result.error_type, stored)
-            self._trace(job, result)
+            self._trace(job, result, operations)
             if status != "expired" and not self._closing:
                 await on_completion(job)
         except asyncio.CancelledError:
@@ -198,7 +205,7 @@ class AsyncToolManager:
                 was_running = job.status in {"queued", "running"}
                 await self._finish(job, "cancelled", "shutdown", stored)
                 if was_running:
-                    self._trace(job, result)
+                    self._trace(job, result, operations)
             raise
         finally:
             if prepared:
@@ -236,10 +243,16 @@ class AsyncToolManager:
         if self._store is not None and job.delivered_msg_id == msg_id:
             await self._store.mark_tool_job_delivered(job.id, msg_id)
 
-    def _trace(self, job: ToolJobRecord, result: SubAgentRunResult) -> None:
+    def _trace(
+        self,
+        job: ToolJobRecord,
+        result: SubAgentRunResult,
+        operations: list[dict[str, Any]] | None = None,
+    ) -> None:
         if self._trace_store is None:
             return
         finished = job.finished_at or datetime.now(UTC)
+        total_ms = round((finished - job.created_at).total_seconds() * 1000)
         self._trace_store.record(
             PipelineTrace(
                 trace_id=f"{job.id}-job",
@@ -251,15 +264,21 @@ class AsyncToolManager:
                 started_at=job.created_at,
                 event_type="tool_job",
                 outcome=job.status,
-                total_latency_ms=round((finished - job.created_at).total_seconds() * 1000),
+                total_latency_ms=total_ms,
+                operations=list(operations or result.operations),
                 steps=[
                     *result.steps,
                     PipelineStep(
                         stage="tool_job",
                         status="ok" if job.status == "succeeded" else "error",
+                        offset_ms=total_ms,
                         detail={
                             "job_id": job.id,
                             "tool": job.tool_name,
+                            "request_text": job.request_text[:400],
+                            "origin_msg_id": job.origin_msg_id,
+                            "origin_trace_id": job.origin_trace_id or None,
+                            "callback_trace_id": f"{job.id}-callback",
                             "error_type": job.error_type,
                             "summary": result.summary,
                             "deliverable": result.payload,

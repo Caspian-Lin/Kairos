@@ -4,8 +4,9 @@ import { Code2, Layers } from "lucide-react";
 import type { ApiClient } from "../api";
 import type { PipelineStep, PipelineTrace } from "../types";
 import {
-  OUTCOME_LABELS, REACTION_STATUS_LABELS, STAGE_META,
-  emojiLabel, exactGroupId, formatTime, gateActionLabel, prettyJson, reasonLabel, stepErrorSummary,
+  OUTCOME_LABELS, REACTION_STATUS_LABELS, TOOL_LABELS, TOOL_STATUS_LABELS,
+  emojiLabel, exactGroupId, formatMs, formatTime, gateActionLabel, getStageMeta,
+  isSubagentLlmStage, isSubagentToolStage, prettyJson, reasonLabel, stepErrorSummary,
 } from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
 
@@ -41,6 +42,7 @@ interface StageDetailPanelProps {
   api: ApiClient;
   trace: PipelineTrace;
   hasIndividualSends: boolean;
+  onOpenTrace?: (traceId: string) => void;
   children?: ReactNode;
 }
 
@@ -75,13 +77,64 @@ function Kv({ label, value, mono = false }: { label: string; value: string | num
   );
 }
 
-export function StageDetailPanel({ step, api, trace, hasIndividualSends, children }: StageDetailPanelProps) {
+function parseLegacyAsyncTools(rawOutput: string): { name: string; text: string; status: string }[] {
+  if (!rawOutput) return [];
+  const results: { name: string; text: string; status: string }[] = [];
+  const pattern = /<\|tool:(web|draw):([\s\S]*?)\|>/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(rawOutput)) !== null) {
+    const text = match[2].replace(/\s+/g, " ").trim();
+    if (text) results.push({ name: match[1], text, status: "parsed" });
+  }
+  return results;
+}
+
+export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenTrace, children }: StageDetailPanelProps) {
   const [showRaw, setShowRaw] = useState(false);
-  const meta = STAGE_META[step.stage] ?? {
-    code: step.stage,
-    title: step.stage,
-  };
+  const meta = getStageMeta(step);
   const d = step.detail || {};
+
+  const renderTraceJump = (label: string, traceId: string) => {
+    if (!traceId || !onOpenTrace || traceId === trace.trace_id) return null;
+    return (
+      <button type="button" className="ghost trace-link-btn" onClick={() => onOpenTrace(traceId)}>
+        {label}
+      </button>
+    );
+  };
+
+  const renderSubmittedJobs = (jobs: Record<string, unknown>[], heading: string) => {
+    if (jobs.length === 0) return null;
+    return (
+      <div className="section-box">
+        <div className="kv-label" style={{ marginBottom: 6 }}>{heading} ({jobs.length})</div>
+        <div className="tool-call-list">
+          {jobs.map((job, idx) => {
+            const tool = asString(job.tool);
+            const jobId = asString(job.job_id);
+            const reqText = asString(job.request_text);
+            const jobTraceId = asString(job.job_trace_id) || (jobId ? `${jobId}-job` : "");
+            const callbackTraceId = asString(job.callback_trace_id) || (jobId ? `${jobId}-callback` : "");
+            return (
+              <div key={jobId || idx} className="tool-call-card">
+                <div className="tool-call-head">
+                  <div className="chips-row">
+                    <span className="badge info-blue">{TOOL_LABELS[tool] ?? (tool || "tool")}</span>
+                    {jobId && <span className="mono stage-status-note">#{jobId.slice(0, 8)}</span>}
+                  </div>
+                  <div className="chips-row">
+                    {renderTraceJump("查看后台任务 →", jobTraceId)}
+                    {renderTraceJump("查看回调发言 →", callbackTraceId)}
+                  </div>
+                </div>
+                {reqText && <p className="tool-call-text">{reqText}</p>}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   const renderStructured = () => {
     switch (step.stage) {
@@ -731,6 +784,15 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
         const rawPreview = asString(d.raw_output_preview);
         const replyPreview = asString(d.reply_preview);
         const actionLabel = asString(d.action).toUpperCase() || "—";
+        const recordedAsyncTools = asRecords(d.async_tools);
+        const parsedAsyncTools = recordedAsyncTools.length > 0
+          ? recordedAsyncTools.map((item) => ({
+              name: asString(item.name),
+              text: asString(item.text),
+              status: asString(item.status),
+            }))
+          : parseLegacyAsyncTools(rawPreview);
+        const submittedJobs = asRecords(d.submitted_jobs);
         return (
           <>
             <div className="stage-focus-banner">
@@ -738,11 +800,60 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
                 <strong>解析结果：{actionLabel}</strong>
                 {asBool(d.vetoed) && <span className="badge filtered">主模型沉默</span>}
                 {asBool(d.repeated) && <span className="badge filtered">防复读拦截</span>}
+                {parsedAsyncTools.map((tool, idx) => (
+                  <span key={`${tool.name}-${idx}`} className="badge info-blue">
+                    后台工具: {TOOL_LABELS[tool.name] ?? tool.name}
+                    {tool.status && TOOL_STATUS_LABELS[tool.status] ? ` · ${TOOL_STATUS_LABELS[tool.status]}` : ""}
+                  </span>
+                ))}
                 {asString(d.recall_query) && <span className="badge info-blue">同步检索: {asString(d.recall_query)}</span>}
                 {asString(d.note_text) && <span className="badge accent">写入便签: {asString(d.note_text)}</span>}
                 {asString(d.think_hint) && <span className="badge accent">后台联想: {asString(d.think_hint)}</span>}
               </div>
             </div>
+
+            {parsedAsyncTools.length > 0 && (
+              <div className="section-box">
+                <div className="kv-label" style={{ marginBottom: 6 }}>
+                  解析出的异步工具调用 ({parsedAsyncTools.length})
+                </div>
+                <div className="tool-call-list">
+                  {parsedAsyncTools.map((tool, idx) => {
+                    const matchedJob = submittedJobs.find(
+                      (job) => asString(job.tool) === tool.name && asString(job.request_text) === tool.text,
+                    ) ?? submittedJobs.find((job) => asString(job.tool) === tool.name);
+                    const jobId = matchedJob ? asString(matchedJob.job_id) : "";
+                    const jobTraceId = matchedJob
+                      ? asString(matchedJob.job_trace_id) || (jobId ? `${jobId}-job` : "")
+                      : "";
+                    const callbackTraceId = matchedJob
+                      ? asString(matchedJob.callback_trace_id) || (jobId ? `${jobId}-callback` : "")
+                      : "";
+                    return (
+                      <div key={`${tool.name}-${idx}`} className="tool-call-card">
+                        <div className="tool-call-head">
+                          <div className="chips-row">
+                            <span className="badge info-blue mono">tool:{tool.name}</span>
+                            <span>{TOOL_LABELS[tool.name] ?? tool.name}</span>
+                            {tool.status && TOOL_STATUS_LABELS[tool.status] && (
+                              <span className={`badge ${tool.status === "admitted" ? "ok" : "filtered"}`}>
+                                {TOOL_STATUS_LABELS[tool.status]}
+                              </span>
+                            )}
+                            {jobId && <span className="mono stage-status-note">#{jobId.slice(0, 8)}</span>}
+                          </div>
+                          <div className="chips-row">
+                            {renderTraceJump("查看后台任务 →", jobTraceId)}
+                            {renderTraceJump("查看回调发言 →", callbackTraceId)}
+                          </div>
+                        </div>
+                        <pre className="code-block" style={{ marginTop: 6 }}>{tool.text}</pre>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {(rawPreview || replyPreview) && (
               <div className="raw-vs-parsed-grid">
@@ -882,11 +993,405 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
                 <pre className="code-block">{asString(d.sent_preview)}</pre>
               </div>
             )}
+            {renderSubmittedJobs(asRecords(d.submitted_jobs), "已派发的后台工具任务")}
+          </>
+        );
+      }
+
+      case "tool_job": {
+        const tool = asString(d.tool);
+        const jobId = asString(d.job_id);
+        const summary = asString(d.summary);
+        const reqText = asString(d.request_text) || trace.input_preview;
+        const originTraceId = asString(d.origin_trace_id);
+        const callbackTraceId = asString(d.callback_trace_id) || (jobId ? `${jobId}-callback` : "");
+        const deliverable =
+          d.deliverable && typeof d.deliverable === "object" && !Array.isArray(d.deliverable)
+            ? (d.deliverable as Record<string, unknown>)
+            : {};
+        const artworkPath = asString(deliverable.artwork_path);
+        const tags = asStringArray(deliverable.tags);
+        const sources = asStringArray(deliverable.sources);
+        return (
+          <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>{TOOL_LABELS[tool] ?? (tool || "后台任务")} · {OUTCOME_LABELS[trace.outcome] ?? trace.outcome}</strong>
+                {jobId && <span className="badge mono">#{jobId.slice(0, 8)}</span>}
+                {asNumber(deliverable.attempts) !== null && (
+                  <span className="badge mono">生成 {asNumber(deliverable.attempts)} 次</span>
+                )}
+              </div>
+              <div className="chips-row" style={{ marginTop: 6 }}>
+                {renderTraceJump("← 查看触发消息", originTraceId)}
+                {renderTraceJump("查看回调发言 →", callbackTraceId)}
+              </div>
+            </div>
+
+            <div className="kv-grid">
+              <Kv label="工具类型" value={TOOL_LABELS[tool] ?? (tool || "—")} />
+              <Kv label="任务 ID" value={jobId || "—"} mono />
+              <Kv label="来源消息" value={asString(d.origin_msg_id) || trace.msg_id ? `m${asString(d.origin_msg_id) || trace.msg_id}` : "—"} mono />
+              <Kv label="总耗时" value={formatMs(trace.total_latency_ms)} mono />
+              {asString(d.error_type) && <Kv label="错误类型" value={asString(d.error_type)} mono />}
+            </div>
+
+            {reqText && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>任务需求</div>
+                <pre className="code-block">{reqText}</pre>
+              </div>
+            )}
+
+            {summary && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>任务结果摘要</div>
+                <pre className="code-block">{summary}</pre>
+              </div>
+            )}
+
+            {artworkPath && (
+              <figure className="dispatch-preview">
+                <WorkspaceImage
+                  key={`${trace.bot_id}:${artworkPath}`}
+                  api={api}
+                  botId={trace.bot_id}
+                  relPath={artworkPath}
+                  alt={asString(deliverable.caption) || "生成的画作"}
+                />
+                <figcaption>
+                  {asString(deliverable.caption) ? `${asString(deliverable.caption)} · ` : ""}
+                  {artworkPath}
+                </figcaption>
+              </figure>
+            )}
+
+            {tags.length > 0 && (
+              <div className="chips-row">
+                {tags.map((tag) => <span key={tag} className="badge">{tag}</span>)}
+              </div>
+            )}
+
+            {asString(deliverable.creative_notes) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>画师创作说明</div>
+                <pre className="code-block">{asString(deliverable.creative_notes)}</pre>
+              </div>
+            )}
+
+            {asString(deliverable.review_notes) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>VLM 自审记录</div>
+                <pre className="code-block">{asString(deliverable.review_notes)}</pre>
+              </div>
+            )}
+
+            {sources.length > 0 && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>参考来源 ({sources.length})</div>
+                <ul className="check-list">
+                  {sources.map((src, i) => <li key={i} className="check-row mono">{src}</li>)}
+                </ul>
+              </div>
+            )}
+
+            {asString(deliverable.caveats) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>限定条件 / 备注</div>
+                <pre className="code-block">{asString(deliverable.caveats)}</pre>
+              </div>
+            )}
+          </>
+        );
+      }
+
+      case "callback_context": {
+        const tool = asString(d.tool);
+        const jobId = asString(d.job_id);
+        const artworkPath = asString(d.artwork_path);
+        return (
+          <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>组装 {TOOL_LABELS[tool] ?? tool} 回调上下文</strong>
+                <span className="badge mono">
+                  {asNumber(d.turns) ?? "—"} 轮 · {asNumber(d.estimated_usage)?.toLocaleString() ?? "—"} tok
+                </span>
+              </div>
+              <div className="chips-row" style={{ marginTop: 6 }}>
+                {renderTraceJump("← 查看触发消息", asString(d.origin_trace_id))}
+                {renderTraceJump("← 查看后台任务", asString(d.job_trace_id) || (jobId ? `${jobId}-job` : ""))}
+              </div>
+            </div>
+            <div className="kv-grid">
+              <Kv label="任务 ID" value={jobId || "—"} mono />
+              <Kv label="任务状态" value={OUTCOME_LABELS[asString(d.job_status)] ?? (asString(d.job_status) || "—")} />
+              <Kv label="附带视觉图" value={`${asNumber(d.image_count) ?? 0} 张`} mono />
+              <Kv label="来源消息" value={asString(d.origin_msg_id) ? `m${asString(d.origin_msg_id)}` : "—"} mono />
+            </div>
+            {asString(d.result_summary) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>带入的任务结果摘要</div>
+                <pre className="code-block">{asString(d.result_summary)}</pre>
+              </div>
+            )}
+            {artworkPath && (
+              <figure className="dispatch-preview">
+                <WorkspaceImage
+                  key={`${trace.bot_id}:${artworkPath}`}
+                  api={api}
+                  botId={trace.bot_id}
+                  relPath={artworkPath}
+                  alt="待回调发送的作品"
+                />
+                <figcaption>待发作品 · {artworkPath}</figcaption>
+              </figure>
+            )}
+          </>
+        );
+      }
+
+      case "callback_llm": {
+        const rawPreview = asString(d.raw_output_preview);
+        const replyPreview = asString(d.reply_preview);
+        return (
+          <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>回调主模型生成 · {asString(d.model) || asString(d.model_slot) || "chat"}</strong>
+                <span className="badge mono">
+                  输入 {asNumber(d.prompt_tokens)?.toLocaleString() ?? "—"} / 输出 {asNumber(d.completion_tokens)?.toLocaleString() ?? "—"} tok
+                </span>
+              </div>
+            </div>
+            {(rawPreview || replyPreview) && (
+              <div className="raw-vs-parsed-grid">
+                {rawPreview && (
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>模型原始输出</div>
+                    <pre className="code-block">{rawPreview}</pre>
+                  </div>
+                )}
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>解析后待发正文</div>
+                  <pre className="code-block">{replyPreview || "（无文本正文，仅发图）"}</pre>
+                </div>
+              </div>
+            )}
+            <div className="kv-grid">
+              <Kv label="实际模型" value={asString(d.model) || "—"} mono />
+              <Kv label="配置槽位" value={asString(d.model_slot) || "chat"} mono />
+              <Kv label="输出字符数" value={asNumber(d.output_chars) ?? "—"} mono />
+              <Kv label="模型耗时" value={formatMs(asNumber(d.llm_latency_ms))} mono />
+            </div>
+          </>
+        );
+      }
+
+      case "callback_dispatch":
+      case "tool_callback": {
+        const tool = asString(d.tool);
+        const jobId = asString(d.job_id);
+        const mediaPath = asString(d.media_relpath);
+        const messageIds = asStringArray(d.message_ids);
+        return (
+          <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>{TOOL_LABELS[tool] ?? (tool || "工具")}回调 · {OUTCOME_LABELS[trace.outcome] ?? trace.outcome}</strong>
+                {asNumber(d.prompt_tokens) !== null && (
+                  <span className="badge mono">
+                    输入 {asNumber(d.prompt_tokens)?.toLocaleString()} / 输出 {asNumber(d.completion_tokens)?.toLocaleString() ?? "—"} tok
+                  </span>
+                )}
+              </div>
+              <div className="chips-row" style={{ marginTop: 6 }}>
+                {renderTraceJump("← 查看触发消息", asString(d.origin_trace_id))}
+                {renderTraceJump("← 查看后台任务", asString(d.job_trace_id) || (jobId ? `${jobId}-job` : ""))}
+              </div>
+            </div>
+            <div className="kv-grid">
+              <Kv label="任务 ID" value={jobId || "—"} mono />
+              <Kv label="工具类型" value={TOOL_LABELS[tool] ?? (tool || "—")} />
+              {asString(d.model) && <Kv label="回调模型" value={asString(d.model)} mono />}
+              {asNumber(d.delta) !== null && <Kv label="期间群消息增量 Δ" value={asNumber(d.delta) ?? 0} mono />}
+              {!hasIndividualSends && (messageIds.length > 0 ? (
+                <Kv label="OneBot 回执 ID" value={messageIds.map((id) => `m${id}`).join("、")} mono />
+              ) : d.message_id ? (
+                <Kv label="OneBot 回执 ID" value={`m${String(d.message_id)}`} mono />
+              ) : null)}
+              {d.reply_to_msg_id ? <Kv label="引用原消息" value={`m${String(d.reply_to_msg_id)}`} mono /> : null}
+            </div>
+            {mediaPath && (
+              <figure className="dispatch-preview">
+                <WorkspaceImage
+                  key={`${trace.bot_id}:${mediaPath}`}
+                  api={api}
+                  botId={trace.bot_id}
+                  relPath={mediaPath}
+                  alt="回调发送的图片"
+                />
+                <figcaption>回调图片 · {mediaPath}</figcaption>
+              </figure>
+            )}
+            {!hasIndividualSends && asString(d.sent_preview) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>已发送回调正文</div>
+                <pre className="code-block">{asString(d.sent_preview)}</pre>
+              </div>
+            )}
           </>
         );
       }
 
       default: {
+        if (isSubagentLlmStage(step.stage, d)) {
+          const turn = asNumber(d.turn);
+          const contentPreview = asString(d.content_preview);
+          const toolCalls = asStringArray(d.tool_calls);
+          const toolCallDetails = asRecords(d.tool_call_details);
+          return (
+            <>
+              <div className="stage-focus-banner">
+                <div className="stage-focus-title">
+                  <strong>
+                    {turn ? `第 ${turn} 轮子代理决策` : "子代理模型决策"}
+                    {asString(d.model) ? ` · ${asString(d.model)}` : ""}
+                  </strong>
+                  <span className="badge mono">
+                    输入 {asNumber(d.prompt_tokens)?.toLocaleString() ?? "—"} / 输出 {asNumber(d.completion_tokens)?.toLocaleString() ?? "—"} tok
+                  </span>
+                </div>
+              </div>
+              <div className="kv-grid">
+                <Kv label="轮次" value={turn ?? "—"} mono />
+                <Kv label="模型" value={asString(d.model) || "—"} mono />
+                <Kv label="发起工具调用" value={toolCalls.length > 0 ? toolCalls.join("、") : "无（仅文本回复）"} mono />
+                <Kv label="本轮耗时" value={formatMs(step.latency_ms)} mono />
+              </div>
+              {contentPreview && (
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>模型思考 / 正文输出</div>
+                  <pre className="code-block">{contentPreview}</pre>
+                </div>
+              )}
+              {toolCallDetails.length > 0 && (
+                <div className="section-box">
+                  <div className="kv-label" style={{ marginBottom: 6 }}>本轮发起的工具调用 ({toolCallDetails.length})</div>
+                  <div className="tool-call-list">
+                    {toolCallDetails.map((call, idx) => {
+                      const callName = asString(call.name);
+                      const args = call.arguments && typeof call.arguments === "object"
+                        ? (call.arguments as Record<string, unknown>)
+                        : null;
+                      return (
+                        <div key={`${callName}-${idx}`} className="tool-call-card">
+                          <div className="tool-call-head">
+                            <span className="badge info-blue mono">{callName}</span>
+                            {args && typeof args.width === "number" && typeof args.height === "number" && (
+                              <span className="badge mono">{args.width}×{args.height}</span>
+                            )}
+                          </div>
+                          {args && typeof args.prompt === "string" && (
+                            <div style={{ marginTop: 6 }}>
+                              <div className="kv-label">绘图提示词 Prompt</div>
+                              <pre className="code-block">{args.prompt}</pre>
+                            </div>
+                          )}
+                          {args && typeof args.rationale === "string" && args.rationale && (
+                            <p className="stage-status-note" style={{ marginTop: 4 }}>构思：{args.rationale}</p>
+                          )}
+                          {args && (
+                            <details className="section-box" style={{ marginTop: 6 }} open={typeof args.prompt !== "string"}>
+                              <summary>工具参数 JSON</summary>
+                              <pre className="code-block">{prettyJson(args)}</pre>
+                            </details>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </>
+          );
+        }
+
+        if (isSubagentToolStage(step.stage, d)) {
+          const turn = asNumber(d.turn);
+          const name = asString(d.name);
+          const args = d.arguments && typeof d.arguments === "object" && !Array.isArray(d.arguments)
+            ? (d.arguments as Record<string, unknown>)
+            : null;
+          const deliverable =
+            d.deliverable_payload && typeof d.deliverable_payload === "object" && !Array.isArray(d.deliverable_payload)
+              ? (d.deliverable_payload as Record<string, unknown>)
+              : null;
+          const artworkPath = deliverable ? asString(deliverable.artwork_path) : "";
+          return (
+            <>
+              <div className="stage-focus-banner">
+                <div className="stage-focus-title">
+                  <strong>{turn ? `第 ${turn} 轮工具` : "子代理工具"} · {name || "tool"}</strong>
+                  {asBool(d.deliverable) && <span className="badge ok">已提交最终交付</span>}
+                  {asNumber(d.image_count) ? <span className="badge info-blue">回传视觉图 ×{asNumber(d.image_count)}</span> : null}
+                </div>
+              </div>
+              <div className="kv-grid">
+                <Kv label="工具名" value={name || "—"} mono />
+                <Kv label="轮次" value={turn ?? "—"} mono />
+                <Kv label="执行耗时" value={formatMs(step.latency_ms)} mono />
+                {asString(d.error_type) && <Kv label="异常类型" value={asString(d.error_type)} mono />}
+              </div>
+              {args && typeof args.prompt === "string" && (
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>
+                    绘图提示词 Prompt
+                    {typeof args.width === "number" && typeof args.height === "number" ? ` (${args.width}×${args.height})` : ""}
+                  </div>
+                  <pre className="code-block">{args.prompt}</pre>
+                </div>
+              )}
+              {args && typeof args.rationale === "string" && args.rationale && (
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>构思说明</div>
+                  <pre className="code-block">{args.rationale}</pre>
+                </div>
+              )}
+              {args && typeof args.review_notes === "string" && args.review_notes && (
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>VLM 自审意见</div>
+                  <pre className="code-block">{args.review_notes}</pre>
+                </div>
+              )}
+              {args && (
+                <details className="section-box" open={typeof args.prompt !== "string" && typeof args.review_notes !== "string"}>
+                  <summary>输入参数 JSON</summary>
+                  <pre className="code-block">{prettyJson(args)}</pre>
+                </details>
+              )}
+              {artworkPath && (
+                <figure className="dispatch-preview">
+                  <WorkspaceImage
+                    key={`${trace.bot_id}:${artworkPath}`}
+                    api={api}
+                    botId={trace.bot_id}
+                    relPath={artworkPath}
+                    alt={deliverable ? asString(deliverable.caption) || "交付作品" : "交付作品"}
+                  />
+                  <figcaption>交付画作 · {artworkPath}</figcaption>
+                </figure>
+              )}
+              {asString(d.output_preview) && (
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>工具返回内容</div>
+                  <pre className="code-block">{asString(d.output_preview)}</pre>
+                </div>
+              )}
+            </>
+          );
+        }
+
         const fields = memoryMetrics[step.stage];
         if (!fields) return <pre className="code-block">{prettyJson(d)}</pre>;
         const visible = fields.filter(([key]) => ["string", "number", "boolean"].includes(typeof d[key]));

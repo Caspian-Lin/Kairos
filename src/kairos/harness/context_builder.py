@@ -834,7 +834,11 @@ def _main_tail(
             "draw": "群友明确想要绘图时用 <|tool:draw:绘画需求|>。",
         }
         if enabled:
-            lines.append("发起后台任务时，先写一句符合人设的简短开场，再带上对应标签。")
+            lines.append(
+                "发起后台任务时，正文态度必须与是否调用工具保持一致："
+                "决定调用对应标签时，先写一句符合人设的简短开场，明确告诉群友你去查/去画了（可带吐槽或傲娇，但不要让群友误以为你在拒绝）；"
+                "如果决定拒绝或不打算执行，就不要输出任何 <|tool:...|> 标签。"
+            )
             lines.extend(guidance[name] for name in enabled)
     if profile.gate.pass_reason_to_main and gate_decision and gate_decision.reason:
         lines.append(f"L1-b gate_reason：{escape(gate_decision.reason[:120], quote=False)}")

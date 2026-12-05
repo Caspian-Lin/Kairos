@@ -1,12 +1,12 @@
 import { Fragment } from "react";
 import { AlertTriangle, ArrowDown, ArrowRight, CheckCircle2, MinusCircle, XCircle } from "lucide-react";
 import type { PipelineStep, PipelineTrace, StageKey } from "../types";
-import { STAGE_META, formatMs, summarizeStep } from "../utils";
+import { getStageMeta, formatMs, stepKey, summarizeStep } from "../utils";
 
 interface PipelineFlowchartProps {
   trace: PipelineTrace | null;
-  selectedStage: string;
-  onSelectStage: (stage: string) => void;
+  selectedStepKey: string;
+  onSelectStep: (key: string) => void;
 }
 
 const REPLY_STAGES: StageKey[] = ["L2_context_build", "main_llm", "postprocess"];
@@ -21,22 +21,31 @@ function StatusIcon({ status }: { status: PipelineStep["status"] }) {
 
 export function PipelineFlowchart({
   trace,
-  selectedStage,
-  onSelectStage,
+  selectedStepKey,
+  onSelectStep,
 }: PipelineFlowchartProps) {
-  const stepMap = new Map<string, PipelineStep>(trace?.steps.map((step) => [step.stage, step]));
-  const trigger = stepMap.get("L1a_rule_gate")?.detail;
-  const gate = stepMap.get("L1b_model_gate");
-  const reaction = stepMap.get("L1c_reaction");
+  const indexedSteps = (trace?.steps ?? []).map((step, index) => ({
+    step,
+    index,
+    key: stepKey(step, index),
+  }));
+  const stepMap = new Map<string, { step: PipelineStep; key: string }>();
+  for (const entry of indexedSteps) {
+    if (!stepMap.has(entry.step.stage)) {
+      stepMap.set(entry.step.stage, { step: entry.step, key: entry.key });
+    }
+  }
+  const trigger = stepMap.get("L1a_rule_gate")?.step.detail;
+  const gate = stepMap.get("L1b_model_gate")?.step;
+  const reaction = stepMap.get("L1c_reaction")?.step;
   const historical = trace !== null && !reaction && typeof trigger?.forced_reply !== "boolean";
   const forced = trigger?.forced_reply === true;
   const consideredByGate = trigger?.next_step === "L1b_model_gate";
   const tookReaction = reaction !== undefined && reaction.status !== "skipped";
   const special = trace?.event_type !== undefined && trace.event_type !== "message";
 
-  const renderNode = (stageKey: string) => {
-    const step = stepMap.get(stageKey);
-    const meta = STAGE_META[stageKey] ?? { code: stageKey, title: stageKey, subtitle: "" };
+  const renderStepNode = (step: PipelineStep | undefined, key: string, fallbackStage: string) => {
+    const meta = step ? getStageMeta(step) : getStageMeta(fallbackStage);
     const verdict = step ? summarizeStep(step) : meta.subtitle;
     const content = (
       <>
@@ -59,19 +68,24 @@ export function PipelineFlowchart({
         type="button"
         className="flow-node"
         data-status={step.status}
-        aria-pressed={selectedStage === stageKey}
-        onClick={() => onSelectStage(stageKey)}
+        aria-pressed={selectedStepKey === key}
+        onClick={() => onSelectStep(key)}
       >
         {content}
       </button>
     ) : <div className="flow-node">{content}</div>;
   };
 
+  const renderNode = (stageKey: string) => {
+    const found = stepMap.get(stageKey);
+    return renderStepNode(found?.step, found?.key ?? stageKey, stageKey);
+  };
+
   const renderChain = (stages: string[]) => (
     <div className="flow-chain">
       {stages.map((stageKey, index) => {
-        const step = stepMap.get(stageKey);
-        const next = stepMap.get(stages[index + 1]);
+        const step = stepMap.get(stageKey)?.step;
+        const next = stepMap.get(stages[index + 1])?.step;
         return (
           <Fragment key={stageKey}>
             <div className="flow-col">{renderNode(stageKey)}</div>
@@ -90,11 +104,43 @@ export function PipelineFlowchart({
     </div>
   );
 
+  const renderSpecialSteps = () => (
+    <div className="flow-band" key={`special:${trace?.trace_id ?? "none"}`}>
+      <div className="flow-chain flow-chain-special">
+        {indexedSteps.map(({ step, index, key }) => {
+          const next = indexedSteps[index + 1]?.step;
+          return (
+            <Fragment key={`${trace?.trace_id ?? "none"}:${key}`}>
+              <div className="flow-col">{renderStepNode(step, key, step.stage)}</div>
+              {index < indexedSteps.length - 1 && (
+                <div
+                  className="flow-arrow"
+                  data-active={step.status === "ok" && next !== undefined && next.status !== "skipped"}
+                  aria-hidden="true"
+                >
+                  <ArrowRight size={16} />
+                </div>
+              )}
+            </Fragment>
+          );
+        })}
+      </div>
+    </div>
+  );
+
   return (
     <>
       <section className="panel flowchart-wrap" aria-label="消息处理流程">
         <div className="flowchart-heading">
-          <h2>{special ? "后台事件流程" : "消息处理流程"}</h2>
+          <h2>
+            {trace?.event_type === "tool_job"
+              ? "后台工具执行流程"
+              : trace?.event_type === "tool_callback"
+                ? "工具回调发言流程"
+                : special
+                  ? "后台事件流程"
+                  : "消息处理流程"}
+          </h2>
           <span className="flowchart-hint">点击任意环节查看右侧详情</span>
         </div>
         {trace && (
@@ -107,8 +153,8 @@ export function PipelineFlowchart({
         )}
 
         {special && trace ? (
-          <div className="flow-band">{renderChain(trace.steps.map((step) => step.stage))}</div>
-        ) : <div className="flow-rows">
+          renderSpecialSteps()
+        ) : <div className="flow-rows" key={`message:${trace?.trace_id ?? "empty"}`}>
           {renderChain(["onebot_event", "L0_ingest", "L0_coalesce", "L1a_rule_gate"])}
 
           <div className="flow-band">

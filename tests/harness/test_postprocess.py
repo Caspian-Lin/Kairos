@@ -191,3 +191,14 @@ def test_async_standalone_ack_and_malformed_tags() -> None:
         ).action.action
         is ActionType.REACT
     )
+
+
+def test_double_angle_bracket_prefix_on_tool_and_reply() -> None:
+    acks = {"draw": "开画啦。"}
+    res = process_llm_output("<<|tool:draw:蓝色虎鲸娘|>", [], async_tool_acks=acks)
+    assert res.content == "开画啦。"
+    assert [(t.name, t.text) for t in res.action.async_tools] == [("draw", "蓝色虎鲸娘")]
+
+    reply = process_llm_output("<<回复 #28> 画好了。", [], async_tool_acks=acks)
+    assert reply.action.target_msg_id == "#28"
+    assert reply.content == "画好了。"

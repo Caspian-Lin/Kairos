@@ -1753,7 +1753,28 @@ async def test_async_tool_callback_keeps_group_live_and_does_not_reenter(
         assert case.sends.get_nowait() == (1, _GROUP, "查到了，六月开始。", "origin")
         assert session.buffer[-1].reply_to_msg_id == "origin"
         assert waiting_job.delivered_msg_id == session.buffer[-1].msg_id
-        assert job_traces["tool_callback"].outcome == "DELIVERED"
+        callback_trace = job_traces["tool_callback"]
+        assert callback_trace.outcome == "DELIVERED"
+        assert [step.stage for step in callback_trace.steps] == [
+            "callback_context",
+            "callback_llm",
+            "callback_dispatch",
+        ]
+        assert callback_trace.request_context is not None
+        origin_traces = [
+            trace
+            for trace in case.traces.list_recent()
+            if trace.event_type == "message" and trace.msg_id == "origin"
+        ]
+        assert origin_traces
+        origin_steps = {step.stage: step for step in origin_traces[0].steps}
+        assert origin_steps["postprocess"].detail["async_tools"] == [
+            {"name": "web", "text": "促销日期", "status": "admitted"}
+        ]
+        assert origin_steps["postprocess"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
+        assert origin_steps["dispatch"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
+        assert job_traces["tool_job"].steps[-1].detail["origin_trace_id"] == origin_traces[0].trace_id
+        assert callback_trace.steps[0].detail["origin_trace_id"] == origin_traces[0].trace_id
         await runtime.handle_tool_completion(waiting_job)
         assert case.sends.empty()
     runner.run.assert_awaited_once()

@@ -5,14 +5,39 @@ import json
 from collections.abc import Sequence
 from html import escape
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from kairos.models import ChatMessage, MessageImage, PipelineStep, ToolCall, ToolDefinition
 from kairos.protocols import LLMClient
 from kairos.subagent.types import SubAgentRunResult, SubAgentToolOutput, SubAgentToolSpec
+from kairos.telemetry.operations import set_operation_stage
 
 _MAX_CALLS_PER_TURN = 8
 _MAX_OUTPUT_CHARS = 12_000
+_MAX_EMPTY_DELIVERABLE_TURNS = 2
+
+
+def _preview_value(value: Any, *, max_str: int = 400) -> Any:
+    if isinstance(value, str):
+        return value if len(value) <= max_str else value[:max_str] + "…"
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_preview_value(item, max_str=160) for item in value[:8]]
+    if isinstance(value, dict):
+        return {
+            str(k): _preview_value(v, max_str=max_str)
+            for k, v in list(value.items())[:12]
+        }
+    return str(value)[:max_str]
+
+
+def _preview_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    return {
+        str(k): _preview_value(v, max_str=600 if k in {"prompt", "content", "summary"} else 300)
+        for k, v in list(arguments.items())[:12]
+    }
 
 
 class PiStyleAgentLoop:
@@ -57,25 +82,45 @@ class PiStyleAgentLoop:
         ]
         steps: list[PipelineStep] = []
         session_id = f"ses_{uuid4().hex}"
+        loop_started = monotonic()
+        empty_deliverable_turns = 0
+        last_tool_error: str | None = None
         try:
             async with asyncio.timeout(self._timeout):
                 for turn in range(1, self._max_turns + 1):
+                    llm_stage = f"subagent_llm_{turn}"
                     started = monotonic()
-                    response = await self._llm.chat_completion(
-                        self._model,
-                        list(messages),
-                        session_id=session_id,
-                        tools=definitions,
-                    )
+                    offset_ms = max(0, round((started - loop_started) * 1000))
+                    prev_stage = set_operation_stage(llm_stage)
+                    try:
+                        response = await self._llm.chat_completion(
+                            self._model,
+                            list(messages),
+                            session_id=session_id,
+                            tools=definitions,
+                        )
+                    finally:
+                        set_operation_stage(prev_stage)
                     calls = response.tool_calls[:_MAX_CALLS_PER_TURN]
                     steps.append(
                         PipelineStep(
-                            stage="subagent_llm",
+                            stage=llm_stage,
                             status="ok",
                             latency_ms=round((monotonic() - started) * 1000),
+                            offset_ms=offset_ms,
                             detail={
+                                "kind": "subagent_llm",
                                 "turn": turn,
+                                "model": response.model or self._model,
+                                "content_preview": response.content.strip()[:1500],
                                 "tool_calls": [call.name for call in calls],
+                                "tool_call_details": [
+                                    {
+                                        "name": call.name,
+                                        "arguments": _preview_arguments(call.arguments),
+                                    }
+                                    for call in calls
+                                ],
                                 "prompt_tokens": response.prompt_tokens,
                                 "completion_tokens": response.completion_tokens,
                             },
@@ -85,6 +130,13 @@ class PiStyleAgentLoop:
                         if response.content.strip() and not self._require_deliverable:
                             return SubAgentRunResult(
                                 summary=response.content.strip()[:4000], steps=tuple(steps)
+                            )
+                        empty_deliverable_turns += 1
+                        if empty_deliverable_turns >= _MAX_EMPTY_DELIVERABLE_TURNS:
+                            return SubAgentRunResult(
+                                summary=response.content.strip()[:4000],
+                                error_type=last_tool_error or "no_deliverable",
+                                steps=tuple(steps),
                             )
                         messages.extend(
                             (
@@ -96,6 +148,7 @@ class PiStyleAgentLoop:
                             )
                         )
                         continue
+                    empty_deliverable_turns = 0
                     messages.append(
                         ChatMessage(
                             role="assistant",
@@ -105,8 +158,17 @@ class PiStyleAgentLoop:
                     )
                     blocks: list[str] = []
                     images: list[MessageImage] = []
-                    for call in calls:
-                        output = await self._execute(call, tools.get(call.name), turn, steps)
+                    for call_idx, call in enumerate(calls, start=1):
+                        output, tool_error = await self._execute(
+                            call,
+                            tools.get(call.name),
+                            turn,
+                            call_idx,
+                            loop_started,
+                            steps,
+                        )
+                        if tool_error:
+                            last_tool_error = tool_error
                         if output.stop:
                             return SubAgentRunResult(
                                 summary=output.text[:4000],
@@ -136,10 +198,15 @@ class PiStyleAgentLoop:
         call: ToolCall,
         spec: SubAgentToolSpec | None,
         turn: int,
+        call_idx: int,
+        loop_started: float,
         steps: list[PipelineStep],
-    ) -> SubAgentToolOutput:
+    ) -> tuple[SubAgentToolOutput, str | None]:
+        tool_stage = f"subagent_tool_{turn}_{call_idx}"
         started = monotonic()
+        offset_ms = max(0, round((started - loop_started) * 1000))
         error_type = None
+        prev_stage = set_operation_stage(tool_stage)
         try:
             if spec is None:
                 raise ValueError("Unknown tool")
@@ -154,17 +221,28 @@ class PiStyleAgentLoop:
             output = SubAgentToolOutput(
                 f"Tool failed ({error_type}). Check the arguments or try another source."
             )
+        finally:
+            set_operation_stage(prev_stage)
+        detail: dict[str, Any] = {
+            "kind": "subagent_tool",
+            "turn": turn,
+            "call_index": call_idx,
+            "name": call.name,
+            "arguments": _preview_arguments(call.arguments),
+            "output_preview": output.text[:1500],
+            "image_count": len(output.images),
+            "error_type": error_type,
+            "deliverable": output.stop,
+        }
+        if output.deliverable:
+            detail["deliverable_payload"] = _preview_value(output.deliverable, max_str=600)
         steps.append(
             PipelineStep(
-                stage="subagent_tool",
+                stage=tool_stage,
                 status="error" if error_type else "ok",
                 latency_ms=round((monotonic() - started) * 1000),
-                detail={
-                    "turn": turn,
-                    "name": call.name,
-                    "error_type": error_type,
-                    "deliverable": output.stop,
-                },
+                offset_ms=offset_ms,
+                detail=detail,
             )
         )
-        return output
+        return output, error_type

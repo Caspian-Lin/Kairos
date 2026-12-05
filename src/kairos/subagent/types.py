@@ -31,6 +31,7 @@ class ToolJobRecord(BaseModel):
     origin_context_generation: int
     origin_seq: int
     origin_excerpt: str = Field(default="", exclude=True)
+    origin_trace_id: str = Field(default="", exclude=True)
     workspace_dir: str = ""
     result_summary: str = ""
     result_payload: dict[str, Any] = Field(default_factory=dict)
@@ -73,6 +74,7 @@ class SubAgentRunResult:
     payload: dict[str, Any] = field(default_factory=dict)
     error_type: str | None = None
     steps: tuple[PipelineStep, ...] = ()
+    operations: tuple[dict[str, Any], ...] = ()
 
 
 class SubAgentRunner(Protocol):

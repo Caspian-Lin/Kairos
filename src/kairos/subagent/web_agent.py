@@ -29,6 +29,7 @@ from kairos.subagent.types import (
     SubAgentToolSpec,
 )
 from kairos.subagent.workspace import JobWorkspace, tool_parameters
+from kairos.telemetry.operations import start_operation
 
 _MAX_BYTES = 2 * 1024 * 1024
 _PREVIEW_CHARS = 1500
@@ -80,20 +81,34 @@ class TavilySearchProvider:
     async def search(self, query: str) -> list[SearchHit]:
         headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         request = {"query": query, "max_results": 5, "include_raw_content": False}
-        async with self._client.stream(
-            "POST",
-            self._endpoint,
-            headers=headers,
-            json=request,
-            follow_redirects=False,
-            timeout=10.0,
-        ) as response:
-            response.raise_for_status()
-            data = bytearray()
-            async for chunk in response.aiter_bytes(chunk_size=65536):
-                if len(data) + len(chunk) > _MAX_BYTES:
-                    raise ValueError("Search response exceeds 2 MiB")
-                data.extend(chunk)
+        operation = start_operation("tool", "web_search")
+        try:
+            if operation is not None:
+                operation.mark("request_dispatched")
+            async with self._client.stream(
+                "POST",
+                self._endpoint,
+                headers=headers,
+                json=request,
+                follow_redirects=False,
+                timeout=10.0,
+            ) as response:
+                if operation is not None:
+                    operation.mark("response_headers")
+                response.raise_for_status()
+                data = bytearray()
+                async for chunk in response.aiter_bytes(chunk_size=65536):
+                    if len(data) + len(chunk) > _MAX_BYTES:
+                        raise ValueError("Search response exceeds 2 MiB")
+                    data.extend(chunk)
+                if operation is not None:
+                    operation.mark("response_complete")
+        except Exception as exc:
+            if operation is not None:
+                operation.finish("error", error_type=type(exc).__name__)
+            raise
+        if operation is not None:
+            operation.finish("ok")
         payload = json.loads(data)
         if not isinstance(payload, dict) or not isinstance(results := payload.get("results"), list):
             raise TypeError("Invalid search response")
@@ -228,44 +243,56 @@ async def _get_page(client: aiohttp.ClientSession, url: URL) -> _Page:
 async def web_fetch(url: str, workspace: JobWorkspace) -> str:
     """Read up to 2 MiB in ten seconds, verifying each redirect and connection."""
     current = _public_url(url)
-    async with asyncio.timeout(10.0):
-        resolver = _PublicResolver()
-        try:
-            connector = aiohttp.TCPConnector(
-                resolver=resolver,
-                use_dns_cache=False,
-                force_close=True,
-                socket_factory=_public_socket,
+    operation = start_operation("tool", "web_fetch")
+    try:
+        async with asyncio.timeout(10.0):
+            resolver = _PublicResolver()
+            try:
+                connector = aiohttp.TCPConnector(
+                    resolver=resolver,
+                    use_dns_cache=False,
+                    force_close=True,
+                    socket_factory=_public_socket,
+                )
+                async with aiohttp.ClientSession(
+                    connector=connector,
+                    trust_env=False,
+                    auto_decompress=False,
+                    cookie_jar=aiohttp.DummyCookieJar(),
+                    headers={
+                        "Accept-Encoding": "identity",
+                        "Accept": "text/html, text/plain, text/markdown",
+                    },
+                ) as client:
+                    if operation is not None:
+                        operation.mark("request_dispatched")
+                    for hop in range(4):
+                        page = await _get_page(client, current)
+                        if page.location is None:
+                            break
+                        if hop == 3:
+                            raise ValueError("Too many redirects")
+                        current = _public_url(str(current.join(URL(page.location))))
+                    if operation is not None:
+                        operation.mark("response_complete")
+            finally:
+                await resolver.close()
+            if operation is not None:
+                operation.finish("ok")
+            if len(page.text) <= _PREVIEW_CHARS:
+                return _untrusted(f"URL: {current}\n{page.text}")
+            slug = re.sub(r"[^a-z0-9]+", "-", (current.name or current.host or "page").lower())
+            suffix = sha256(str(current).encode()).hexdigest()[:12]
+            path = f"pages/{slug.strip('-')[:48] or 'page'}-{suffix}.md"
+            text = page.text.encode()[:_MAX_BYTES].decode(errors="ignore")
+            await asyncio.to_thread(workspace.write_file, path, text)
+            return f"Saved to {path} ({len(text.splitlines())} lines).\n" + _untrusted(
+                f"URL: {current}\n{text[:_PREVIEW_CHARS]}"
             )
-            async with aiohttp.ClientSession(
-                connector=connector,
-                trust_env=False,
-                auto_decompress=False,
-                cookie_jar=aiohttp.DummyCookieJar(),
-                headers={
-                    "Accept-Encoding": "identity",
-                    "Accept": "text/html, text/plain, text/markdown",
-                },
-            ) as client:
-                for hop in range(4):
-                    page = await _get_page(client, current)
-                    if page.location is None:
-                        break
-                    if hop == 3:
-                        raise ValueError("Too many redirects")
-                    current = _public_url(str(current.join(URL(page.location))))
-        finally:
-            await resolver.close()
-        if len(page.text) <= _PREVIEW_CHARS:
-            return _untrusted(f"URL: {current}\n{page.text}")
-        slug = re.sub(r"[^a-z0-9]+", "-", (current.name or current.host or "page").lower())
-        suffix = sha256(str(current).encode()).hexdigest()[:12]
-        path = f"pages/{slug.strip('-')[:48] or 'page'}-{suffix}.md"
-        text = page.text.encode()[:_MAX_BYTES].decode(errors="ignore")
-        await asyncio.to_thread(workspace.write_file, path, text)
-        return f"Saved to {path} ({len(text.splitlines())} lines).\n" + _untrusted(
-            f"URL: {current}\n{text[:_PREVIEW_CHARS]}"
-        )
+    except Exception as exc:
+        if operation is not None:
+            operation.finish("error", error_type=type(exc).__name__)
+        raise
 
 
 class _PageText(HTMLParser):

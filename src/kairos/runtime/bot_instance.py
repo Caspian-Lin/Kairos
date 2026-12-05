@@ -1664,6 +1664,20 @@ class BotRuntime:
             note_text=processed.note_text,
             recall_query=processed.recall_query,
             stripped_metadata=processed.stripped_metadata,
+            async_tools=[
+                {
+                    "name": tool.name,
+                    "text": tool.text,
+                    "status": (
+                        "admitted"
+                        if tool in admitted
+                        else "disabled"
+                        if tool.name not in tool_acks
+                        else "queue_full"
+                    ),
+                }
+                for tool in processed.async_tools
+            ],
         )
         if action_type in {ActionType.THINK, ActionType.NOTE}:
             self._schedule_output_memory(
@@ -1759,10 +1773,31 @@ class BotRuntime:
                 for message in history[-8:]
                 if not message.is_kairos_notice
             )
+            origin_trace_id = trace.trace.trace_id if trace.trace is not None else ""
+            submitted_jobs: list[dict[str, Any]] = []
             for job in admitted:
-                async_manager.submit(
-                    job, trigger, generation, trigger_seq, excerpt, self.handle_tool_completion
+                submitted = async_manager.submit(
+                    job,
+                    trigger,
+                    generation,
+                    trigger_seq,
+                    excerpt,
+                    self.handle_tool_completion,
+                    origin_trace_id=origin_trace_id,
                 )
+                if submitted is not None:
+                    submitted_jobs.append(
+                        {
+                            "job_id": submitted.id,
+                            "tool": submitted.tool_name,
+                            "request_text": submitted.request_text,
+                            "job_trace_id": f"{submitted.id}-job",
+                            "callback_trace_id": f"{submitted.id}-callback",
+                        }
+                    )
+            if submitted_jobs:
+                trace.set_step_detail("postprocess", submitted_jobs=submitted_jobs)
+                trace.set_step_detail("dispatch", submitted_jobs=submitted_jobs)
         self._schedule_output_memory(group_id, history, processed.think_hint, processed.note_text)
         if audit.final_reply is not None:
             self._record_mentioned_inspirations(memory.inspirations, audit.final_reply, media)
@@ -1776,162 +1811,285 @@ class BotRuntime:
         started_at = datetime.now(UTC)
         started = monotonic()
         outcome = "CANCELLED"
-        detail: dict[str, Any] = {"job_id": job.id, "tool": job.tool_name}
+        base_links: dict[str, Any] = {
+            "job_id": job.id,
+            "tool": job.tool_name,
+            "origin_msg_id": job.origin_msg_id,
+            "origin_trace_id": job.origin_trace_id or None,
+            "job_trace_id": f"{job.id}-job",
+        }
+        detail: dict[str, Any] = dict(base_links)
+        steps: list[PipelineStep] = []
+        operations: list[dict[str, Any]] = []
+        callback_request_context: dict[str, Any] | None = None
         session = self.sessions.get(job.group_id)
         try:
             if session is None:
                 if job.delivered_msg_id is None:
                     await manager.suppress_delivery(job)
                 return
-            async with session.pipeline_lock:
-                if job.delivered_msg_id is not None:
-                    outcome = "ALREADY_DELIVERED"
-                    return
-                if job.status not in {"succeeded", "failed"}:
-                    return
-                if self._closing or self._context_superseded(
-                    session, job.origin_context_generation
-                ):
-                    await manager.suppress_delivery(job)
-                    return
-                remaining = (job.expires_at - datetime.now(UTC)).total_seconds()
-                if remaining <= 0:
-                    outcome = "EXPIRED"
-                    await manager.suppress_delivery(job, expired=True)
-                    return
-                history = list(session.buffer)
-                memory = self._working_memory(session, history)
-                snapshot = self._prepare_context(
-                    job.group_id, history, memory, self._configured_tools()
-                )
-                callback, images = await self._prepare_tool_callback(job)
-                messages = snapshot.build_messages(
-                    self.profile,
-                    tool_callback=callback,
-                    callback_images=images,
-                )
-                try:
-                    async with asyncio.timeout_at(
-                        asyncio.get_running_loop().time()
-                        + max(0.0, (job.expires_at - datetime.now(UTC)).total_seconds())
+            with capture_operations(operations):
+                async with session.pipeline_lock:
+                    if job.delivered_msg_id is not None:
+                        outcome = "ALREADY_DELIVERED"
+                        return
+                    if job.status not in {"succeeded", "failed"}:
+                        return
+                    if self._closing or self._context_superseded(
+                        session, job.origin_context_generation
                     ):
-                        result = await self._llm.chat_completion(
-                            self.profile.chat_model_key,
-                            messages,
-                            session_id=session.llm_session_id,
-                        )
-                except TimeoutError:
-                    if datetime.now(UTC) < job.expires_at:
-                        raise
-                    outcome = "EXPIRED"
-                    await manager.suppress_delivery(job, expired=True)
-                    return
-                detail.update(
-                    model=result.model,
-                    prompt_tokens=result.prompt_tokens,
-                    completion_tokens=result.completion_tokens,
-                    llm_latency_ms=result.latency_ms,
-                )
-                processed = process_llm_output(
-                    result.content,
-                    [],
-                    similarity_threshold=1.0,
-                    max_bubbles=self.profile.reply_max_bubbles,
-                    note_max_chars=self.profile.memory.note_max_chars,
-                    think_max_chars=self.profile.memory.associative_hint_max_chars,
-                    strict=self.profile.prompt_style == "strict",
-                    split_lines=True,
-                    # The callback path strips async tags and has no submission step.
-                )
-                content, media = await self._resolve_media(processed.content)
-                artwork_relpath = callback.result_payload.get("artwork_path")
-                if media is not None and (
-                    media.kind != "image" or media.relpath != artwork_relpath
-                ):
-                    media = None
-                if (
-                    media is None
-                    and job.tool_name == "draw"
-                    and job.status == "succeeded"
-                    and isinstance(artwork_relpath, str)
-                    and images
-                    and images[0].local_path is not None
-                ):
-                    media = _Media("image", artwork_relpath, images[0].local_path)
-                if self._closing or self._context_superseded(
-                    session, job.origin_context_generation
-                ):
-                    await manager.suppress_delivery(job)
-                    return
-                if datetime.now(UTC) >= job.expires_at:
-                    outcome = "EXPIRED"
-                    await manager.suppress_delivery(job, expired=True)
-                    return
-                if not (content or media):
-                    content = (
-                        "这项任务没能完成。"
-                        if job.status == "failed"
-                        else "任务结束了，结果暂时没能整理出来。"
+                        await manager.suppress_delivery(job)
+                        return
+                    remaining = (job.expires_at - datetime.now(UTC)).total_seconds()
+                    if remaining <= 0:
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    ctx_started = monotonic()
+                    ctx_offset = max(0, round((ctx_started - started) * 1000))
+                    set_operation_stage("callback_context")
+                    history = list(session.buffer)
+                    memory = self._working_memory(session, history)
+                    snapshot = self._prepare_context(
+                        job.group_id, history, memory, self._configured_tools()
                     )
-                delta = session.seq - job.origin_seq
-                reply_to = (
-                    job.origin_msg_id
-                    if delta >= 2
-                    else snapshot.reply_targets.get(processed.action.target_msg_id or "")
-                )
-                bubbles = (
-                    split_reply_bubbles(
-                        content,
+                    callback, images = await self._prepare_tool_callback(job)
+                    messages = snapshot.build_messages(
+                        self.profile,
+                        tool_callback=callback,
+                        callback_images=images,
+                    )
+                    inspected = ContextBuilder.inspect_context(
+                        self.profile,
+                        snapshot=snapshot.without_tools(),
+                        stage="main",
+                        attached_tools=(),
+                        request_messages=messages,
+                    )
+                    callback_request_context = inspected
+                    artwork_relpath = callback.result_payload.get("artwork_path")
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_context",
+                            status="ok",
+                            latency_ms=round((monotonic() - ctx_started) * 1000),
+                            offset_ms=ctx_offset,
+                            detail={
+                                **base_links,
+                                "job_status": job.status,
+                                "request_text": job.request_text[:400],
+                                "result_summary": callback.result_summary[:600],
+                                "artwork_path": artwork_relpath
+                                if isinstance(artwork_relpath, str)
+                                else None,
+                                "image_count": len(images),
+                                "turns": len(messages),
+                                "estimated_usage": inspected["total_tokens"],
+                            },
+                        )
+                    )
+                    llm_started = monotonic()
+                    llm_offset = max(0, round((llm_started - started) * 1000))
+                    set_operation_stage("callback_llm")
+                    try:
+                        async with asyncio.timeout_at(
+                            asyncio.get_running_loop().time()
+                            + max(0.0, (job.expires_at - datetime.now(UTC)).total_seconds())
+                        ):
+                            result = await self._llm.chat_completion(
+                                self.profile.chat_model_key,
+                                messages,
+                                session_id=session.llm_session_id,
+                            )
+                    except TimeoutError:
+                        steps.append(
+                            PipelineStep(
+                                stage="callback_llm",
+                                status="error",
+                                latency_ms=round((monotonic() - llm_started) * 1000),
+                                offset_ms=llm_offset,
+                                detail={**base_links, "error_type": "TimeoutError"},
+                            )
+                        )
+                        if datetime.now(UTC) < job.expires_at:
+                            raise
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    detail.update(
+                        model=result.model,
+                        prompt_tokens=result.prompt_tokens,
+                        completion_tokens=result.completion_tokens,
+                        llm_latency_ms=result.latency_ms,
+                    )
+                    processed = process_llm_output(
+                        result.content,
+                        [],
+                        similarity_threshold=1.0,
                         max_bubbles=self.profile.reply_max_bubbles,
+                        note_max_chars=self.profile.memory.note_max_chars,
+                        think_max_chars=self.profile.memory.associative_hint_max_chars,
                         strict=self.profile.prompt_style == "strict",
                         split_lines=True,
+                        # The callback path strips async tags and has no submission step.
                     )
-                    if content
-                    else [""]
-                )
-                sent_ids: list[str] = []
-                for index, bubble in enumerate(bubbles):
-                    if index > 0:
-                        await asyncio.sleep(min(1.2, max(0.5, len(bubble) * 0.04)))
-                        if self._closing or self._context_superseded(
-                            session, job.origin_context_generation
-                        ):
-                            break
-                    sent_id = await self._send_bubble(
-                        session,
-                        bubble,
-                        media if index == 0 else None,
-                        reply_to if index == 0 else None,
+                    content, media = await self._resolve_media(processed.content)
+                    if media is not None and (
+                        media.kind != "image" or media.relpath != artwork_relpath
+                    ):
+                        media = None
+                    if (
+                        media is None
+                        and job.tool_name == "draw"
+                        and job.status == "succeeded"
+                        and isinstance(artwork_relpath, str)
+                        and images
+                        and images[0].local_path is not None
+                    ):
+                        media = _Media("image", artwork_relpath, images[0].local_path)
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_llm",
+                            status="ok",
+                            latency_ms=round((monotonic() - llm_started) * 1000),
+                            offset_ms=llm_offset,
+                            detail={
+                                **base_links,
+                                "model": result.model,
+                                "model_slot": self.profile.chat_model_key,
+                                "prompt_tokens": result.prompt_tokens,
+                                "completion_tokens": result.completion_tokens,
+                                "llm_latency_ms": result.latency_ms,
+                                "output_chars": len(result.content),
+                                "raw_output_preview": result.content[:600],
+                                "reply_preview": content[:400],
+                                "note_text": processed.note_text,
+                                "think_hint": processed.think_hint,
+                            },
+                        )
                     )
-                    sent_ids.append(sent_id)
-                if not sent_ids:
-                    await manager.suppress_delivery(job)
-                    return
-                msg_id = sent_ids[-1]
-                outcome = "DELIVERED"
-                detail.update(
-                    message_id=msg_id,
-                    message_ids=sent_ids,
-                    reply_to_msg_id=reply_to,
-                    delta=delta,
-                    media_relpath=media.relpath if media is not None else None,
-                )
-                # The gateway has acknowledged delivery. Finish recording it during shutdown.
-                receipt = asyncio.create_task(manager.mark_delivered(job, msg_id))
-                try:
-                    await asyncio.shield(receipt)
-                except asyncio.CancelledError:
-                    await receipt
-                    raise
-                self._schedule_output_memory(
-                    job.group_id, history, processed.think_hint, processed.note_text
-                )
-                self._queue_epoch(session)
+                    if self._closing or self._context_superseded(
+                        session, job.origin_context_generation
+                    ):
+                        await manager.suppress_delivery(job)
+                        return
+                    if datetime.now(UTC) >= job.expires_at:
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    if not (content or media):
+                        content = (
+                            "这项任务没能完成。"
+                            if job.status == "failed"
+                            else "任务结束了，结果暂时没能整理出来。"
+                        )
+                    delta = session.seq - job.origin_seq
+                    reply_to = (
+                        job.origin_msg_id
+                        if delta >= 2
+                        else snapshot.reply_targets.get(processed.action.target_msg_id or "")
+                    )
+                    bubbles = (
+                        split_reply_bubbles(
+                            content,
+                            max_bubbles=self.profile.reply_max_bubbles,
+                            strict=self.profile.prompt_style == "strict",
+                            split_lines=True,
+                        )
+                        if content
+                        else [""]
+                    )
+                    dispatch_started = monotonic()
+                    dispatch_offset = max(0, round((dispatch_started - started) * 1000))
+                    set_operation_stage("callback_dispatch")
+                    sent_ids: list[str] = []
+                    for index, bubble in enumerate(bubbles):
+                        if index > 0:
+                            await asyncio.sleep(min(1.2, max(0.5, len(bubble) * 0.04)))
+                            if self._closing or self._context_superseded(
+                                session, job.origin_context_generation
+                            ):
+                                break
+                        sent_id = await self._send_bubble(
+                            session,
+                            bubble,
+                            media if index == 0 else None,
+                            reply_to if index == 0 else None,
+                        )
+                        sent_ids.append(sent_id)
+                    if not sent_ids:
+                        steps.append(
+                            PipelineStep(
+                                stage="callback_dispatch",
+                                status="skipped",
+                                latency_ms=round((monotonic() - dispatch_started) * 1000),
+                                offset_ms=dispatch_offset,
+                                detail={**base_links, "reason": "context_superseded"},
+                            )
+                        )
+                        await manager.suppress_delivery(job)
+                        return
+                    msg_id = sent_ids[-1]
+                    outcome = "DELIVERED"
+                    detail.update(
+                        message_id=msg_id,
+                        message_ids=sent_ids,
+                        reply_to_msg_id=reply_to,
+                        delta=delta,
+                        media_relpath=media.relpath if media is not None else None,
+                        sent_preview=content[:400],
+                        sent_bubbles=len(sent_ids),
+                    )
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_dispatch",
+                            status="ok",
+                            latency_ms=round((monotonic() - dispatch_started) * 1000),
+                            offset_ms=dispatch_offset,
+                            detail={
+                                **base_links,
+                                "action": "DELIVERED",
+                                "message_id": msg_id,
+                                "message_ids": sent_ids,
+                                "reply_to_msg_id": reply_to,
+                                "delta": delta,
+                                "media_relpath": media.relpath if media is not None else None,
+                                "media_kind": media.kind if media is not None else None,
+                                "sent_preview": content[:400],
+                                "sent_bubbles": len(sent_ids),
+                                "planned_bubbles": len(bubbles),
+                            },
+                        )
+                    )
+                    # The gateway has acknowledged delivery. Finish recording it during shutdown.
+                    receipt = asyncio.create_task(manager.mark_delivered(job, msg_id))
+                    try:
+                        await asyncio.shield(receipt)
+                    except asyncio.CancelledError:
+                        await receipt
+                        raise
+                    self._schedule_output_memory(
+                        job.group_id, history, processed.think_hint, processed.note_text
+                    )
+                    self._queue_epoch(session)
         except Exception as exc:  # noqa: BLE001 - Callback errors stay off the ingress pipeline.
             outcome = "ERROR"
             detail["error_type"] = type(exc).__name__
         finally:
+            set_operation_stage("")
             if self._trace_store is not None:
+                if not steps or outcome not in {"DELIVERED"}:
+                    steps.append(
+                        PipelineStep(
+                            stage="tool_callback",
+                            status="ok"
+                            if outcome == "DELIVERED"
+                            else "error"
+                            if outcome == "ERROR"
+                            else "skipped",
+                            detail=detail,
+                        )
+                    )
                 self._trace_store.record(
                     PipelineTrace(
                         trace_id=f"{job.id}-callback",
@@ -1944,17 +2102,9 @@ class BotRuntime:
                         event_type="tool_callback",
                         outcome=outcome,
                         total_latency_ms=round((monotonic() - started) * 1000),
-                        steps=[
-                            PipelineStep(
-                                stage="tool_callback",
-                                status="ok"
-                                if outcome == "DELIVERED"
-                                else "error"
-                                if outcome == "ERROR"
-                                else "skipped",
-                                detail=detail,
-                            )
-                        ],
+                        steps=steps,
+                        request_context=callback_request_context,
+                        operations=operations,
                     )
                 )
 
