@@ -13,7 +13,9 @@ postgres:
   # 正整数，数据库连接池上限。
 
 onebot_ws:
-# 可省略的映射，NapCat 反向 WebSocket 设置。
+# 可省略的映射，OneBot WebSocket 接入设置。
+  remote_url: null
+  # null 启用反向监听。填远程 NapCat 的 wss:// 地址时，Kairos 主动连接。
   host: 127.0.0.1
   # 字符串，监听地址，可填 IP 或主机名。
   port: 8080
@@ -21,7 +23,7 @@ onebot_ws:
   path: /onebot/v11/ws
   # 以 / 开头的字符串，需和 NapCat 客户端的连接路径一致。
   access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"
-  # 字符串或 null。填与 NapCat 相同的令牌，null 不校验令牌。
+  # 字符串或 null。填 NapCat 配置的令牌，正向模式使用它发送 Bearer 鉴权。
   send_timeout_seconds: 10.0
   # 正数，等待 OneBot 动作回执的秒数。
 

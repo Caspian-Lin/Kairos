@@ -1,4 +1,4 @@
-"""Single-port OneBot v11 reverse WebSocket server and action sender."""
+"""OneBot v11 WebSocket gateway and action sender."""
 
 import asyncio
 import base64
@@ -12,11 +12,24 @@ from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from secrets import compare_digest
+from types import SimpleNamespace
 from typing import Any, Never
 from uuid import uuid4
 
 import structlog
-from aiohttp import WSCloseCode, WSMsgType, web
+from aiohttp import (
+    ClientError,
+    ClientSession,
+    ClientTimeout,
+    ClientWebSocketResponse,
+    ClientWSTimeout,
+    TraceConfig,
+    TraceRequestRedirectParams,
+    WSCloseCode,
+    WSMsgType,
+    WSServerHandshakeError,
+    web,
+)
 
 from kairos.config import OneBotWSConfig
 from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
@@ -30,6 +43,10 @@ _NAPCAT_SEND_CHECK_FAILED = (
     "EventChecker Failed: NTEvent serviceAndMethod:NodeIKernelMsgService/sendMsg "
     "ListenerName:NodeIKernelMsgListener/onMsgInfoListUpdate EventRet:"
 )
+_RECONNECT_INITIAL_SECONDS = 1.0
+_RECONNECT_MAX_SECONDS = 30.0
+
+type _Socket = web.WebSocketResponse | ClientWebSocketResponse
 
 
 class OneBotSendError(RuntimeError):
@@ -42,7 +59,7 @@ class BotOfflineError(OneBotSendError):
 
 @dataclass(slots=True)
 class _PendingEcho:
-    socket: web.WebSocketResponse
+    socket: _Socket
     future: asyncio.Future[dict[str, Any]]
     timing: Operation | None = None
 
@@ -54,6 +71,7 @@ class OneBotWSGateway:
         on_group_event: Callable[[RawGroupEvent], Awaitable[None]] | None = None,
         *,
         on_emoji_like_notice: Callable[[EmojiLikeNoticeEvent], Awaitable[None]] | None = None,
+        expected_self_id: int | None = None,
     ) -> None:
         self.config = config
         self.on_group_event = on_group_event
@@ -61,10 +79,12 @@ class OneBotWSGateway:
         self.on_group_poke: Callable[[int, int], Awaitable[None]] | None = None
         self.on_emoji_like_notice = on_emoji_like_notice
         self.pending_echoes: dict[str, _PendingEcho] = {}
-        self._connections: dict[int, web.WebSocketResponse] = {}
-        self._sockets: set[web.WebSocketResponse] = set()
+        self._connections: dict[int, _Socket] = {}
+        self._sockets: set[_Socket] = set()
         self._tasks: set[asyncio.Task[None]] = set()
         self._runner: web.AppRunner | None = None
+        self._forward_task: asyncio.Task[None] | None = None
+        self._expected_self_id = expected_self_id
         self._lifecycle_lock = asyncio.Lock()
         self._image_send_lock = asyncio.Lock()
         self._closing = False
@@ -90,7 +110,15 @@ class OneBotWSGateway:
 
     async def start(self) -> None:
         async with self._lifecycle_lock:
-            if self._runner is not None:
+            if self._runner is not None or self._forward_task is not None:
+                return
+            if (url := self.config.remote_url) is not None:
+                if self._expected_self_id is None:
+                    raise ValueError("OneBot forward WebSocket requires bot.self_id")
+                self._closing = False
+                self._forward_task = asyncio.create_task(
+                    self._run_forward(url, self._expected_self_id)
+                )
                 return
             # HTTP request logs would include credentials provided via the query string.
             runner = web.AppRunner(self.create_app(), access_log=None)
@@ -104,9 +132,70 @@ class OneBotWSGateway:
 
     async def stop(self) -> None:
         async with self._lifecycle_lock:
+            if (task := self._forward_task) is not None:
+                self._closing = True
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                self._forward_task = None
+                await self._cancel_tasks()
             if self._runner is not None:
                 await self._runner.cleanup()
                 self._runner = None
+
+    async def _run_forward(self, url: str, self_id: int) -> None:
+        token = self.config.access_token
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        trace = TraceConfig()
+        trace.on_request_redirect.append(_reject_redirect)
+        delay = _RECONNECT_INITIAL_SECONDS
+        async with ClientSession(timeout=ClientTimeout(total=10), trace_configs=[trace]) as client:
+            while not self._closing:
+                try:
+                    async with client.ws_connect(
+                        url, headers=headers, heartbeat=30, timeout=ClientWSTimeout(ws_close=1)
+                    ) as socket:
+                        account_id = await self._forward_account(socket)
+                        if account_id != self_id:
+                            raise OneBotSendError(
+                                f"Expected QQ {self_id}, received QQ {account_id}"
+                            )
+                        delay = _RECONNECT_INITIAL_SECONDS
+                        _log.info("onebot_forward_connected", self_id=self_id)
+                        await self._read_socket(socket, self_id)
+                    _log.info("onebot_forward_disconnected", self_id=self_id)
+                except WSServerHandshakeError as exc:
+                    _log.warning(
+                        "onebot_forward_handshake_failed", self_id=self_id, status=exc.status
+                    )
+                except OneBotSendError as exc:
+                    _log.warning("onebot_forward_account_failed", self_id=self_id, reason=str(exc))
+                except (ClientError, OSError) as exc:
+                    _log.warning(
+                        "onebot_forward_connect_failed",
+                        self_id=self_id,
+                        error_type=type(exc).__name__,
+                    )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _RECONNECT_MAX_SECONDS)
+
+    async def _forward_account(self, socket: ClientWebSocketResponse) -> int:
+        echo = uuid4().hex
+        async with asyncio.timeout(self.config.send_timeout_seconds):
+            await socket.send_json({"action": "get_login_info", "params": {}, "echo": echo})
+            async for frame in socket:
+                if frame.type == WSMsgType.ERROR:
+                    break
+                if frame.type != WSMsgType.TEXT or (payload := _decode(frame.data)) is None:
+                    continue
+                if payload.get("echo") != echo:
+                    continue
+                if payload.get("status") == "ok" and isinstance(data := payload.get("data"), dict):
+                    try:
+                        return _integer(data.get("user_id"))
+                    except ValueError:
+                        pass
+                break
+        raise OneBotSendError("No valid QQ account in the get_login_info response")
 
     async def _open(self, _app: web.Application) -> None:
         self._closing = False
@@ -118,7 +207,7 @@ class OneBotWSGateway:
         self._connections.clear()
         await asyncio.gather(*(_close_socket(socket) for socket in self._sockets))
 
-    async def _cancel_tasks(self, _app: web.Application) -> None:
+    async def _cancel_tasks(self, _app: web.Application | None = None) -> None:
         tasks = tuple(self._tasks)
         for task in tasks:
             task.cancel()
@@ -144,7 +233,7 @@ class OneBotWSGateway:
         ):
             raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
 
-    def _register(self, self_id: int, socket: web.WebSocketResponse) -> None:
+    def _register(self, self_id: int, socket: _Socket) -> None:
         old_socket = self._connections.get(self_id)
         self._connections[self_id] = socket
         if old_socket is not None:
@@ -153,12 +242,12 @@ class OneBotWSGateway:
         if (callback := self.on_bot_online) is not None:
             self._track(self._dispatch_online(self_id, socket, callback))
 
-    def _unregister(self, self_id: int, socket: web.WebSocketResponse) -> None:
+    def _unregister(self, self_id: int, socket: _Socket) -> None:
         if self._connections.get(self_id) is socket:
             del self._connections[self_id]
         self._fail_pending(self_id, socket)
 
-    def _fail_pending(self, self_id: int, socket: web.WebSocketResponse) -> None:
+    def _fail_pending(self, self_id: int, socket: _Socket) -> None:
         for echo, pending in tuple(self.pending_echoes.items()):
             if pending.socket is socket:
                 del self.pending_echoes[echo]
@@ -177,11 +266,15 @@ class OneBotWSGateway:
 
         socket = web.WebSocketResponse()
         await socket.prepare(request)
+        await self._read_socket(socket, self_id)
+        return socket
+
+    async def _read_socket(self, socket: _Socket, self_id: int | None) -> None:
         self._sockets.add(socket)
         try:
             if self._closing:
                 await _close_socket(socket)
-                return socket
+                return
             if self_id is not None:
                 self._register(self_id, socket)
             async for frame in socket:
@@ -214,11 +307,8 @@ class OneBotWSGateway:
             self._sockets.discard(socket)
             if self_id is not None:
                 self._unregister(self_id, socket)
-        return socket
 
-    def _handle_payload(
-        self, self_id: int, socket: web.WebSocketResponse, payload: dict[str, Any]
-    ) -> None:
+    def _handle_payload(self, self_id: int, socket: _Socket, payload: dict[str, Any]) -> None:
         echo = payload.get("echo")
         if isinstance(echo, str) and (pending := self.pending_echoes.get(echo)) is not None:
             if pending.socket is socket and not pending.future.done():
@@ -272,7 +362,7 @@ class OneBotWSGateway:
     async def _dispatch_status(
         self,
         self_id: int,
-        socket: web.WebSocketResponse,
+        socket: _Socket,
         callback: Callable[[], Awaitable[None]],
     ) -> None:
         if self._connections.get(self_id) is not socket or socket.closed:
@@ -287,7 +377,7 @@ class OneBotWSGateway:
     async def _dispatch_online(
         self,
         self_id: int,
-        socket: web.WebSocketResponse,
+        socket: _Socket,
         callback: Callable[[int], Awaitable[None]],
     ) -> None:
         online = await self._qq_online(socket)
@@ -373,7 +463,7 @@ class OneBotWSGateway:
             timing.finish(msg_id=message_id)
         return message_id
 
-    async def _qq_online(self, socket: web.WebSocketResponse) -> bool | None:
+    async def _qq_online(self, socket: _Socket) -> bool | None:
         try:
             async with asyncio.timeout(min(self.config.send_timeout_seconds, 1.0)):
                 response = await self._exchange_action(socket, "get_status", {})
@@ -454,7 +544,7 @@ class OneBotWSGateway:
 
     async def _exchange_action(
         self,
-        socket: web.WebSocketResponse,
+        socket: _Socket,
         action: str,
         params: dict[str, Any],
         *,
@@ -497,7 +587,7 @@ class OneBotWSGateway:
     async def _reject_action(
         self,
         self_id: int,
-        socket: web.WebSocketResponse,
+        socket: _Socket,
         action: str,
         response: dict[str, Any],
         **log_fields: Any,
@@ -617,8 +707,18 @@ def _valid_image_header(suffix: str, data: bytes) -> bool:
     return data.startswith(headers[suffix])
 
 
-async def _close_socket(socket: web.WebSocketResponse) -> None:
-    await socket.close(code=WSCloseCode.GOING_AWAY, drain=False)
+async def _reject_redirect(
+    _client: ClientSession, _context: SimpleNamespace, params: TraceRequestRedirectParams
+) -> None:
+    response = params.response
+    raise WSServerHandshakeError(response.request_info, response.history, status=response.status)
+
+
+async def _close_socket(socket: _Socket) -> None:
+    if isinstance(socket, web.WebSocketResponse):
+        await socket.close(code=WSCloseCode.GOING_AWAY, drain=False)
+    else:
+        await socket.close(code=WSCloseCode.GOING_AWAY)
 
 
 def _decode(text: str) -> dict[str, Any] | None:

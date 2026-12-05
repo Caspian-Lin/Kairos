@@ -63,6 +63,27 @@ class OneBotWSConfig(_ConfigModel):
     path: str = Field(default="/onebot/v11/ws", pattern=r"^/")
     access_token: str | None = Field(default=None, repr=False)
     send_timeout_seconds: float = Field(default=10.0, gt=0)
+    remote_url: str | None = None
+
+    @field_validator("remote_url")
+    @classmethod
+    def validate_remote_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            url = urlsplit(value)
+            if (
+                url.scheme == "wss"
+                and url.hostname
+                and url.username is None
+                and url.port != 0
+                and not url.query
+                and not url.fragment
+            ):
+                return value
+        except ValueError:
+            pass
+        raise ValueError("remote_url must be a WSS URL without credentials, query or fragment")
 
 
 class LLMModelConfig(_ConfigModel):
