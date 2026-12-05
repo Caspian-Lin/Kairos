@@ -192,7 +192,7 @@ async def test_topic_summary_can_win_on_dense_recall_but_is_skipped_after_its_le
     embedding.embed.return_value = [[1.0, 0.0]]
     broad = await provider.recall_memory_tree("bot", 200, [], [], query="weekly schedule")
     assert [(hit.node.id, hit.path_cost) for hit in broad] == [(2, 2.0), (4, 2.0)]
-    embedding.embed.return_value = [[0.5, 0.87]]
+    embedding.embed.return_value = [[0.6, 0.8]]
     detail = await provider.recall_memory_tree("bot", 200, [], [], query="纪录片")
     assert [hit.node.id for hit in detail] == [3, 4]
 

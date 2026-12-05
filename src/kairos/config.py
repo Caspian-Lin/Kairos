@@ -283,6 +283,7 @@ class EmbeddingConfig(_ConfigModel):
     api_key: str = Field(default="", repr=False)
     model: str = "embedding-3"
     dimensions: int | None = Field(default=512, gt=0)
+    min_similarity: float = Field(default=0.56, ge=0.0, le=1.0)
     timeout_seconds: float = Field(default=5.0, gt=0)
     max_retries: int = Field(default=1, ge=0)
     batch_size: int = Field(default=16, gt=0, le=64)

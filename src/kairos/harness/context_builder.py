@@ -137,8 +137,8 @@ class ContextSnapshot:
                     recall_guidance = deep_recall_note
                 elif allow_recall_action and not forced_reply_retry:
                     recall_guidance = (
-                        "若 <working_memory> 中没有回答所需的过往事实、旧事或个人偏好，"
-                        "先不要直接答「不知道」，请仅输出 <|act:recall:检索词|> 检索长期记忆；"
+                        "若 <working_memory> 为空、或已有条目与当前问题无关而缺少回答所需的过往事实、旧事或个人偏好，"
+                        "先不要直接答「不知道」或猜测，请仅输出 <|act:recall:检索词|> 检索长期记忆；"
                         "系统会在下一轮立即提供检索结果，届时再正式回复。"
                     )
             tail = _main_tail(

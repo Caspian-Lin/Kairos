@@ -31,7 +31,7 @@ from kairos.protocols import (
 )
 
 _log = structlog.get_logger()
-_SEMANTIC_FLOOR = 0.42
+_SEMANTIC_FLOOR = 0.56
 _WORDS = re.compile(r"[a-z][a-z0-9_-]{1,31}|[\u3400-\u9fff]+")
 _EN_STOP = frozenset(
     [
@@ -517,7 +517,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                     if query_embedding and node.embedding_json
                     else 0.0
                 )
-                dense = dense if dense >= _SEMANTIC_FLOOR else 0.0
+                semantic_floor = config.embedding.min_similarity
+                dense = dense if dense >= semantic_floor else 0.0
                 if not (lexical or dense or (is_leaf and owner is not None and user_fallback)):
                     continue
                 relevance = (
