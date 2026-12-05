@@ -558,7 +558,7 @@ async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_repl
     model_turns = [
         item["parts"][0]["text"] for item in later["contents"] if item["role"] == "model"
     ]
-    assert [turn.partition("\n<#")[0] for turn in model_turns] == reply_parts
+    assert [turn.partition("]> ")[2] for turn in model_turns] == reply_parts
     assert all(reply_thought not in str(item) for item in later["contents"])
     silent_debug = await case.lin.next_send()
     assert silent_debug.segments == [{"type": "reply", "data": {"id": "72"}}] + _text(
@@ -624,7 +624,8 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
         "user",
         "user",
     ]
-    assert messages[3]["content"].partition("\n<#")[0] == first_reply
+    assert messages[3]["content"].startswith("<#3 [")
+    assert messages[3]["content"].endswith(f"]> {first_reply}")
     assert messages[4]["content"].startswith("<#4 ")
     assert (await case.lin.next_send()).segments == _text("门口见。")
     assert (await case.store.next_audit()).bot_id == _LIN_BOT_ID

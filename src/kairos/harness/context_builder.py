@@ -621,8 +621,8 @@ def _absolute_dialogue(
             metadata = " ".join(part for part in (f"<{reference} [{clock}]{alias}>", quote) if part)
             if role == "assistant":
                 spoken = escape(strip_chat_prefixes(message.content), quote=False)
-                # Keep assistant turns pure spoken text so models do not imitate <#N [HH:MM]> headers.
-                body = spoken
+                # Unified prefix header matching user turns; postprocess + D2 warning prevent echo.
+                body = " ".join(part for part in (metadata, spoken) if part)
                 for source_id in source_ids:
                     references[source_id] = (reference, spoken)
             else:

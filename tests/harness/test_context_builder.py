@@ -169,7 +169,11 @@ def test_m0_marks_metadata_and_embeds_quoted_message_body(profile):
     snapshot = ContextBuilder.prepare(profile, history, NOW)
     turns = snapshot.build_messages(profile, now=NOW)
     assert "<#1 [" in turns[1].content and "]> 你说的 &lt;原文&gt;。" in turns[1].content
-    assert turns[2].role == "assistant" and turns[2].content == "收到了。"
+    assert (
+        turns[2].role == "assistant"
+        and turns[2].content.startswith("<#2 [")
+        and turns[2].content.endswith("]> 收到了。")
+    )
     assert turns[3].content.endswith("<回复 #1：你说的 &lt;原文&gt;。> 还有个问题。")
     assert snapshot.reply_targets == {"#1": "1", "#2": "2", "#3": "3"}
 
