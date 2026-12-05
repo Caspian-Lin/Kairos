@@ -123,6 +123,7 @@ class ActionType(StrEnum):
     REACT = "react"
     THINK = "think"
     NOTE = "note"
+    RECALL = "recall"
 
 
 class BotAction(BaseModel):
@@ -132,6 +133,7 @@ class BotAction(BaseModel):
     emoji_id: str | None = None
     think_hint: str | None = None
     note_text: str | None = None
+    recall_query: str | None = None
 
 
 class GateAction(StrEnum):

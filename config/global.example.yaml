@@ -254,6 +254,10 @@ bot:
       # 正整数，按消息数量触发 Epoch 压缩的阈值。
       note_extract_interval_messages: 12
       # 正整数，后台便签提取的消息条数间隔。
+      idle_extract_seconds: 1800.0
+      # 非负数，达到此空闲秒数后提取记忆。0 关闭空闲提取。
+      idle_extract_min_messages: 6
+      # 正整数，空闲提取需要累积的最少消息条数。
 
     l4b: &attribution
     # L4-b 回复与记忆效果的归因。
@@ -302,23 +306,36 @@ bot:
     # M1 热记忆与短期便签。
       enabled: false
       # 布尔值，true 启用记忆处理，false 关闭。
-      max_items: 12
-      # 正整数，M1 暂存条目总数上限。
+      max_items: null
+      # M1 暂存条目总数上限。null 默认取 2 * m0.ring_buffer_size。
       max_notes: 3
       # 非负整数，便签条数上限，不能大于 max_items。0 不保留便签。
       note_max_chars: 40
       # 正整数，单条主模型便签的最大字符数。
       note_ttl_hours: 4.0
       # 正数，主模型便签的有效小时数。
-      snapshot_max_tokens: 600
+      snapshot_max_tokens: 2400
       # 正整数，记忆快照的 token 预算。
       snapshot_enabled: true
       # 布尔值，true 允许共享上下文携带 M1 快照，false 省略快照。
 
     m2: &memory_recall
     # M2 记忆召回。
-      warm_trigger_messages: 6
-      # 正整数，累积到此条数后启动记忆预热。
+      warm_trigger_messages: 0
+      # 非负整数，累积到此条数后启动记忆预热。0 关闭周期预热。
+      on_demand_recall_enabled: true
+      on_demand_timeout_seconds: 2.0
+      deep_recall_mode: action
+      # action 使用召回动作，tool 使用工具调用，off 关闭深度召回。
+      embedding:
+        enabled: false
+        provider: zhipu
+        base_url: https://open.bigmodel.cn/api/paas/v4/embeddings
+        # 启用智谱嵌入前，在 .env 中设置 GLM_EMBEDDING_API_KEY，然后将下方值改成 "${GLM_EMBEDDING_API_KEY}"。
+        api_key: ""
+        model: embedding-3
+        dimensions: 512
+        min_similarity: 0.56
       max_notes_recalled: 5
       # 非负整数，召回便签条数上限。0 不召回。
       max_impressions_recalled: 10

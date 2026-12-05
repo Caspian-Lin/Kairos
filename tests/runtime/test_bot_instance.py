@@ -39,13 +39,16 @@ from kairos.models import (
     InspirationStatus,
     LLMResult,
     MemoryNote,
+    MemoryScratchpadItem,
     MessageSegment,
     NormalizedMessage,
     RawGroupEvent,
+    ToolCall,
     ToolDefinition,
     ToolSpec,
+    WarmMemory,
 )
-from kairos.protocols import InspirationStore, LLMClient
+from kairos.protocols import EmbeddingClient, InspirationStore, LLMClient
 from kairos.runtime import bot_instance
 from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.telemetry.audit_logger import AuditLogger
@@ -703,6 +706,7 @@ async def test_main_uses_hot_memory_while_recall_is_blocked(make_case) -> None:
     profile = _profile()
     profile.trigger_mode = "mention_only"
     profile.memory.enabled = True
+    profile.memory.on_demand_recall_enabled = False
     profile.memory.warm_trigger_messages = 1
     case = make_case([profile])
     note = MemoryNote(
@@ -740,6 +744,224 @@ async def test_main_uses_hot_memory_while_recall_is_blocked(make_case) -> None:
     assert not cancelled.is_set()
     await case.manager.shutdown()
     assert cancelled.is_set()
+
+
+@pytest.mark.parametrize(("direct", "enabled"), [(True, True), (False, True), (True, False)])
+async def test_on_demand_recall_refreshes_memory_before_gate_or_main(
+    make_case, monkeypatch, direct: bool, enabled: bool
+) -> None:
+    profile = _gated_profile()
+    profile.memory.enabled = True
+    profile.memory.on_demand_recall_enabled = enabled
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    scratch = MemoryScratchpadItem(
+        bot_id=profile.bot_id,
+        scope_group_id=_GROUP,
+        origin="m2_recalled",
+        summary_text="聚餐在松林餐厅",
+    )
+
+    async def recall(profile_arg, group_id, trigger, recent) -> WarmMemory:
+        assert profile_arg is profile and group_id == _GROUP
+        assert trigger.msg_id == "10" and "聚餐地址在哪？" in trigger.content
+        assert recent == [trigger]
+        worker._put_scratchpad(profile.bot_id, group_id, [scratch])
+        return worker.get_warm_memory(profile.bot_id, group_id)
+
+    on_demand = AsyncMock(side_effect=recall)
+    monkeypatch.setattr(worker, "recall_on_demand", on_demand)
+    case.llm.chat_completion.side_effect = [_result()] if direct else [_gate_plan(), _result()]
+
+    await case.manager.handle_group_event(_event("10", text="聚餐地址在哪？", mention=direct))
+    assert (await case.next_audit()).final_reply == _REPLY
+    await case.manager.shutdown()
+
+    assert on_demand.await_count == int(enabled)
+    calls = case.llm.chat_completion.await_args_list
+    assert [call.args[0] for call in calls] == (
+        ["first-model"] if direct else ["gate", "first-model"]
+    )
+    requests = [call.args[1] for call in calls]
+    memory_sections = [
+        request[-1].content.partition("</working_memory>")[0] for request in requests
+    ]
+    assert all((scratch.summary_text in section) is enabled for section in memory_sections)
+    if not direct:
+        gate, main = requests
+        assert (
+            gate[0].content.split("</system_rules>", 1)[1]
+            == main[0].content.split("</system_rules>", 1)[1]
+        )
+        assert gate[1:-1] == main[1:-1]
+        assert memory_sections[0] == memory_sections[1]
+    (trace,) = case.traces.list_recent()
+    hot_memory = next(step for step in trace.steps if step.stage == "hot_memory_and_tools")
+    assert hot_memory.detail["on_demand_recalled"] is enabled
+
+
+@pytest.mark.parametrize(
+    ("scenario", "error_type"),
+    [
+        ("reply", None),
+        ("mixed", None),
+        ("repeat", None),
+        ("retry", None),
+        ("failure", "OSError"),
+        ("timeout", "TimeoutError"),
+    ],
+)
+async def test_deep_recall_action_uses_one_search_and_refreshes_l2(
+    make_case, monkeypatch, scenario: str, error_type: str | None
+) -> None:
+    profile = _profile()
+    profile.memory.enabled = True
+    profile.memory.deep_recall_mode = "action"
+    profile.memory.associative_timeout_seconds = 0.01
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    scratch = MemoryScratchpadItem(
+        bot_id=profile.bot_id,
+        scope_group_id=_GROUP,
+        origin="m2_recalled",
+        summary_text="聚餐在松林餐厅，七点集合。",
+    )
+
+    async def recall(profile_arg, group_id, query, recent) -> list[MemoryScratchpadItem]:
+        assert (profile_arg, group_id, query) == (profile, _GROUP, "聚餐 地址")
+        assert [message.msg_id for message in recent] == ["10"]
+        if scenario == "failure":
+            raise OSError("storage unavailable")
+        if scenario == "timeout":
+            await asyncio.Future()
+        worker._put_scratchpad(profile.bot_id, _GROUP, [scratch])
+        return [scratch]
+
+    deep_recall = AsyncMock(side_effect=recall)
+    monkeypatch.setattr(worker, "recall_deep", deep_recall)
+    reply = scratch.summary_text if error_type is None else "暂时查不到聚餐地址。"
+    repeat = "<|act:recall:再查一次|>"
+    follow_up = {
+        "mixed": repeat + reply,
+        "repeat": repeat,
+        "retry": repeat,
+    }.get(scenario, reply)
+    responses = [_result("<|act:recall:聚餐   地址|>"), _result(follow_up)]
+    if scenario == "retry":
+        responses.append(_result(reply))
+    case.llm.chat_completion.side_effect = responses
+
+    await case.manager.handle_group_event(
+        _event("10", text="聚餐地址在哪？", mention=scenario != "repeat")
+    )
+    audit = await case.next_audit()
+    await case.manager.shutdown()
+
+    deep_recall.assert_awaited_once()
+    calls = case.llm.chat_completion.await_args_list
+    assert len(calls) == len(responses)
+    first, second, *retry = [call.args[1] for call in calls]
+    assert {call.kwargs["session_id"] for call in calls} == {
+        case.manager.runtimes[1].sessions[_GROUP].llm_session_id
+    }
+    assert first[:-1] == second[:-1]
+    assert "<|act:recall:检索词|>" in first[-1].content
+    assert scratch.summary_text not in first[-1].content
+    assert "<|act:recall:检索词|>" not in second[-1].content
+    assert "禁止再次输出 <|act:recall:...|>" in second[-1].content
+    assert (scratch.summary_text in second[-1].content) is (error_type is None)
+    assert ("深度记忆检索失败" in second[-1].content) is (error_type is not None)
+    if retry:
+        assert "上一次没有可发送内容" in retry[0][-1].content
+        assert "<|act:recall:检索词|>" not in retry[0][-1].content
+    if scenario == "repeat":
+        assert audit.stale_action == "RECALL_IGNORED"
+        case.sender.send_group_msg.assert_not_awaited()
+    else:
+        case.sender.send_group_msg.assert_awaited_once_with(1, _GROUP, reply, reply_to_msg_id=None)
+        assert audit.final_reply == reply
+    (trace,) = case.traces.list_recent()
+    detail = next(step.detail for step in trace.steps if step.stage == "main_llm")
+    assert detail["deep_recall_action_query"] == "聚餐 地址"
+    assert detail["deep_recall_action_hits"] == int(error_type is None)
+    assert detail["deep_recall_action_error"] == error_type
+    assert detail["deep_recall_reinvoked"] is True
+    operation = next(item for item in trace.operations if item["name"] == "deep_recall_action")
+    assert operation["status"] == ("ok" if error_type is None else "error")
+    assert trace.request_context is not None
+    memory_zone, runtime_zone = trace.request_context["zones"][-2:]
+    final_tail = calls[-1].args[1][-1].content
+    assert runtime_zone["content"] == final_tail.removeprefix(memory_zone["content"]).strip()
+    assert audit.context_snapshot[-1]["content"] == final_tail
+
+
+@pytest.mark.parametrize("during", ["on_demand", "deep"])
+async def test_reset_supersedes_recall_before_next_model_call(
+    make_case, monkeypatch, during
+) -> None:
+    profile = _profile()
+    profile.memory.enabled = True
+    profile.memory.deep_recall_mode = "action"
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def wait_for_reset(*_args: object):
+        entered.set()
+        await release.wait()
+        return [] if during == "deep" else WarmMemory()
+
+    monkeypatch.setattr(worker, f"recall_{during}", wait_for_reset)
+    case.llm.chat_completion.return_value = _result("<|act:recall:聚餐|>")
+    await case.manager.handle_group_event(_event("10", mention=True))
+    await asyncio.wait_for(entered.wait(), 1)
+    runtime = case.manager.get_runtime(profile.bot_id)
+    reset = asyncio.create_task(case.manager.manual_reset_group_context(profile.bot_id, _GROUP))
+    try:
+        async with asyncio.timeout(1):
+            while _GROUP not in runtime._pending_resets:
+                await asyncio.sleep(0)
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(reset, 1)).status == "succeeded"
+    assert (await case.next_audit()).stale_action == "CONTEXT_RESET"
+    assert case.llm.chat_completion.await_count == int(during == "deep")
+    case.sender.send_group_msg.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", ["tool", "off"])
+async def test_deep_recall_tool_is_attached_only_in_tool_mode(make_case, monkeypatch, mode) -> None:
+    profile = _gated_profile()
+    profile.memory.enabled = True
+    profile.memory.deep_recall_mode = mode
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    deep_recall = AsyncMock(return_value=[])
+    monkeypatch.setattr(worker, "recall_deep", deep_recall)
+    result = _result("<|act:recall:聚餐地址|>" + _REPLY)
+    if mode == "tool":
+        tool_call = ToolCall(id="1", name="deep_recall_memory", arguments={"query": "聚餐地址"})
+        first = _result("").model_copy(update={"tool_calls": [tool_call]})
+        case.llm.chat_completion.side_effect = [_gate_plan(), first, result]
+    else:
+        case.llm.chat_completion.side_effect = [_gate_plan(), result]
+
+    await case.manager.handle_group_event(_event("10", text="聚餐地址在哪？"))
+    assert (await case.next_audit()).final_reply == _REPLY
+    calls = case.llm.chat_completion.await_args_list
+    gate, main, *follow_ups = calls
+    assert len(follow_ups) == deep_recall.await_count == int(mode == "tool")
+    assert gate.kwargs.get("tools") == main.kwargs.get("tools")
+    for call in calls[:2]:
+        assert [tool.name for tool in call.kwargs.get("tools", [])] == (
+            ["deep_recall_memory"] if mode == "tool" else []
+        )
+        assert ("deep_recall_memory" in call.args[1][0].content) is (mode == "tool")
+        assert "<|act:recall:" not in call.args[1][-1].content
 
 
 async def test_shared_memory_worker_uses_each_bots_own_llm_client(make_case) -> None:
@@ -1262,6 +1484,89 @@ async def test_reload_switches_profile_on_same_websocket_and_rolls_back(
             assert not socket.closed
     finally:
         await gateway.stop()
+
+
+async def test_embedding_clients_are_per_bot_and_close_after_their_workers(
+    make_case, monkeypatch
+) -> None:
+    first, second, disabled = _profile(), _profile("second", 2), _profile("disabled", 3)
+    for profile in (first, second, disabled):
+        profile.memory.enabled = profile is not disabled
+        profile.memory.embedding.enabled = True
+        profile.memory.embedding.model = profile.bot_id
+    replacement = first.model_copy(deep=True)
+    replacement.memory.embedding.model = "replacement"
+    without_embedding = second.model_copy(deep=True)
+    without_embedding.memory.embedding.enabled = False
+    clients = {model: Mock(spec=EmbeddingClient) for model in ("first", "second", "replacement")}
+    factory = Mock(side_effect=lambda config: clients[config.model])
+    monkeypatch.setattr(entry_point, "build_embedding_client", factory)
+
+    manager = make_case([first, second, disabled]).manager
+    old_worker = manager.memory_worker
+    assert old_worker is not None
+    assert manager._embedding_clients == {"first": clients["first"], "second": clients["second"]}
+    assert old_worker._embedding_clients == manager._embedding_clients
+    for bot_id, provider in old_worker._adaptive_providers.items():
+        assert provider._embedding_client is clients[bot_id]
+
+    async def close_old_client() -> None:
+        assert old_worker._closed
+
+    clients["first"].aclose.side_effect = close_old_client
+    clients["second"].aclose.side_effect = close_old_client
+    await manager.reload_profiles([replacement, without_embedding], {})
+
+    clients["first"].aclose.assert_awaited_once()
+    clients["second"].aclose.assert_awaited_once()
+    clients["replacement"].aclose.assert_not_awaited()
+    assert [call.args[0].model for call in factory.call_args_list] == [
+        "first",
+        "second",
+        "replacement",
+    ]
+    new_worker = manager.memory_worker
+    assert new_worker is not None and new_worker is not old_worker
+    assert (
+        new_worker._embedding_clients
+        == manager._embedding_clients
+        == {"first": clients["replacement"]}
+    )
+    assert new_worker._adaptive_providers["first"]._embedding_client is clients["replacement"]
+    assert new_worker._adaptive_providers["second"]._embedding_client is None
+
+    async def close_new_client() -> None:
+        assert new_worker._closed
+
+    clients["replacement"].aclose.side_effect = close_new_client
+    await manager.shutdown()
+    await manager.shutdown()
+    clients["replacement"].aclose.assert_awaited_once()
+    assert manager._embedding_clients == {}
+
+
+async def test_failed_embedding_reload_closes_only_candidate_clients(
+    make_case, monkeypatch
+) -> None:
+    first, second = _profile(), _profile("second", 2)
+    for profile in (first, second):
+        profile.memory.enabled = profile.memory.embedding.enabled = True
+    old_client, candidate = Mock(spec=EmbeddingClient), Mock(spec=EmbeddingClient)
+    monkeypatch.setattr(
+        entry_point,
+        "build_embedding_client",
+        Mock(side_effect=[old_client, candidate, RuntimeError("failed to create second client")]),
+    )
+    manager = make_case([first]).manager
+    old_worker = manager.memory_worker
+
+    with pytest.raises(RuntimeError, match="failed to create second client"):
+        await manager.reload_profiles([first, second], {})
+
+    candidate.aclose.assert_awaited_once()
+    old_client.aclose.assert_not_awaited()
+    assert manager.memory_worker is old_worker
+    assert manager._embedding_clients == {"first": old_client}
 
 
 async def test_three_compaction_failures_reset_the_runtime_context(make_case) -> None:

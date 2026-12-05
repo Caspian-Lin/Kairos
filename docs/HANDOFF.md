@@ -1,6 +1,6 @@
 # Kairos 当前进度与交接
 
-更新于 2026-12-02（北京时间）。当前优先处理 Anya 对普通群聊参与偏少的问题。联调目录为 `~/Lab/Kairos`，交接分支为 `codex/m3-stage-1c`。 [当前群消息流水线](../README.md#群消息处理流水线) · [M3 QQ 群聊验收](M3_GROUP_TEST_CHECKLIST.md) · [Stage 1 实现规划](Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
+更新于 2026-12-02（北京时间）。当前优先处理 Anya 对普通群聊参与偏少的问题。联调目录为 `~/Lab/Kairos`，运行基线为 `main@1135f43`。 [外部沙箱与记忆接入交接](SANDBOX_MEMORY_HANDOFF.md) · [当前群消息流水线](../README.md#群消息处理流水线) · [M3 QQ 群聊验收](M3_GROUP_TEST_CHECKLIST.md) · [Stage 1 实现规划](Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)
 
 ## 待处理的门控参与度问题
 

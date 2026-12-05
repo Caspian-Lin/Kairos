@@ -121,6 +121,8 @@ class ContextSnapshot:
         enable_react: bool = False,
         tool_facts: Sequence[ToolExecutionResult] = (),
         forced_reply_retry: bool = False,
+        allow_recall_action: bool = True,
+        deep_recall_note: str | None = None,
         now: datetime | None = None,
     ) -> list[ChatMessage]:
         if stage == "gate":
@@ -129,6 +131,16 @@ class ContextSnapshot:
             configured = profile.gate.decision_prompt
         else:
             zone_a = self.zone_a
+            recall_guidance = ""
+            if profile.memory.enabled and profile.memory.deep_recall_mode == "action":
+                if deep_recall_note is not None:
+                    recall_guidance = deep_recall_note
+                elif allow_recall_action and not forced_reply_retry:
+                    recall_guidance = (
+                        "若 <working_memory> 为空、或已有条目与当前问题无关而缺少回答所需的过往事实、旧事或个人偏好，"
+                        "先不要直接答「不知道」或猜测，请仅输出 <|act:recall:检索词|> 检索长期记忆；"
+                        "系统会在下一轮立即提供检索结果，届时再正式回复。"
+                    )
             tail = _main_tail(
                 profile,
                 now,
@@ -137,6 +149,7 @@ class ContextSnapshot:
                 enable_react,
                 tool_facts,
                 forced_reply_retry,
+                recall_guidance,
                 self.media_context,
                 self.tail_budget,
             )
@@ -672,13 +685,19 @@ def _working_memory(
         aliases = {
             message.sender_qq: message.sender_alias for message in history if not message.is_bot
         }
+        rendered_norms = [line.rstrip("。.!！?？ ") for line in lines]
         for impression in memory.impressions:
             if (
                 impression.bot_id == profile.bot_id
                 and impression.group_id == group_id
                 and impression.user_qq in aliases
             ):
-                lines.append(f"{aliases[impression.user_qq]}：{impression.impression_summary}")
+                rendered = f"{aliases[impression.user_qq]}：{impression.impression_summary}"
+                norm = rendered.rstrip("。.!！?？ ")
+                if any(norm and norm in existing for existing in rendered_norms):
+                    continue
+                lines.append(rendered)
+                rendered_norms.append(norm)
     body = clip_to_tokens(escape("\n".join(lines), quote=False), budget)
     return _render_system([("working_memory", body)]) if body.strip() else ""
 
@@ -701,6 +720,7 @@ def _main_tail(
     enable_react: bool,
     tool_facts: Sequence[ToolExecutionResult],
     forced_reply_retry: bool,
+    recall_guidance: str,
     media_context: str,
     token_budget: int | None,
 ) -> str:
@@ -713,11 +733,23 @@ def _main_tail(
         "要引用历史消息，在回复开头写 <回复 #编号>，例如 <回复 #34> 好。",
     ]
     if force_reply:
-        lines.append("本轮由 L1-a 触发词或 @ 直达。必须输出群聊回复正文。")
+        if (
+            recall_guidance
+            and "act:recall:" in recall_guidance
+            and "禁止再次输出" not in recall_guidance
+        ):
+            lines.append(
+                "本轮由 L1-a 触发词或 @ 直达。信息足够时直接输出群聊回复正文；"
+                "若缺少历史事实，允许先输出 <|act:recall:关键词|> 触发深度检索后再答。"
+            )
+        else:
+            lines.append("本轮由 L1-a 触发词或 @ 直达。必须输出群聊回复正文。")
         if forced_reply_retry:
             lines.append("上一次没有可发送内容。请直接回答最近的明确提问。")
     else:
         lines.append(f"如需沉默，只输出 {SILENT_ACTION}。")
+    if recall_guidance:
+        lines.append(recall_guidance)
     if profile.gate.pass_reason_to_main and gate_decision and gate_decision.reason:
         lines.append(f"L1-b gate_reason：{escape(gate_decision.reason[:120], quote=False)}")
     if enable_react:

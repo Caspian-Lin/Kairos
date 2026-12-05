@@ -3,10 +3,11 @@
 import asyncio
 import json
 import re
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from math import isfinite
 from time import monotonic
 from typing import Any
@@ -17,12 +18,23 @@ import structlog
 from kairos.config import BotProfile, MemoryConfig
 from kairos.harness.compactor import clip_to_tokens
 from kairos.harness.prompt_sections import format_system_rules
-from kairos.memory.pg_store import MemoryPromotion, PgStore
+from kairos.memory.embedding import cosine_similarity
+from kairos.memory.pg_store import (
+    COMPACT_BATCH_MIN,
+    MAX_ACTIVE_LEAVES_PER_TOPIC,
+    MIN_RETAINED_LEAVES_PER_TOPIC,
+    MemoryPromotion,
+    PgStore,
+    TopicCompaction,
+)
 from kairos.memory.provider import (
+    _keywords,
     current_speaker_names,
     extract_keywords,
+    lexical_relevance,
     recall_items,
     render_scratchpad,
+    request_embeddings,
 )
 from kairos.models import (
     ChatMessage,
@@ -33,6 +45,7 @@ from kairos.models import (
     MemoryAttributionVerdict,
     MemoryNote,
     MemoryScratchpadItem,
+    MemoryTreeEdge,
     MemoryTreeNode,
     NormalizedMessage,
     UserImpression,
@@ -42,6 +55,7 @@ from kairos.models import (
 from kairos.protocols import (
     AdaptiveMemoryProvider,
     ContextCompactor,
+    EmbeddingClient,
     InspirationStore,
     LLMClient,
     MemoryProvider,
@@ -51,6 +65,7 @@ from kairos.protocols import (
 from kairos.telemetry.trace_store import PipelineEvent, PipelineTraceStore
 
 _log = structlog.get_logger()
+_DREAMING_BACKOFF_SECONDS = (0.5, 1.5)
 type _GroupKey = tuple[str, int]
 
 
@@ -134,6 +149,7 @@ class _GroupWork:
     startup_pending: bool = False
     pending: tuple[NormalizedMessage, ...] | None = None
     task: asyncio.Task[None] | None = None
+    idle_task: asyncio.Task[None] | None = None
     reset_at: datetime | None = None
     generation: int = 0
     last_association_at: float | None = None
@@ -152,6 +168,7 @@ class AsyncMemoryWorker:
         inspiration_store: InspirationStore | None = None,
         adaptive_store: PgStore | None = None,
         adaptive_providers: Mapping[str, AdaptiveMemoryProvider] | None = None,
+        embedding_clients: Mapping[str, EmbeddingClient] | None = None,
         trace_store: PipelineTraceStore | None = None,
         on_context_reset: Callable[[str, int, Sequence[NormalizedMessage]], ContextSummary | None]
         | None = None,
@@ -174,6 +191,7 @@ class AsyncMemoryWorker:
         self._manual_compactions: dict[_GroupKey, object] = {}
         self._adaptive_store = adaptive_store
         self._adaptive_providers = dict(adaptive_providers or {})
+        self._embedding_clients = dict(embedding_clients or {})
         self._memory_configs: dict[str, MemoryConfig] = {}
         self._adaptive_tasks: set[asyncio.Task[None]] = set()
         self._observed_aliases: OrderedDict[tuple[str, int, int], tuple[str, object]] = (
@@ -282,6 +300,8 @@ class AsyncMemoryWorker:
         state.last_msg_id = messages[-1].last_msg_id
         state.warm_arrivals += arrivals
         state.note_arrivals += arrivals
+        if any(not (msg.is_bot or msg.is_peer_bot) for msg in messages[-arrivals:]):
+            self._schedule_idle_extraction(profile, group_id, state)
         if (
             self._adaptive_store is not None
             and profile.memory.associative_auto_enabled
@@ -321,6 +341,9 @@ class AsyncMemoryWorker:
                 )
                 if evict is None:
                     return None
+                idle = self._groups[evict].idle_task
+                if idle is not None:
+                    idle.cancel()
                 del self._groups[evict]
             self._groups[key] = _GroupWork()
         self._groups.move_to_end(key)
@@ -341,6 +364,7 @@ class AsyncMemoryWorker:
         return state.startup_pending or (
             profile.memory.enabled
             and (self._provider is not None or profile.bot_id in self._adaptive_providers)
+            and profile.memory.warm_trigger_messages > 0
             and state.warm_arrivals >= profile.memory.warm_trigger_messages
         )
 
@@ -508,6 +532,9 @@ class AsyncMemoryWorker:
     ) -> None:
         key = (bot_id, group_id)
         if (state := self._groups.get(key)) is not None:
+            if state.idle_task is not None:
+                state.idle_task.cancel()
+                state.idle_task = None
             state.generation += 1
             state.reset_at = max(state.reset_at or reset_at, reset_at)
             state.pending = None
@@ -756,7 +783,11 @@ class AsyncMemoryWorker:
         if store is None or not self._adaptive_allowed(profile, group_id):
             return None
         self._memory_configs[profile.bot_id] = profile.memory
-        task = asyncio.create_task(_run_job(name, operation(store), (profile.bot_id, group_id)))
+
+        async def run() -> None:
+            await _run_job(name, operation(store), (profile.bot_id, group_id))
+
+        task = asyncio.create_task(run())
         self._adaptive_tasks.add(task)
         task.add_done_callback(self._adaptive_tasks.discard)
         return task
@@ -835,6 +866,33 @@ class AsyncMemoryWorker:
             self._schedule_adaptive("l4a_extraction", profile, group_id, extract) if batch else None
         )
 
+    def _schedule_idle_extraction(
+        self, profile: BotProfile, group_id: int, state: _GroupWork
+    ) -> None:
+        if state.idle_task is not None:
+            state.idle_task.cancel()
+            state.idle_task = None
+        delay = profile.memory.idle_extract_seconds
+        if delay <= 0 or not profile.worker_model_key:
+            return
+        minimum = profile.memory.idle_extract_min_messages
+
+        async def extract_when_idle(store: PgStore) -> None:
+            try:
+                await asyncio.sleep(delay)
+                batch = await store.load_unextracted_messages(
+                    profile.bot_id,
+                    group_id,
+                    max(minimum, profile.compaction.epoch_trigger_messages),
+                )
+                if len(batch) >= minimum:
+                    await self.extract_epoch(profile, group_id, batch)
+            finally:
+                if state.idle_task is asyncio.current_task():
+                    state.idle_task = None
+
+        state.idle_task = self._schedule_adaptive("l4a_idle", profile, group_id, extract_when_idle)
+
     async def extract_epoch(
         self,
         profile: BotProfile,
@@ -868,12 +926,17 @@ class AsyncMemoryWorker:
                     event.outcome = "BACKGROUND_SKIPPED"
                     return
                 working = await store.load_scratchpad(profile.bot_id, group_id)
+                max_items = profile.memory.m1_max_items
                 with event.step("memory_model", working_items=len(working)) as inference:
                     payload = await self._worker_json(
                         profile,
                         f"{group_id}:l4a",
                         "根据离开当前纪元的消息与完整 M1 工作台更新事实。"
-                        "不要把本纪元活跃消息混进来。仅输出 JSON，"
+                        "仅从提供的消息提取持久且有用的信息：长期事实或规则、明确的承诺或计划、"
+                        "稳定的个人偏好或习惯，或对已有记忆的明确纠正。"
+                        '忽略问候、语气词、闲聊和一次性琐事。没有值得保留的信息时输出 "facts":[]。'
+                        f"retain_ids 和 facts 各最多 {max_items} 条。每条事实给出 4–10 个检索词，"
+                        "涵盖事实原词、同义词、上位类别与口语别称，例如桌游、聚会活动、跑团。仅输出 JSON，"
                         '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
                         '"source_msg_ids":["消息 ID"],"entity_qqs":[QQ],"cue_terms":["关键词"],'
                         '"corrected_source_node_id":null}]}。只有明确纠正时填写旧节点 ID。',
@@ -883,17 +946,21 @@ class AsyncMemoryWorker:
                         },
                         system_rules=profile.system_rules.l4a,
                         model_key=profile.worker_model_key,
-                        max_tokens=1200,
+                        max_tokens=max(1200, max_items * 120),
                     )
                 if payload is None or not isinstance(payload.get("facts"), list):
                     inference.status = "filtered"
                     event.outcome = "BACKGROUND_SKIPPED"
                     return
                 retain = payload.get("retain_ids")
-                retain_ids = set(_integer_list(retain, 12)) if isinstance(retain, list) else None
+                retain_ids = (
+                    set(_integer_list(retain, max_items)) if isinstance(retain, list) else None
+                )
                 items = [item for item in working if retain_ids is None or item.id in retain_ids]
                 items.extend(
-                    _extracted_facts(profile.bot_id, group_id, batch, working, payload["facts"])
+                    _extracted_facts(
+                        profile.bot_id, group_id, batch, working, payload["facts"], max_items
+                    )
                 )
                 with event.step("memory_commit", facts=len(payload["facts"])):
                     async with self._scratchpad_lock(profile.bot_id, group_id):
@@ -936,14 +1003,7 @@ class AsyncMemoryWorker:
                     with event.step("memory_load", messages=len(messages)):
                         names = current_speaker_names(messages)
                         nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
-                        directory = clip_to_tokens(
-                            "\n".join(
-                                node.title
-                                for node in nodes
-                                if node.node_type == "topic" and node.status != "superseded"
-                            ),
-                            300,
-                        )
+                        directory = _topic_directory(nodes)
                     with event.step("memory_model") as inference:
                         result = await self._worker_json(
                             profile,
@@ -992,6 +1052,51 @@ class AsyncMemoryWorker:
 
         return self._schedule_adaptive("l4c_association", profile, group_id, associate)
 
+    async def recall_on_demand(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        trigger: NormalizedMessage,
+        recent: Sequence[NormalizedMessage],
+    ) -> WarmMemory:
+        bot_id = profile.bot_id
+        key = (bot_id, group_id)
+        adaptive = self._adaptive_providers.get(bot_id)
+        if (
+            not self._adaptive_allowed(profile, group_id)
+            or not profile.memory.on_demand_recall_enabled
+            or adaptive is None
+            or (trigger.bot_id, trigger.group_id) != key
+            or (state := self._state(key)) is None
+        ):
+            return self.get_warm_memory(bot_id, group_id, recent_messages=recent)
+        self._memory_configs[bot_id] = profile.memory
+        generation = state.generation
+        scoped_messages = [msg for msg in recent if (msg.bot_id, msg.group_id) == key]
+        if not any(msg.last_msg_id == trigger.last_msg_id for msg in scoped_messages):
+            scoped_messages.append(trigger)
+        active_users = list(current_speaker_names([trigger, *reversed(scoped_messages)]))
+        try:
+            async with (
+                asyncio.timeout(profile.memory.on_demand_timeout_seconds),
+                self._scratchpad_lock(bot_id, group_id),
+            ):
+                if self._groups.get(key) is state and state.generation == generation:
+                    recalled = await adaptive.recall(
+                        bot_id, group_id, active_users, scoped_messages, trigger_message=trigger
+                    )
+                    if self._groups.get(key) is state:
+                        self._put_recalled(profile, group_id, recalled, state, generation)
+        except Exception as exc:  # noqa: BLE001 - The reply can proceed with cached memory.
+            _log.warning(
+                "memory_on_demand_recall_failed",
+                bot_id=bot_id,
+                group_id=group_id,
+                error_type=type(exc).__name__,
+            )
+            return self.get_warm_memory(bot_id, group_id, recent_messages=recent)
+        return self.get_warm_memory(bot_id, group_id, recent_messages=scoped_messages)
+
     async def recall_deep(
         self,
         profile: BotProfile,
@@ -1013,6 +1118,7 @@ class AsyncMemoryWorker:
         ]
         names = current_speaker_names(messages)
         self._memory_configs[profile.bot_id] = profile.memory
+        query = query[:256]
         async with self._scratchpad_lock(profile.bot_id, group_id):
             hits = await provider.recall_memory_tree(
                 profile.bot_id,
@@ -1020,8 +1126,40 @@ class AsyncMemoryWorker:
                 list(names),
                 messages,
                 deep_recall=True,
-                query=query[:256],
+                query=query,
             )
+            model_key = profile.association_model_key or profile.worker_model_key
+            if not hits and self._llm is not None and model_key:
+                try:
+                    async with asyncio.timeout(profile.memory.associative_timeout_seconds):
+                        nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+                        result = await self._worker_json(
+                            profile,
+                            f"{group_id}:deep_recall",
+                            "参考主题目录，将查询改写成最多三个同义检索词或匹配的主题名。"
+                            '仅输出 {"queries":["检索词"]}。',
+                            {"query": query, "topics": _topic_directory(nodes)},
+                            system_rules=profile.system_rules.l4c,
+                            model_key=model_key,
+                            max_tokens=240,
+                        )
+                        queries = _strings(result.get("queries"), 3, 80) if result else []
+                        if queries:
+                            hits = await provider.recall_memory_tree(
+                                profile.bot_id,
+                                group_id,
+                                list(names),
+                                messages,
+                                deep_recall=True,
+                                query=" ".join(queries),
+                            )
+                except Exception as exc:  # noqa: BLE001 - Expansion is a best-effort fallback.
+                    _log.warning(
+                        "memory_deep_expansion_failed",
+                        bot_id=profile.bot_id,
+                        group_id=group_id,
+                        error_type=type(exc).__name__,
+                    )
             if not hits:
                 return []
             updated = await store.append_scratchpad(
@@ -1230,7 +1368,7 @@ class AsyncMemoryWorker:
             max_tokens=max_tokens,
             response_format={"type": "json_object"},
         )
-        return _parse_json_object(response.content[:16_384])
+        return _parse_json_object(response.content[: max(16_384, max_tokens * 6)])
 
     async def run_dreaming(
         self,
@@ -1270,59 +1408,117 @@ class AsyncMemoryWorker:
                     )
                     groups.update(contexts or {})
                     promotions: list[MemoryPromotion] = []
+                    dropped_ids: list[tuple[int, int]] = []
+                    compactions: list[TopicCompaction] = []
                     changes: list[dict[str, Any]] = []
                 with event.step("dreaming_plan", groups=len(groups)):
                     for group_id in sorted(groups):
                         if profile.allowed_groups and group_id not in profile.allowed_groups:
                             continue
-                        watermark = await store.load_extraction_watermark(profile.bot_id, group_id)
-                        if (
-                            watermark is None
-                            or watermark.updated_at.astimezone(timezone).date() < day
-                        ):
-                            persisted = await store.load_unextracted_messages(
+                        try:
+                            tail = await store.load_unextracted_messages(
                                 profile.bot_id,
                                 group_id,
                                 profile.compaction.epoch_trigger_messages,
                             )
-                            tail = (contexts or {}).get(group_id) or persisted
-                            if tail and (now - tail[-1].latest_at).total_seconds() >= 90:
-                                await self.extract_epoch(profile, group_id, tail)
-                        scratchpad = await store.load_scratchpad(profile.bot_id, group_id)
-                        eligible = [
-                            item
-                            for item in scratchpad
-                            if item.id is not None
-                            and item.consolidated_at is None
-                            and (item.corrected or item.origin in {"l4a_fact", "l2_note"})
-                        ]
-                        recalled = sum(
-                            item.origin == "m2_recalled" and not item.corrected
-                            for item in scratchpad
-                        )
-                        if recalled:
-                            changes.append(
-                                {"action": "skip_recalled", "group_id": group_id, "count": recalled}
+                            if not tail and (context := (contexts or {}).get(group_id)):
+                                tail, _ = await store.prepare_extraction(
+                                    profile.bot_id, group_id, context
+                                )
+                            if (
+                                tail
+                                and (now - max(msg.latest_at for msg in tail)).total_seconds() >= 90
+                            ):
+                                await _retry_dreaming_step(
+                                    profile.bot_id,
+                                    group_id,
+                                    "extract_epoch",
+                                    partial(self.extract_epoch, profile, group_id, tail),
+                                )
+                            scratchpad = await store.load_scratchpad(profile.bot_id, group_id)
+                            eligible = [
+                                item
+                                for item in scratchpad
+                                if item.id is not None
+                                and item.consolidated_at is None
+                                and (item.corrected or item.origin in {"l4a_fact", "l2_note"})
+                            ]
+                            recalled = sum(
+                                item.origin == "m2_recalled" and not item.corrected
+                                for item in scratchpad
                             )
-                        if eligible:
-                            promotions.extend(
-                                await self._plan_promotions(store, profile, group_id, eligible, now)
+                            if recalled:
+                                changes.append(
+                                    {
+                                        "action": "skip_recalled",
+                                        "group_id": group_id,
+                                        "count": recalled,
+                                    }
+                                )
+                            nodes, edges = await store.load_memory_tree(
+                                profile.bot_id, "group", group_id
                             )
-                with event.step("dreaming_commit", proposals=len(promotions), mode=mode):
-                    record = await store.apply_dreaming(
-                        DreamingAuditRecord(
-                            bot_id=profile.bot_id,
-                            local_date=day,
-                            mode=mode,
-                            created_at=now,
-                            changes=changes,
-                        ),
-                        promotions,
+                            group_promotions, drops = (
+                                await _retry_dreaming_step(
+                                    profile.bot_id,
+                                    group_id,
+                                    "plan_promotions",
+                                    partial(
+                                        self._plan_promotions,
+                                        store,
+                                        profile,
+                                        group_id,
+                                        eligible,
+                                        now,
+                                        nodes,
+                                        edges,
+                                    ),
+                                )
+                                if eligible
+                                else ([], [])
+                            )
+                            promotions.extend(group_promotions)
+                            dropped_ids.extend((group_id, item_id) for item_id in drops)
+                            compactions.extend(
+                                await self._plan_topic_compactions(
+                                    profile, group_id, nodes, edges, group_promotions
+                                )
+                            )
+                        except Exception as exc:  # noqa: BLE001 - Continue with other groups.
+                            _log.warning(
+                                "memory_dreaming_group_failed",
+                                bot_id=profile.bot_id,
+                                group_id=group_id,
+                                error_type=type(exc).__name__,
+                            )
+                    root_impressions = await self._plan_user_root_impressions(
+                        store, profile, promotions
                     )
+                with event.step("dreaming_commit", proposals=len(promotions), mode=mode):
+                    draft = DreamingAuditRecord(
+                        bot_id=profile.bot_id,
+                        local_date=day,
+                        mode=mode,
+                        created_at=now,
+                        changes=changes,
+                    )
+                    if dropped_ids or compactions or root_impressions:
+                        record = await store.apply_dreaming(
+                            draft,
+                            promotions,
+                            dropped_scratchpad_ids=dropped_ids,
+                            topic_compactions=compactions,
+                            user_root_impressions=root_impressions,
+                        )
+                    else:
+                        record = await store.apply_dreaming(draft, promotions)
                     if record is not None and mode == "active":
                         for change in record.changes:
                             if (node_id := _integer(change.get("superseded_node_id"))) is not None:
                                 self._cache.forget_memory_source(profile.bot_id, node_id)
+                            if change.get("action") == "compact_topic":
+                                for node_id in change["compacted_leaf_ids"]:
+                                    self._cache.forget_memory_source(profile.bot_id, node_id)
                         await store.prune_expired_scratchpad(profile.bot_id)
                     return record
 
@@ -1333,36 +1529,116 @@ class AsyncMemoryWorker:
         group_id: int,
         eligible: Sequence[MemoryScratchpadItem],
         now: datetime,
-    ) -> list[MemoryPromotion]:
-        nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+        nodes: Sequence[MemoryTreeNode],
+        edges: Sequence[MemoryTreeEdge],
+    ) -> tuple[list[MemoryPromotion], list[int]]:
+        leaves = [
+            node
+            for node in nodes
+            if node.node_type == "leaf" and node.status in {"active", "hot_shortcut"}
+        ]
+        client = (
+            self._embedding_clients.get(profile.bot_id)
+            if profile.memory.dreaming_mode == "active"
+            else None
+        )
+        fact_texts = [f"{item.summary_text} {' '.join(item.cue_terms)}" for item in eligible]
+        fact_vectors = (
+            await request_embeddings(client, fact_texts)
+            if any(leaf.embedding_json for leaf in leaves)
+            else None
+        )
+        conflicts = _rank_conflicts(leaves, eligible, fact_texts, fact_vectors)
         directory = [
             {
                 "id": node.id,
                 "title": node.title,
                 "summary_text": node.summary_text[:120],
-                "cue_terms": node.cue_terms[:6],
+                "cue_terms": node.cue_terms[:10],
+                "entity_qqs": node.entity_qqs,
             }
-            for node in reversed(nodes)
-            if node.node_type == "leaf" and node.status != "superseded"
-        ][:16]
+            for node in conflicts
+        ]
+        active_leaf_ids = {leaf.id for leaf in leaves}
+        leaf_counts: dict[int, set[int]] = defaultdict(set)
+        for edge in edges:
+            if edge.edge_kind == "hierarchy" and edge.child_id in active_leaf_ids:
+                leaf_counts[edge.parent_id].add(edge.child_id)
+        topics = [
+            node
+            for node in nodes
+            if node.id is not None and node.node_type == "topic" and node.status == "active"
+        ]
+        existing_topics = [
+            {
+                "title": node.title,
+                "summary_text": node.summary_text[:120],
+                "leaf_count": len(leaf_counts[node.id or 0]),
+            }
+            for node in topics
+        ]
+        evidence_ids = list(dict.fromkeys(mid for item in eligible for mid in item.source_msg_ids))
+        raw_evidence = (
+            await store.load_memory_evidence(profile.bot_id, group_id, evidence_ids)
+            if evidence_ids
+            else []
+        )
+        evidence_by_id: dict[str, NormalizedMessage] = {}
+        for msg in raw_evidence:
+            evidence_by_id[msg.msg_id] = msg
+            evidence_by_id[msg.last_msg_id] = msg
+
+        def _fact_payload(item: MemoryScratchpadItem) -> dict[str, Any]:
+            data = item.model_dump(mode="json")
+            seen_msgs: list[NormalizedMessage] = []
+            seen_keys: set[str] = set()
+            for mid in item.source_msg_ids:
+                if (src := evidence_by_id.get(mid)) is not None and src.msg_id not in seen_keys:
+                    seen_keys.add(src.msg_id)
+                    seen_msgs.append(src)
+            if seen_msgs:
+                data["evidence"] = [
+                    {
+                        "id": src.last_msg_id,
+                        "qq": src.sender_qq,
+                        "text": src.content[:200],
+                    }
+                    for src in seen_msgs[:6]
+                ]
+            return data
+
         result = await self._worker_json(
             profile,
             f"{group_id}:l4d",
             "将选出的短期事实写入长期记忆。"
             "群内事件、群名、群名片、其他人的资料、联系方式和敏感信息必须留在群树。"
-            "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
-            '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
-            '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
-            '"cue_terms":["关键词"],"related_node_id":null}]}。',
-            {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            "若某条事实的 evidence 中由本人（qq 在 entity_qqs 内）以第一人称表达了稳定、低敏的个人兴趣、饮食或日常偏好"
+            "（不含群内事件、群名、他人信息或隐私），请务必归类为 scope_type='user'、privacy='low'、"
+            "owner_user_qq=该人QQ、preference=原文中出现的偏好短词（如'手冲咖啡'）。"
+            "每条事实给出 5–10 个检索词，涵盖原词、上位物品/活动类别与口语同义别称"
+            "（如放映会补'观影/电影'，座位贴补'贴纸/占位/纸片'）。"
+            "同一事实的补充信息用 merge。若新事实取代旧事实，使用 supersede 并指定旧节点 ID。"
+            "归入已有主题的事实必须沿用 existing_topics 中完全相同的主题标题。"
+            "可用 topic_summary 写一句概括该主题的整体印象，融合已有概括与本轮事实。"
+            "将短暂、低价值或重复的条目 ID 放入 drop_ids，保留明确纠正已有记忆的条目用于处理。"
+            '仅输出 {"promotions":[{"item_id":12,"scope_type":"group|user","owner_user_qq":null,'
+            '"privacy":"group|low","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
+            '"topic_summary":"主题概括","cue_terms":["关键词"],"related_node_id":null,'
+            '"update_mode":"merge"}],"drop_ids":[13]}。',
+            {
+                "facts": [_fact_payload(item) for item in eligible],
+                "group_tree": directory,
+                "existing_topics": existing_topics,
+            },
             system_rules=profile.system_rules.l4d,
             model_key=profile.dreaming_model_key,
-            max_tokens=1600,
+            max_tokens=max(1600, len(eligible) * 240),
         )
         if result is None:
-            return []
+            return [], []
         items = {item.id: item for item in eligible}
         known_nodes = {entry["id"] for entry in directory}
+        known_titles = {topic.title.strip().casefold(): topic.title for topic in topics}
         promotions = []
         handled = set()
         for row in _rows(result.get("promotions"), len(eligible)):
@@ -1374,13 +1650,21 @@ class AsyncMemoryWorker:
             if not text:
                 continue
             handled.add(item_id)
-            topic = _bounded_text(row.get("topic"), 36) or "群聊事实"
+            requested_title = row["topic"].strip() if isinstance(row.get("topic"), str) else ""
+            topic = (
+                known_titles.get(requested_title.casefold()) or requested_title[:36] or "群聊事实"
+            )
             cue_terms = _strings(row.get("cue_terms"), 12, 32) or item.cue_terms[:12]
             related = _integer(row.get("related_node_id"))
+            supersedes: int | None
             if item.corrected and item.source_node_id is not None:
                 related = item.source_node_id
-            elif related not in known_nodes:
+                supersedes = related
+            elif related in known_nodes:
+                supersedes = related if row.get("update_mode") == "supersede" else None
+            else:
                 related = None
+                supersedes = None
             owner = _integer(row.get("owner_user_qq"))
             preference = _bounded_text(row.get("preference"), 28)
             if (
@@ -1391,6 +1675,7 @@ class AsyncMemoryWorker:
                     and owner in item.entity_qqs
                     and preference
                     and item.origin != "l2_note"
+                    and (supersedes is None or (item.corrected and item.owner_user_qq == owner))
                 )
             ):
                 evidence = await store.load_memory_evidence(
@@ -1409,7 +1694,11 @@ class AsyncMemoryWorker:
                         created_at=now,
                         updated_at=now,
                     )
-                    promotions.append(MemoryPromotion(item_id, group_id, node, "兴趣偏好"))
+                    promotions.append(
+                        MemoryPromotion(
+                            item_id, group_id, node, "兴趣偏好", supersedes_node_id=supersedes
+                        )
+                    )
                     continue
             node = MemoryTreeNode(
                 bot_id=profile.bot_id,
@@ -1424,8 +1713,204 @@ class AsyncMemoryWorker:
                 created_at=now,
                 updated_at=now,
             )
-            promotions.append(MemoryPromotion(item_id, group_id, node, topic, related))
-        return promotions
+            promotions.append(
+                MemoryPromotion(
+                    item_id,
+                    group_id,
+                    node,
+                    topic,
+                    related,
+                    supersedes,
+                    topic_summary=_bounded_text(row.get("topic_summary"), 180),
+                )
+            )
+        vectors = await request_embeddings(
+            client,
+            [f"{p.topic} {p.node.summary_text} {' '.join(p.node.cue_terms)}" for p in promotions]
+            + [f"{p.topic} {p.topic_summary}" for p in promotions if p.topic_summary],
+        )
+        if vectors is not None:
+            topic_vectors = iter(vectors[len(promotions) :])
+            for index, promotion in enumerate(promotions):
+                promotion.node.embedding_json = vectors[index]
+                if promotion.topic_summary:
+                    promotions[index] = replace(promotion, topic_embedding=next(topic_vectors))
+        dropped = [
+            item_id
+            for item_id in _integer_list(result.get("drop_ids"), len(eligible))
+            if (item := items.get(item_id)) is not None
+            and not item.corrected
+            and item_id not in handled
+        ]
+        return promotions, dropped
+
+    async def _plan_topic_compactions(
+        self,
+        profile: BotProfile,
+        group_id: int,
+        nodes: Sequence[MemoryTreeNode],
+        edges: Sequence[MemoryTreeEdge],
+        promotions: Sequence[MemoryPromotion],
+    ) -> list[TopicCompaction]:
+        parents: dict[int, set[int]] = defaultdict(set)
+        shortcuts = set()
+        for edge in edges:
+            if edge.edge_kind == "hierarchy":
+                parents[edge.child_id].add(edge.parent_id)
+            else:
+                shortcuts.add(edge.child_id)
+        children: dict[int, list[MemoryTreeNode]] = defaultdict(list)
+        for leaf in nodes:
+            if leaf.node_type == "leaf" and leaf.status == "active" and leaf.id not in shortcuts:
+                for parent in parents.get(leaf.id or 0, ()):
+                    children[parent].append(leaf)
+        touched = {
+            node_id
+            for p in promotions
+            for node_id in (p.related_node_id, p.supersedes_node_id)
+            if node_id is not None and p.node.scope_type == "group"
+        }
+        promoted_texts = {p.node.summary_text for p in promotions if p.node.scope_type == "group"}
+        promoted_summaries = {
+            p.topic: p.topic_summary
+            for p in promotions
+            if p.node.scope_type == "group" and p.topic_summary
+        }
+        plans = []
+        for topic in nodes:
+            if topic.id is None or topic.node_type != "topic" or topic.status != "active":
+                continue
+            leaves = children[topic.id]
+            if len(leaves) <= MAX_ACTIVE_LEAVES_PER_TOPIC:
+                continue
+            ranked = sorted(
+                leaves,
+                key=lambda leaf: (
+                    leaf.utility_score,
+                    leaf.last_used_at or leaf.created_at,
+                    leaf.id or 0,
+                ),
+                reverse=True,
+            )
+            overflow = [
+                leaf
+                for leaf in reversed(ranked[MIN_RETAINED_LEAVES_PER_TOPIC:])
+                if leaf.id is not None
+                and parents[leaf.id] == {topic.id}
+                and leaf.id not in touched
+                and leaf.summary_text not in promoted_texts
+            ]
+            if len(overflow) < COMPACT_BATCH_MIN:
+                continue
+            try:
+                result = await _retry_dreaming_step(
+                    profile.bot_id,
+                    group_id,
+                    "compact_topic",
+                    partial(
+                        self._worker_json,
+                        profile,
+                        f"{group_id}:l4d:compact:{topic.id}",
+                        "将较旧的同主题记忆合并成一条简明的历史概要，保留关键事件和仍有用的决定，"
+                        "区分旧信息与当前安排，不添加新事实。topic_summary 写一句主题整体印象，"
+                        "可结合原有的主题概括。仅输出 "
+                        '{"summary_text":"历史概要","cue_terms":["关键词"],"topic_summary":"主题概括"}。',
+                        {
+                            "topic": topic.title,
+                            "topic_summary": promoted_summaries.get(
+                                topic.title, topic.summary_text
+                            ),
+                            "leaves": [leaf.summary_text for leaf in overflow],
+                        },
+                        system_rules=profile.system_rules.l4d,
+                        model_key=profile.dreaming_model_key,
+                        max_tokens=600,
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - Leave this topic intact and continue.
+                _log.warning(
+                    "memory_dreaming_compaction_failed",
+                    bot_id=profile.bot_id,
+                    group_id=group_id,
+                    topic_id=topic.id,
+                    error_type=type(exc).__name__,
+                )
+                continue
+            result = result or {}
+            summary = _bounded_text(result.get("summary_text"), 240)
+            if not summary:
+                continue
+            cue_terms = _strings(result.get("cue_terms"), 12, 32)
+            topic_summary = _bounded_text(result.get("topic_summary"), 180)
+            vectors = await request_embeddings(
+                self._embedding_clients.get(profile.bot_id)
+                if profile.memory.dreaming_mode == "active"
+                else None,
+                [f"{topic.title} {summary} {' '.join(cue_terms)}"]
+                + ([f"{topic.title} {topic_summary}"] if topic_summary else []),
+            )
+            plans.append(
+                TopicCompaction(
+                    group_id=group_id,
+                    topic_id=topic.id,
+                    leaves=overflow,
+                    summary_text=summary,
+                    cue_terms=cue_terms,
+                    embedding=vectors[0] if vectors else None,
+                    topic_summary=topic_summary,
+                    topic_embedding=vectors[1] if vectors and topic_summary else None,
+                )
+            )
+        return plans
+
+    async def _plan_user_root_impressions(
+        self, store: PgStore, profile: BotProfile, promotions: Sequence[MemoryPromotion]
+    ) -> dict[int, str]:
+        by_owner: dict[int, list[MemoryPromotion]] = defaultdict(list)
+        for promotion in promotions:
+            if promotion.node.scope_type == "user" and promotion.node.owner_user_qq is not None:
+                by_owner[promotion.node.owner_user_qq].append(promotion)
+        impressions = {}
+        for qq, updates in by_owner.items():
+            replaced = {p.supersedes_node_id for p in updates if p.supersedes_node_id is not None}
+            summaries = [p.node.summary_text for p in updates]
+            result = None
+            try:
+                nodes, _ = await store.load_memory_tree(profile.bot_id, "user", qq)
+                summaries.extend(
+                    node.summary_text
+                    for node in sorted(nodes, key=lambda node: node.updated_at, reverse=True)
+                    if node.bot_id == profile.bot_id
+                    and node.scope_type == "user"
+                    and node.owner_user_qq == qq
+                    and node.node_type == "leaf"
+                    and node.status in {"active", "hot_shortcut"}
+                    and node.id not in replaced
+                )
+                summaries = list(dict.fromkeys(text.strip() for text in summaries if text.strip()))
+                result = await self._worker_json(
+                    profile,
+                    f"user_{qq}:l4d_impression",
+                    "仅根据这些已经确认的个人偏好，写一到两句自然的整体印象，最多 180 字。"
+                    "不要添加推测、姓名、群名、群内事件或其他个人信息。"
+                    '仅输出 {"summary_text":"整体印象"}。',
+                    {"user_leaves": summaries},
+                    system_rules=profile.system_rules.l4d,
+                    model_key=profile.dreaming_model_key,
+                    max_tokens=400,
+                )
+            except Exception as exc:  # noqa: BLE001 - Use the available personal evidence.
+                _log.warning(
+                    "memory_dreaming_user_impression_failed",
+                    bot_id=profile.bot_id,
+                    owner_user_qq=qq,
+                    error_type=type(exc).__name__,
+                )
+            text = _bounded_text((result or {}).get("summary_text"), 180)
+            if not text:
+                text = "；".join(summaries)[:179].rstrip("；。 ") + "。"
+            impressions[qq] = text
+        return impressions
 
     async def shutdown(self) -> None:
         self._closed = True
@@ -1450,6 +1935,70 @@ def _recent_summaries(summaries: Sequence[ContextSummary], limit: int) -> list[C
     return sorted(
         unique.values(), key=lambda summary: (summary.covered_until_at, summary.created_at)
     )[-limit:]
+
+
+def _topic_directory(nodes: Sequence[MemoryTreeNode]) -> str:
+    entries = []
+    for node in reversed(nodes):
+        if node.node_type == "topic" and node.status != "superseded":
+            detail = node.summary_text.strip()
+            cues = "、".join(node.cue_terms[:6])
+            if detail and cues:
+                entries.append(f"{node.title}（{detail}；关键词：{cues}）")
+            elif detail:
+                entries.append(f"{node.title}（{detail}）")
+            elif cues:
+                entries.append(f"{node.title}（关键词：{cues}）")
+            else:
+                entries.append(node.title)
+    return clip_to_tokens("\n".join(entries), 400)
+
+
+def _rank_conflicts(
+    leaves: Sequence[MemoryTreeNode],
+    facts: Sequence[MemoryScratchpadItem],
+    texts: Sequence[str],
+    vectors: Sequence[list[float]] | None,
+) -> list[MemoryTreeNode]:
+    terms = [_keywords((text,), 24) for text in texts]
+    entities = [set(item.entity_qqs) for item in facts]
+    corrections = {item.source_node_id for item in facts if item.corrected}
+
+    def score(node: MemoryTreeNode) -> tuple[bool, float, datetime, int]:
+        text = " ".join([node.title, node.summary_text, *node.cue_terms])
+        relevance = []
+        for index, keywords in enumerate(terms):
+            lexical = lexical_relevance(keywords, text)
+            dense = (
+                cosine_similarity(vectors[index], node.embedding_json)
+                if vectors is not None and node.embedding_json
+                else 0.0
+            )
+            relevance.append(
+                max(lexical, dense) + 0.1 * bool(entities[index].intersection(node.entity_qqs))
+            )
+        return node.id in corrections, max(relevance, default=0.0), node.updated_at, node.id or 0
+
+    return sorted(leaves, key=score, reverse=True)[:24]
+
+
+async def _retry_dreaming_step[Result](
+    bot_id: str, group_id: int, step: str, operation: Callable[[], Awaitable[Result]]
+) -> Result:
+    for attempt, delay in enumerate(_DREAMING_BACKOFF_SECONDS, 1):
+        try:
+            return await operation()
+        except Exception as exc:  # noqa: BLE001 - Retry this group's work only.
+            _log.warning(
+                "memory_dreaming_step_retry",
+                bot_id=bot_id,
+                group_id=group_id,
+                step=step,
+                attempt=attempt,
+                error_type=type(exc).__name__,
+            )
+            await asyncio.sleep(delay)
+    return await operation()
 
 
 def _parse_json_object(content: str) -> dict[str, Any]:
@@ -1527,12 +2076,13 @@ def _extracted_facts(
     messages: Sequence[NormalizedMessage],
     working: Sequence[MemoryScratchpadItem],
     raw: object,
+    max_items: int,
 ) -> list[MemoryScratchpadItem]:
     message_ids = {mid for msg in messages for mid in (msg.msg_id, msg.last_msg_id)}
     users = {msg.sender_qq for msg in messages if not (msg.is_bot or msg.is_peer_bot)}
     prior = {item.source_node_id: item for item in working if item.source_node_id is not None}
     results = []
-    for row in _rows(raw, 12):
+    for row in _rows(raw, max_items):
         text = _bounded_text(row.get("summary_text"), 400)
         source_ids = [
             mid for mid in _strings(row.get("source_msg_ids"), 30, 64) if mid in message_ids
@@ -1558,9 +2108,27 @@ def _extracted_facts(
     return results
 
 
-_PREFERENCE = re.compile(
-    r"^(?:我(?:一直|平时|很)?(?:喜欢|爱好|偏好)|i (?:really )?(?:like|prefer|enjoy) )\s*"
-    r"([^。，、；;！!？?\n]{1,28})(?:[。，、；;！!？?\n]|$)",
+_SELF_PREFERENCE = re.compile(
+    r"(?:(?:我(?:本人|自己|个人)?|(?<![他她你])(?:本人|自己))"
+    r"(?:一直|从小|平常|平时|周末|通常|每天|经常|现在|最近|其实|真的|特别|比较|非常|挺|超|蛮|有点|还|也|总|最|很|更|就)*"
+    r"(?:喜欢|爱|偏爱|偏好|习惯|常喝|常玩|常看|迷上|(?:是|算是)(?:个|一名)?[^，。！？；]{0,16}(?:死忠|控|党)))"
+    r"|\bi(?:['’]m|\s+am)?(?:\s+(?:really|especially|usually|often|always|personally|quite))*"
+    r"\s+(?:prefer|like|love|enjoy|into)\b"
+    r"|\bmy\s+(?:personal\s+)?(?:favou?rite|preference|habit)\b",
+    re.IGNORECASE,
+)
+_CONTINUATION_PREFERENCE = re.compile(
+    r"^(?:尤其|特别|更|最|还|也|比如|例如)(?:比较|非常|挺|超|很|最|更)?(?:喜欢|爱|偏爱|偏好|常喝|常玩|常看)",
+    re.IGNORECASE,
+)
+_THIRD_PARTY_SUBJECT = re.compile(
+    r"(?:^|[，,；;\s])(?:[他她它]|别人|朋友|同事|群友|对方|\b(?:he|she|they)\b)",
+    re.IGNORECASE,
+)
+_PREFERENCE_SENTENCE = re.compile(r"[。！？?\n]")
+_PREFERENCE_CLAUSE = re.compile(r"[，,;；]")
+_REPORTED_PREFERENCE = re.compile(
+    r"听说|转述|[他她]说|\b(?:he|she|they|someone|my friend)\s+(?:said|says|likes?|loves?|enjoys?|prefers?)\b",
     re.IGNORECASE,
 )
 _PRIVATE_PREFERENCE = re.compile(
@@ -1574,14 +2142,44 @@ def _is_personal_preference(
     preference: str,
     evidence: Sequence[NormalizedMessage],
 ) -> bool:
-    if not re.fullmatch(r"[\w\- ]{1,28}", preference) or _PRIVATE_PREFERENCE.search(preference):
+    preference = preference.strip().casefold()
+    if not re.fullmatch(r"[\w\-、，, ]{1,28}", preference) or _PRIVATE_PREFERENCE.search(
+        preference
+    ):
         return False
-    return any(
-        (match := _PREFERENCE.match(msg.content.strip())) is not None
-        and match[1].strip().casefold() == preference.casefold()
-        for msg in evidence
-        if msg.sender_qq == owner and not (msg.is_bot or msg.is_peer_bot)
-    )
+    tokens = [
+        tok.strip() for tok in re.split(r"[、，,\s]+", preference) if len(tok.strip()) >= 2
+    ] or [preference]
+    for msg in evidence:
+        if msg.sender_qq != owner or msg.is_bot or msg.is_peer_bot:
+            continue
+        for sentence in _PREFERENCE_SENTENCE.split(msg.content):
+            if _REPORTED_PREFERENCE.search(sentence) is not None:
+                continue
+            owned_clauses: list[str] = []
+            in_self = False
+            for raw_clause in _PREFERENCE_CLAUSE.split(sentence):
+                clause = raw_clause.strip()
+                if not clause:
+                    continue
+                if _SELF_PREFERENCE.search(clause) is not None and (
+                    _PRIVATE_PREFERENCE.search(clause) is None
+                ):
+                    in_self = True
+                    owned_clauses.append(clause)
+                elif (
+                    in_self
+                    and _THIRD_PARTY_SUBJECT.search(clause) is None
+                    and _PRIVATE_PREFERENCE.search(clause) is None
+                    and _CONTINUATION_PREFERENCE.search(clause) is not None
+                ):
+                    owned_clauses.append(clause)
+                else:
+                    in_self = False
+            combined = "，".join(owned_clauses).casefold()
+            if owned_clauses and all(tok in combined for tok in tokens):
+                return True
+    return False
 
 
 async def _run_job(name: str, operation: Awaitable[None], key: _GroupKey) -> None:

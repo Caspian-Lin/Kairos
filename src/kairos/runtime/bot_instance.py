@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
+from html import escape
 from pathlib import Path
 from random import uniform
 from time import monotonic
@@ -25,10 +26,9 @@ from kairos.harness.gate import ModelGate
 from kairos.harness.normalizer import build_roster, clean_nickname
 from kairos.harness.postprocess import (
     SILENT_ACTION,
+    PostProcessResult,
     process_llm_output,
     split_reply_bubbles,
-    split_reply_target,
-    strip_chat_prefixes,
 )
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError
 from kairos.memory.async_worker import AsyncMemoryWorker
@@ -93,16 +93,13 @@ _log = structlog.get_logger(__name__)
 _MEDIA_ACTION = re.compile(r"<\|act:(image|sticker):([^|\r\n]*)\|>")
 _DEEP_RECALL = ToolDefinition(
     name="deep_recall_memory",
-    description="检索群友明确追问的旧事或长期记忆",
+    description="检索回答所需的旧事或长期记忆",
     parameters={
         "type": "object",
         "properties": {"query": {"type": "string"}},
         "required": ["query"],
         "additionalProperties": False,
     },
-)
-_DEEP_REQUEST = re.compile(
-    r"深挖|深度回忆|查一下.*旧事|还记得|记不记得|之前.*(商量|约定|说过)|上次.*(说|聊|约)"
 )
 
 
@@ -115,10 +112,10 @@ def _online_greeting(hour: int, schedule: ScheduleConfig) -> str:
     return greetings.evening
 
 
-def _missing_reply(content: str, *, strict: bool) -> bool:
-    text = content.strip()
-    _, text = split_reply_target(text if strict else strip_chat_prefixes(text))
-    return text in {"", SILENT_ACTION} or text.startswith("<|act:react:")
+def _missing_reply(output: PostProcessResult) -> bool:
+    return output.action.action not in {ActionType.THINK, ActionType.NOTE} and (
+        not output.content or output.content.startswith("<|act:react:")
+    )
 
 
 def _group_error_detail(error: Exception) -> str:
@@ -644,7 +641,7 @@ class BotRuntime:
         group_id = session.group_id if session else group_id
         decision = self._gate_decisions.get(group_id) if group_id is not None else None
         latest_user = next((message for message in reversed(history) if not message.is_bot), None)
-        tools = self._tools_for(latest_user)
+        tools = self._configured_tools()
         memory = self._working_memory(session, history) if session else WarmMemory()
         snapshot = self._prepare_context(group_id, history, memory, tools)
         return {
@@ -1214,15 +1211,13 @@ class BotRuntime:
             else []
         )
         tools = [tool for tool in tools if tool.name != _DEEP_RECALL.name]
-        if profile.memory.enabled and self._memory_worker is not None:
+        if (
+            profile.memory.enabled
+            and profile.memory.deep_recall_mode == "tool"
+            and self._memory_worker is not None
+        ):
             tools.append(_DEEP_RECALL)
         return sorted(tools, key=lambda tool: tool.name)
-
-    def _tools_for(self, trigger: NormalizedMessage | None) -> list[ToolDefinition]:
-        tools = self._configured_tools()
-        if trigger is not None and _DEEP_REQUEST.search(trigger.content):
-            return tools
-        return [tool for tool in tools if tool.name != _DEEP_RECALL.name]
 
     def _prepare_context(
         self,
@@ -1313,13 +1308,26 @@ class BotRuntime:
             history.insert(0, trigger)
         trigger_seq = session.seq
         trace.start("hot_memory_and_tools")
+        worker = self._memory_worker
+        on_demand_recalled = False
+        if (
+            profile.memory.enabled
+            and profile.memory.on_demand_recall_enabled
+            and worker is not None
+        ):
+            await worker.recall_on_demand(profile, group_id, trigger, history)
+            on_demand_recalled = True
+            if self._context_superseded(session, generation):
+                trace.end("skipped", on_demand_recalled=True, reason="context_reset")
+                return "CONTEXT_RESET"
         memory = self._working_memory(session, history)
-        tools = self._tools_for(trigger)
+        tools = self._configured_tools()
         trace.end(
             attached_tools=[tool.name for tool in tools],
             enabled_tools=list(profile.enabled_tools),
             warm=True,
             memory_enabled=profile.memory.enabled,
+            on_demand_recalled=on_demand_recalled,
             compaction_enabled=profile.compaction.enabled,
             summaries_count=len(memory.summaries),
             impressions_count=len(memory.impressions),
@@ -1385,6 +1393,7 @@ class BotRuntime:
             trace.end("skipped", skip_reason=reason)
 
         trace.start("L2_context_build")
+        deep_recall_note: str | None = None
 
         def build_context(
             *,
@@ -1401,6 +1410,9 @@ class BotRuntime:
                 enable_react=not forced_reply and session.m2_enabled,
                 tool_facts=tool_facts,
                 forced_reply_retry=forced_reply_retry,
+                allow_recall_action=worker is not None,
+                deep_recall_note=deep_recall_note,
+                now=context_time,
             )
 
         def inspect_request(
@@ -1449,25 +1461,82 @@ class BotRuntime:
             ),
             lambda: not self._context_superseded(session, generation),
         )
-        strict = profile.prompt_style == "strict"
-        retried = bool(
-            forced_reply
-            and _missing_reply(result.content, strict=strict)
-            and not self._context_superseded(session, generation)
+        process_output = partial(
+            process_llm_output,
+            recent_bot_replies=[]
+            if forced_reply
+            else [
+                message.content
+                for message in history
+                if message.is_bot and message.event_kind == "message"
+            ],
+            similarity_threshold=profile.reply_similarity_threshold,
+            max_bubbles=profile.reply_max_bubbles,
+            note_max_chars=profile.memory.note_max_chars,
+            think_max_chars=profile.memory.associative_hint_max_chars,
+            enable_react=not forced_reply and session.m2_enabled,
+            strict=profile.prompt_style == "strict",
+            split_lines=True,
         )
-        if retried:
-            chat_messages = build_context(forced_reply_retry=True, include_tools=False)
-            if inspected := inspect_request(chat_messages, include_tools=False):
-                trace.set_step_detail(
-                    "L2_context_build",
-                    turns=len(chat_messages),
-                    estimated_usage=inspected["total_tokens"],
-                    tool_usage=inspected["tool_tokens"],
-                )
+        processed = process_output(result.content)
+        recall_detail: dict[str, Any] = {}
+        if (
+            profile.memory.enabled
+            and profile.memory.deep_recall_mode == "action"
+            and worker is not None
+            and (recall_query := processed.recall_query)
+            and not self._context_superseded(session, generation)
+        ):
+            timing = start_operation("tool", "deep_recall_action")
+            hits, error = await self._search_deep_memory(worker, group_id, recall_query, history)
+            if timing:
+                timing.finish("error" if error else "ok", hits=len(hits), error_type=error)
+            recall_detail = {
+                "deep_recall_action_query": recall_query,
+                "deep_recall_action_hits": len(hits),
+                "deep_recall_action_error": error,
+                "deep_recall_reinvoked": False,
+            }
+            if self._context_superseded(session, generation):
+                trace.end("skipped", reason="context_reset", **recall_detail)
+                return "CONTEXT_RESET"
+            memory = self._working_memory(session, history)
+            snapshot = self._prepare_context(group_id, history, memory, tools, now=context_time)
+            deep_recall_note = (
+                "深度记忆检索失败。" if error else f"已完成深度记忆检索，命中 {len(hits)} 条。"
+            ) + (
+                "请根据当前 <working_memory> 和对话直接回复，缺少的事实请如实说明。"
+                f"禁止再次输出 <|act:recall:...|>。查询：{escape(recall_query, quote=False)}"
+            )
+            chat_messages = build_context(tool_facts=facts)
+            inspected = inspect_request(chat_messages)
             result = await self._llm.chat_completion(
                 profile.chat_model_key, chat_messages, session_id=session.llm_session_id
             )
-        empty_after_retry = forced_reply and _missing_reply(result.content, strict=strict)
+            recall_detail["deep_recall_reinvoked"] = True
+            processed = process_output(result.content)
+        retried = bool(
+            forced_reply
+            and _missing_reply(processed)
+            and not self._context_superseded(session, generation)
+        )
+        if retried:
+            chat_messages = build_context(
+                tool_facts=facts, forced_reply_retry=True, include_tools=False
+            )
+            inspected = inspect_request(chat_messages, include_tools=False)
+            result = await self._llm.chat_completion(
+                profile.chat_model_key, chat_messages, session_id=session.llm_session_id
+            )
+            processed = process_output(result.content)
+        if (retried or recall_detail) and inspected:
+            trace.set_step_detail(
+                "L2_context_build",
+                turns=len(chat_messages),
+                estimated_usage=inspected["total_tokens"],
+                tool_usage=inspected["tool_tokens"],
+            )
+        empty_after_retry = forced_reply and _missing_reply(processed)
         fallback = profile.empty_reply_fallback.strip() if empty_after_retry else ""
         trace.end(
             model=result.model,
@@ -1481,29 +1550,15 @@ class BotRuntime:
             forced_reply_fallback=bool(fallback),
             tool_calls=[call.name for call in result.tool_calls],
             tool_results=[fact.model_dump(mode="json") for fact in facts],
+            **recall_detail,
         )
         if self._context_superseded(session, generation):
             return "CONTEXT_RESET"
         if not self.fsm.allows_ambient_reply(addressed=forced_reply)[0]:
             return "FSM_SLEEPING"
         trace.start("postprocess")
-        processed = process_llm_output(
-            (fallback or SILENT_ACTION) if empty_after_retry else result.content,
-            []
-            if forced_reply
-            else [
-                message.content
-                for message in history
-                if message.is_bot and message.event_kind == "message"
-            ],
-            similarity_threshold=profile.reply_similarity_threshold,
-            max_bubbles=profile.reply_max_bubbles,
-            note_max_chars=profile.memory.note_max_chars,
-            think_max_chars=profile.memory.associative_hint_max_chars,
-            enable_react=not forced_reply and session.m2_enabled,
-            strict=strict,
-            split_lines=True,
-        )
+        if empty_after_retry:
+            processed = process_output(fallback or SILENT_ACTION)
         reply_text, media = await self._resolve_media(processed.content)
         if self._context_superseded(session, generation):
             trace.end("skipped", reason="context_reset")
@@ -1536,6 +1591,8 @@ class BotRuntime:
                 group_id, history, processed.think_hint, processed.note_text
             )
             return "THINK" if action_type is ActionType.THINK else "NOTE"
+        if action_type is ActionType.RECALL:
+            return "RECALL_IGNORED"
         if action_type is ActionType.REACT:
             trace.start("dispatch")
             action = await self._react(
@@ -1851,16 +1908,27 @@ class BotRuntime:
         query = call.arguments.get("query")
         if worker is None or not isinstance(query, str) or not query.strip():
             return ToolExecutionResult(tool_name=call.name, ok=False, error_type="invalid_query")
-        try:
-            async with asyncio.timeout(self.profile.memory.associative_timeout_seconds):
-                hits = await worker.recall_deep(self.profile, session.group_id, query, history)
-        except Exception as exc:  # noqa: BLE001 - Unavailable recall must not break chat.
-            return ToolExecutionResult(tool_name=call.name, ok=False, error_type=type(exc).__name__)
+        hits, error = await self._search_deep_memory(worker, session.group_id, query, history)
+        if error is not None:
+            return ToolExecutionResult(tool_name=call.name, ok=False, error_type=error)
         return ToolExecutionResult(
             tool_name=call.name,
             ok=True,
             fact_summary="；".join(item.summary_text for item in hits) or "未找到相关记忆",
         )
+
+    async def _search_deep_memory(
+        self,
+        worker: AsyncMemoryWorker,
+        group_id: int,
+        query: str,
+        history: Sequence[NormalizedMessage],
+    ) -> tuple[list[MemoryScratchpadItem], str | None]:
+        try:
+            async with asyncio.timeout(self.profile.memory.associative_timeout_seconds):
+                return await worker.recall_deep(self.profile, group_id, query, history), None
+        except Exception as exc:  # noqa: BLE001 - Unavailable recall must not break chat.
+            return [], type(exc).__name__
 
     async def _resolve_media(self, text: str) -> tuple[str, _Media | None]:
         matches = list(_MEDIA_ACTION.finditer(text))

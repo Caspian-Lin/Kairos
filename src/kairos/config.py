@@ -276,20 +276,60 @@ type ClockHour = Annotated[int, Field(ge=0, le=23)]
 type NonNegativeMinutes = Annotated[int, Field(ge=0)]
 
 
-class MemoryConfig(_ConfigModel):
+class EmbeddingConfig(_ConfigModel):
     enabled: bool = False
-    warm_trigger_messages: int = Field(gt=0)
+    provider: Literal["openai_compatible", "zhipu"] = "openai_compatible"
+    base_url: str = "https://open.bigmodel.cn/api/paas/v4/embeddings"
+    api_key: str = Field(default="", repr=False)
+    model: str = "embedding-3"
+    dimensions: int | None = Field(default=512, gt=0)
+    min_similarity: float = Field(default=0.56, ge=0.0, le=1.0)
+    timeout_seconds: float = Field(default=5.0, gt=0)
+    max_retries: int = Field(default=1, ge=0)
+    batch_size: int = Field(default=16, gt=0, le=64)
+
+    @field_validator("base_url")
+    @classmethod
+    def validate_base_url(cls, value: str) -> str:
+        value = value.strip()
+        if value:
+            _validate_activity_url(value)
+            if "?" in value or "#" in value:
+                raise ValueError("base_url must omit query and fragment")
+            try:
+                if not any(char.isspace() for char in value) and urlsplit(value).port != 0:
+                    return value
+            except ValueError:
+                pass
+            raise ValueError("base_url must be an absolute HTTP(S) URL with a valid port")
+        return value
+
+
+class M2Config(_ConfigModel):
+    """Recall limits and traversal budgets. Zero recall counts omit that source."""
+
+    warm_trigger_messages: int = Field(default=0, ge=0)
     max_notes_recalled: int = Field(ge=0)
     max_impressions_recalled: int = Field(ge=0)
+    normal_budget: float = Field(gt=0)
+    deep_budget: float = Field(gt=0)
+    on_demand_recall_enabled: bool = True
+    on_demand_timeout_seconds: float = Field(default=2.0, gt=0)
+    deep_recall_mode: Literal["action", "tool", "off"] = "action"
+    embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
+
+
+class MemoryConfig(M2Config):
+    enabled: bool = False
     note_extract_interval_messages: int = Field(gt=0)
+    idle_extract_seconds: float = Field(default=1800.0, ge=0)
+    idle_extract_min_messages: int = Field(default=6, gt=0)
     m1_max_items: int = Field(gt=0)
     m1_max_notes: int = Field(ge=0)
     note_max_chars: int = Field(gt=0)
     snapshot_enabled: bool = False
     m1_note_ttl_hours: float = Field(gt=0)
     memory_snapshot_max_tokens: int = Field(gt=0)
-    normal_budget: float = Field(gt=0)
-    deep_budget: float = Field(gt=0)
     associative_auto_enabled: bool = False
     associative_cooldown_seconds: float = Field(gt=0)
     attribution_poll_seconds: float = Field(gt=0)
@@ -542,6 +582,8 @@ class L4aConfig(CompactionConfig):
     model: str = ""
     system_rules: str = ""
     note_extract_interval_messages: int = Field(gt=0)
+    idle_extract_seconds: float = Field(default=1800.0, ge=0)
+    idle_extract_min_messages: int = Field(default=6, gt=0)
 
 
 class L4bConfig(_ConfigModel):
@@ -582,22 +624,12 @@ class M1Config(_ConfigModel):
     """Working memory capacities. A zero note count disables note storage."""
 
     enabled: bool = False
-    max_items: int = Field(gt=0)
+    max_items: int | None = Field(default=None, gt=0)
     max_notes: int = Field(ge=0)
     note_max_chars: int = Field(gt=0)
     note_ttl_hours: float = Field(gt=0)
     snapshot_max_tokens: int = Field(gt=0)
     snapshot_enabled: bool = False
-
-
-class M2Config(_ConfigModel):
-    """Recall limits and traversal budgets. Zero recall counts omit that source."""
-
-    warm_trigger_messages: int = Field(gt=0)
-    max_notes_recalled: int = Field(ge=0)
-    max_impressions_recalled: int = Field(ge=0)
-    normal_budget: float = Field(gt=0)
-    deep_budget: float = Field(gt=0)
 
 
 class ActivityStageConfig(ActivityConfig):
@@ -627,9 +659,15 @@ class BotPresetConfig(_ConfigModel):
     activity: ActivityStageConfig
     image_gen: ImageGenConfig
 
+    @property
+    def m1_max_items(self) -> int:
+        if self.m1.max_items is None:
+            return 2 * self.m0.ring_buffer_size
+        return self.m1.max_items
+
     @model_validator(mode="after")
     def validate_memory_bounds(self) -> Self:
-        if self.m1.max_notes > self.m1.max_items:
+        if self.m1.max_notes > self.m1_max_items:
             raise ValueError("m1.max_notes must be less than or equal to m1.max_items")
         if self.m2.normal_budget > self.m2.deep_budget:
             raise ValueError("m2.normal_budget must be less than or equal to m2.deep_budget")
@@ -894,20 +932,20 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         attribution_model_key=l4b.model or None,
         association_model_key=l4c.model or None,
         dreaming_model_key=l4d.model or None,
-        compaction=CompactionConfig(
-            **l4a.model_dump(exclude={"model", "note_extract_interval_messages", "system_rules"})
-        ),
+        compaction=CompactionConfig(**l4a.model_dump(include=set(CompactionConfig.model_fields))),
         ring_buffer_size=behavior.m0.ring_buffer_size,
         memory=MemoryConfig(
             **m2.model_dump(),
             enabled=m1.enabled,
-            m1_max_items=m1.max_items,
+            m1_max_items=behavior.m1_max_items,
             m1_max_notes=m1.max_notes,
             note_max_chars=m1.note_max_chars,
             m1_note_ttl_hours=m1.note_ttl_hours,
             memory_snapshot_max_tokens=m1.snapshot_max_tokens,
             snapshot_enabled=m1.snapshot_enabled,
             note_extract_interval_messages=l4a.note_extract_interval_messages,
+            idle_extract_seconds=l4a.idle_extract_seconds,
+            idle_extract_min_messages=l4a.idle_extract_min_messages,
             attribution_poll_seconds=l4b.poll_seconds,
             associative_auto_enabled=l4c.auto_enabled,
             associative_cooldown_seconds=l4c.cooldown_seconds,

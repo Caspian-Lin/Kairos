@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
@@ -203,7 +203,7 @@ _SCRATCHPAD_READ = f"""
 """
 
 _SOURCE_SCOPE = f"""
-    SELECT scope_type, owner_user_qq, status FROM memory_tree_nodes AS n
+    SELECT scope_type, owner_user_qq, status, node_type FROM memory_tree_nodes AS n
     WHERE bot_id = $1 AND id = $3 AND (
         (scope_type = 'group' AND scope_group_id = $2) OR
         (scope_type = 'user' AND ({_USER_PRESENT}))
@@ -281,6 +281,66 @@ _TREE_EDGE_UPSERT = """
     RETURNING child_id
 """
 
+_TREE_CANDIDATES = """
+    WITH RECURSIVE eligible AS NOT MATERIALIZED (
+        SELECT * FROM memory_tree_nodes
+        WHERE bot_id = $1 AND scope_type = $2 AND (scope_group_id = $3 OR owner_user_qq = $3)
+          AND status <> 'superseded' AND ($7::boolean OR status <> 'folded_archive')
+    ), small_tree AS (
+        SELECT count(*) <= $9::integer AS fits FROM (
+            SELECT id FROM eligible WHERE node_type = 'leaf' LIMIT ($9::bigint + 1)
+        ) AS leaves
+    ), matching_topics AS (
+        SELECT id FROM eligible WHERE node_type = 'topic'
+          AND (cue_terms && $4::text[] OR title ILIKE ANY($5::text[]))
+    ), matching_summaries AS (
+        SELECT id FROM eligible
+        WHERE node_type = 'topic' AND status = 'active' AND summary_text <> ''
+          AND (id IN (SELECT id FROM matching_topics) OR summary_text ILIKE ANY($5)
+               OR summary_text % ANY($4) OR summary_text %> ANY($4))
+    ), embedding_leaves AS (
+        SELECT id FROM eligible
+        WHERE $8::boolean AND NOT (SELECT fits FROM small_tree) AND node_type = 'leaf'
+          AND embedding_json IS NOT NULL AND embedding_json <> '[]'::jsonb
+        ORDER BY utility_score DESC, updated_at DESC, id DESC LIMIT $9
+    ), seeds AS (
+        SELECT id FROM eligible WHERE node_type = 'root' OR (SELECT fits FROM small_tree)
+        UNION
+        SELECT id FROM eligible
+        WHERE NOT (SELECT fits FROM small_tree) AND node_type = 'leaf'
+          AND (cue_terms && $4 OR entity_qqs && $6::bigint[] OR title ILIKE ANY($5)
+               OR summary_text ILIKE ANY($5) OR summary_text % ANY($4)
+               OR summary_text %> ANY($4))
+        UNION
+        SELECT child.id FROM matching_topics AS topic
+        JOIN memory_tree_edges AS edge ON edge.bot_id = $1 AND edge.parent_id = topic.id
+          AND edge.edge_kind = 'hierarchy'
+        JOIN eligible AS child ON child.id = edge.child_id AND child.node_type = 'leaf'
+        WHERE NOT (SELECT fits FROM small_tree)
+        UNION
+        SELECT id FROM embedding_leaves
+        UNION
+        SELECT id FROM matching_summaries
+        UNION
+        (SELECT id FROM eligible
+         WHERE $8::boolean AND NOT (SELECT fits FROM small_tree)
+           AND node_type = 'topic' AND status = 'active' AND summary_text <> ''
+           AND embedding_json IS NOT NULL AND embedding_json <> '[]'::jsonb
+         ORDER BY utility_score DESC, updated_at DESC, id DESC LIMIT $9)
+    ), candidates AS (
+        SELECT id FROM seeds
+        UNION
+        SELECT parent.id FROM candidates AS child
+        JOIN memory_tree_edges AS edge ON edge.bot_id = $1 AND edge.child_id = child.id
+        JOIN eligible AS parent ON parent.id = edge.parent_id AND parent.node_type <> 'leaf'
+    )
+    SELECT node.* FROM candidates JOIN eligible AS node USING (id) ORDER BY node.id
+"""
+
+MAX_ACTIVE_LEAVES_PER_TOPIC = 15
+COMPACT_BATCH_MIN = 4
+MIN_RETAINED_LEAVES_PER_TOPIC = 10
+
 
 @dataclass(frozen=True, slots=True)
 class MemoryPromotion:
@@ -289,6 +349,21 @@ class MemoryPromotion:
     node: MemoryTreeNode
     topic: str
     related_node_id: int | None = None
+    supersedes_node_id: int | None = None
+    topic_summary: str = ""
+    topic_embedding: list[float] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class TopicCompaction:
+    group_id: int
+    topic_id: int
+    leaves: Sequence[MemoryTreeNode]
+    summary_text: str
+    cue_terms: Sequence[str] = ()
+    embedding: list[float] | None = None
+    topic_summary: str = ""
+    topic_embedding: list[float] | None = None
 
 
 _INSERT_INSPIRATION = """
@@ -889,10 +964,22 @@ class PgStore:
             WHERE bot_id = $1 AND consolidated_at IS NULL
               AND (expires_at IS NULL OR expires_at > statement_timestamp())
               AND (cardinality($2::bigint[]) = 0 OR scope_group_id = ANY($2::bigint[]))
+            UNION
+            SELECT n.scope_group_id AS group_id
+            FROM memory_tree_nodes AS n
+            JOIN memory_tree_edges AS e ON e.bot_id = n.bot_id AND e.child_id = n.id
+                AND e.edge_kind = 'hierarchy'
+            JOIN memory_tree_nodes AS topic ON topic.id = e.parent_id
+                AND topic.node_type = 'topic' AND topic.status = 'active'
+            WHERE n.bot_id = $1 AND n.scope_type = 'group'
+              AND n.node_type = 'leaf' AND n.status = 'active'
+              AND (cardinality($2::bigint[]) = 0 OR n.scope_group_id = ANY($2::bigint[]))
+            GROUP BY n.scope_group_id, e.parent_id HAVING count(*) > $3
             ORDER BY group_id
             """,
             bot_id,
             list(allowed_groups),
+            MAX_ACTIVE_LEAVES_PER_TOPIC,
         )
         return [row["group_id"] for row in rows]
 
@@ -917,6 +1004,66 @@ class PgStore:
                 bot_id,
                 scope_type,
                 scope_id,
+            )
+            ids = [row["id"] for row in rows]
+            edges = (
+                await conn.fetch(
+                    "SELECT * FROM memory_tree_edges WHERE bot_id = $1 AND parent_id = ANY($2::bigint[]) "
+                    "AND child_id = ANY($2::bigint[]) ORDER BY parent_id, child_id, edge_kind",
+                    bot_id,
+                    ids,
+                )
+                if ids
+                else []
+            )
+        return (
+            [_tree_row(row) for row in rows],
+            [MemoryTreeEdge.model_validate(dict(row)) for row in edges],
+        )
+
+    async def load_user_memory_roots(
+        self, bot_id: str, user_qqs: Sequence[int]
+    ) -> list[MemoryTreeNode]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = 'user'
+              AND node_type = 'root' AND status = 'active' AND summary_text <> ''
+              AND owner_user_qq = ANY($2::bigint[])
+            """,
+            bot_id,
+            list(user_qqs),
+        )
+        return [_tree_row(row) for row in rows]
+
+    async def load_memory_tree_candidates(
+        self,
+        bot_id: str,
+        scope_type: MemoryScope,
+        scope_id: int,
+        *,
+        terms: Sequence[str] = (),
+        entity_qqs: Sequence[int] = (),
+        deep_recall: bool = False,
+        has_embedding_query: bool = False,
+        max_leaves: int = 128,
+    ) -> tuple[list[MemoryTreeNode], list[MemoryTreeEdge]]:
+        """Load recall candidates and all traversable paths to those candidates."""
+        terms = list(dict.fromkeys(term.strip() for term in terms if term.strip()))
+        async with (
+            self._connected_pool().acquire() as conn,
+            conn.transaction(readonly=True, isolation="repeatable_read"),
+        ):
+            rows = await conn.fetch(
+                _TREE_CANDIDATES,
+                bot_id,
+                scope_type,
+                scope_id,
+                terms,
+                [_search_pattern(term) for term in terms],
+                list(entity_qqs),
+                deep_recall,
+                has_embedding_query,
+                max(0, max_leaves),
             )
             ids = [row["id"] for row in rows]
             edges = (
@@ -1031,7 +1178,9 @@ class PgStore:
                 )
                 if permitted is None:
                     raise ValueError("Attribution source is outside this group's memory scope")
-                if permitted["status"] == "superseded":
+                # Attribution can retire a leaf. Topic summaries share IDs with
+                # the hierarchy nodes that keep those leaves reachable.
+                if permitted["status"] == "superseded" or permitted["node_type"] != "leaf":
                     continue
                 await conn.execute(
                     """
@@ -1217,6 +1366,10 @@ class PgStore:
         self,
         record: DreamingAuditRecord,
         promotions: Sequence[MemoryPromotion],
+        *,
+        dropped_scratchpad_ids: Sequence[tuple[int, int]] = (),
+        topic_compactions: Sequence[TopicCompaction] = (),
+        user_root_impressions: Mapping[int, str] | None = None,
     ) -> DreamingAuditRecord | None:
         """Commit a day's mutations and audit once, after the slow model call has completed."""
         async with self._connected_pool().acquire() as conn, conn.transaction():
@@ -1226,10 +1379,37 @@ class PgStore:
                 return None
             changes = list(record.changes)
             changes.extend(await _age_memory_tree(conn, record))
+            skipped_users = set()
             for promotion in promotions:
                 change = await _promote_memory(conn, record, promotion)
                 if change is not None:
                     changes.append(change)
+                elif promotion.node.scope_type == "user":
+                    skipped_users.add(promotion.node.owner_user_qq)
+            promoted_items = {
+                (promotion.origin_group_id, promotion.item_id) for promotion in promotions
+            }
+            for group_id, item_id in dict.fromkeys(dropped_scratchpad_ids):
+                if (group_id, item_id) in promoted_items:
+                    continue
+                if await _drop_low_salience(conn, record, group_id, item_id):
+                    changes.append(
+                        {
+                            "action": "drop_low_salience",
+                            "scratchpad_id": item_id,
+                            "group_id": group_id,
+                        }
+                    )
+            for compaction in topic_compactions:
+                change = await _compact_topic(conn, record, compaction)
+                if change is not None:
+                    changes.append(change)
+            for qq, text in (user_root_impressions or {}).items():
+                text = text.strip()[:180]
+                if qq not in skipped_users and text:
+                    change = await _update_user_root_impression(conn, record, qq, text)
+                    if change is not None:
+                        changes.append(change)
             await conn.execute(
                 "UPDATE memory_dreaming_logs SET changes = $2::jsonb WHERE id = $1",
                 log_id,
@@ -1688,6 +1868,7 @@ async def _promote_memory(
                 "cue_terms": [],
                 "source_msg_ids": [],
                 "entity_qqs": [],
+                "embedding_json": None,
             }
         ),
     )
@@ -1711,38 +1892,51 @@ async def _promote_memory(
                     "node_type": "topic",
                     "title": promotion.topic,
                     "summary_text": "",
-                    "cue_terms": [],
+                    "cue_terms": list(dict.fromkeys(node.cue_terms))[:32],
                     "source_msg_ids": [],
                     "entity_qqs": [],
+                    "embedding_json": None,
                 }
             ),
         )
     )
+    correction_id = source["source_node_id"] if source["corrected"] else None
+    supersedes_id = correction_id or promotion.supersedes_node_id
+    related_id = supersedes_id or promotion.related_node_id
     related = await conn.fetchrow(
         """
         SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = $2
           AND (scope_group_id = $3 OR owner_user_qq = $3) AND node_type = 'leaf'
-          AND (id = $4 OR (summary_text = $5 AND status <> 'superseded'))
+          AND ((status <> 'superseded' AND (id = $4 OR summary_text = $5))
+               OR (id = $6 AND superseded_by IS NULL))
         ORDER BY (id = $4) DESC NULLS LAST, id LIMIT 1
         """,
         bot_id,
         node.scope_type,
         _node_scope_id(node),
-        promotion.related_node_id,
+        related_id,
         node.summary_text,
+        correction_id,
     )
-    intended_correction = bool(
-        source["corrected"] and related is not None and related["id"] == source["source_node_id"]
-    )
-    if related is None or intended_correction:
+    replaced_id = supersedes_id if related is not None and related["id"] == supersedes_id else None
+    if replaced_id is not None:
+        leaf = await _save_memory_node(conn, node.model_copy(update={"id": None}))
+    elif related is None:
         leaf = await _save_memory_node(conn, node)
     else:
+        previous = _tree_row(related)
         leaf = await _save_memory_node(
             conn,
-            _tree_row(related).model_copy(
+            previous.model_copy(
                 update={
                     "summary_text": node.summary_text,
-                    "cue_terms": list(dict.fromkeys([*related["cue_terms"], *node.cue_terms]))[:24],
+                    "cue_terms": list(dict.fromkeys([*node.cue_terms, *previous.cue_terms]))[:24],
+                    "embedding_json": (
+                        previous.embedding_json
+                        if node.embedding_json is None
+                        and node.summary_text == previous.summary_text
+                        else node.embedding_json
+                    ),
                     "source_msg_ids": list(
                         dict.fromkeys([*related["source_msg_ids"], *node.source_msg_ids])
                     )[-40:],
@@ -1751,6 +1945,7 @@ async def _promote_memory(
             ),
         )
     assert root.id is not None and topic.id is not None and leaf.id is not None
+    await _update_topic(conn, topic, leaf, promotion.topic_summary, promotion.topic_embedding, now)
     for parent_id, child_id in [(root.id, topic.id), (topic.id, leaf.id)]:
         await conn.execute(
             "INSERT INTO memory_tree_edges (bot_id,parent_id,child_id) VALUES ($1,$2,$3) "
@@ -1759,19 +1954,19 @@ async def _promote_memory(
             parent_id,
             child_id,
         )
-    if intended_correction:
+    if replaced_id is not None:
         await conn.execute(
             "UPDATE memory_tree_nodes SET status = 'superseded', superseded_by = $3, updated_at = $4 "
             "WHERE bot_id = $1 AND id = $2",
             bot_id,
-            related["id"],
+            replaced_id,
             leaf.id,
             now,
         )
         await conn.execute(
             "UPDATE memory_tree_edges SET edge_cost = 20, updated_at = $3 WHERE bot_id = $1 AND child_id = $2",
             bot_id,
-            related["id"],
+            replaced_id,
             now,
         )
     await conn.execute(
@@ -1783,8 +1978,216 @@ async def _promote_memory(
     return {
         **change,
         "node_id": leaf.id,
-        "superseded_node_id": related["id"] if intended_correction else None,
+        "superseded_node_id": replaced_id,
     }
+
+
+async def _drop_low_salience(
+    conn: asyncpg.Connection, record: DreamingAuditRecord, group_id: int, item_id: int
+) -> bool:
+    await _lock_memory(conn, record.bot_id, "scratchpad", group_id)
+    where = """
+        WHERE bot_id = $1 AND scope_group_id = $2 AND id = $3 AND consolidated_at IS NULL
+          AND (expires_at IS NULL OR expires_at > $4)
+          AND NOT corrected AND origin IN ('l4a_fact', 'l2_note')
+    """
+    statement = (
+        "UPDATE memory_scratchpad SET consolidated_at = $4 " + where + " RETURNING id"
+        if record.mode == "active"
+        else "SELECT id FROM memory_scratchpad " + where
+    )
+    return (
+        await conn.fetchval(statement, record.bot_id, group_id, item_id, record.created_at)
+        is not None
+    )
+
+
+async def _update_topic(
+    conn: asyncpg.Connection,
+    topic: MemoryTreeNode,
+    leaf: MemoryTreeNode,
+    summary: str,
+    embedding: list[float] | None,
+    now: datetime,
+) -> None:
+    cues = list(dict.fromkeys([*leaf.cue_terms, *topic.cue_terms]))[:32]
+    updates: dict[str, Any] = {}
+    if cues != topic.cue_terms:
+        updates["cue_terms"] = cues
+    if summary.strip():
+        updates["summary_text"] = summary.strip()
+        if embedding is not None:
+            updates["embedding_json"] = embedding
+        elif summary.strip() != topic.summary_text:
+            updates["embedding_json"] = None
+    if updates:
+        await _save_memory_node(conn, topic.model_copy(update={**updates, "updated_at": now}))
+    if "summary_text" in updates and updates["summary_text"] != topic.summary_text:
+        await conn.execute(
+            "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND source_node_id = $2 AND NOT corrected",
+            topic.bot_id,
+            topic.id,
+        )
+
+
+async def _compact_topic(
+    conn: asyncpg.Connection, record: DreamingAuditRecord, plan: TopicCompaction
+) -> dict[str, Any] | None:
+    bot_id, now = record.bot_id, record.created_at
+    snapshots = {leaf.id: leaf.summary_text for leaf in plan.leaves if leaf.id is not None}
+    if len(snapshots) < COMPACT_BATCH_MIN or not plan.summary_text.strip():
+        return None
+    await _lock_memory(conn, bot_id, "scratchpad", plan.group_id)
+    await _lock_memory(conn, bot_id, "group", plan.group_id)
+    topic = await conn.fetchrow(
+        """
+        SELECT * FROM memory_tree_nodes WHERE bot_id = $1 AND scope_type = 'group'
+          AND scope_group_id = $2 AND id = $3 AND node_type = 'topic' AND status = 'active'
+        """,
+        bot_id,
+        plan.group_id,
+        plan.topic_id,
+    )
+    if topic is None:
+        return None
+    rows = await conn.fetch(
+        """
+        SELECT leaf.*, EXISTS (
+            SELECT 1 FROM memory_tree_edges AS other
+            WHERE other.bot_id = leaf.bot_id AND other.child_id = leaf.id AND other.parent_id <> $3
+        ) AS has_other_parent
+        FROM memory_tree_nodes AS leaf
+        JOIN memory_tree_edges AS edge ON edge.bot_id = leaf.bot_id AND edge.child_id = leaf.id
+            AND edge.parent_id = $3 AND edge.edge_kind = 'hierarchy'
+        WHERE leaf.bot_id = $1 AND leaf.scope_type = 'group' AND leaf.scope_group_id = $2
+          AND leaf.node_type = 'leaf' AND leaf.status = 'active'
+          AND NOT EXISTS (
+              SELECT 1 FROM memory_tree_edges AS shortcut
+              WHERE shortcut.bot_id = leaf.bot_id AND shortcut.child_id = leaf.id
+                AND shortcut.edge_kind = 'shortcut'
+          )
+        ORDER BY leaf.created_at, leaf.id FOR NO KEY UPDATE OF leaf
+        """,
+        bot_id,
+        plan.group_id,
+        plan.topic_id,
+    )
+    leaves = [row for row in rows if row["id"] in snapshots]
+    if (
+        len(rows) <= MAX_ACTIVE_LEAVES_PER_TOPIC
+        or len(rows) - len(snapshots) < MIN_RETAINED_LEAVES_PER_TOPIC
+        or len(leaves) != len(snapshots)
+        or any(
+            row["has_other_parent"] or row["summary_text"] != snapshots[row["id"]] for row in leaves
+        )
+    ):
+        return None
+    leaf_ids = [row["id"] for row in leaves]
+    change = {
+        "action": "compact_topic",
+        "group_id": plan.group_id,
+        "topic_id": plan.topic_id,
+        "compacted_leaf_ids": leaf_ids,
+        "new_leaf_id": None,
+    }
+    if record.mode == "dry_run":
+        return change
+
+    source_ids = list(dict.fromkeys(msg_id for row in leaves for msg_id in row["source_msg_ids"]))
+    newest = await conn.fetch(
+        """
+        SELECT msg_id FROM group_messages
+        WHERE bot_id = $1 AND group_id = $2 AND msg_id = ANY($3::text[])
+        ORDER BY id DESC LIMIT 40
+        """,
+        bot_id,
+        plan.group_id,
+        source_ids,
+    )
+    recent_ids = [row["msg_id"] for row in reversed(newest)]
+    recent = set(recent_ids)
+    provenance = [msg_id for msg_id in source_ids if msg_id not in recent] + recent_ids
+    leaf = await _save_memory_node(
+        conn,
+        MemoryTreeNode(
+            bot_id=bot_id,
+            scope_type="group",
+            scope_group_id=plan.group_id,
+            node_type="leaf",
+            title=f"{topic['title']}历史概要"[:48],
+            summary_text=plan.summary_text.strip(),
+            cue_terms=list(
+                dict.fromkeys(
+                    [*plan.cue_terms, *(cue for row in leaves for cue in row["cue_terms"])]
+                )
+            ),
+            entity_qqs=list(dict.fromkeys(qq for row in leaves for qq in row["entity_qqs"])),
+            source_msg_ids=provenance[-40:],
+            embedding_json=plan.embedding,
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    assert leaf.id is not None
+    await _save_memory_edge(
+        conn,
+        MemoryTreeEdge(bot_id=bot_id, parent_id=plan.topic_id, child_id=leaf.id, updated_at=now),
+    )
+    await conn.execute(
+        "UPDATE memory_tree_nodes SET status = 'superseded', superseded_by = $3, updated_at = $4 "
+        "WHERE bot_id = $1 AND id = ANY($2::bigint[])",
+        bot_id,
+        leaf_ids,
+        leaf.id,
+        now,
+    )
+    await conn.execute(
+        "UPDATE memory_tree_edges SET edge_cost = 20, updated_at = $3 "
+        "WHERE bot_id = $1 AND child_id = ANY($2::bigint[])",
+        bot_id,
+        leaf_ids,
+        now,
+    )
+    await _update_topic(conn, _tree_row(topic), leaf, plan.topic_summary, plan.topic_embedding, now)
+    return {**change, "new_leaf_id": leaf.id}
+
+
+async def _update_user_root_impression(
+    conn: asyncpg.Connection, record: DreamingAuditRecord, qq: int, text: str
+) -> dict[str, Any] | None:
+    change = {"action": "update_user_root_impression", "owner_user_qq": qq, "summary_text": text}
+    if record.mode == "dry_run":
+        return change
+    bot_id, now = record.bot_id, record.created_at
+    await _lock_memory(conn, bot_id, "user", qq)
+    root_id = await conn.fetchval(
+        """
+        UPDATE memory_tree_nodes SET summary_text = $3, updated_at = $4
+        WHERE bot_id = $1 AND scope_type = 'user' AND owner_user_qq = $2
+          AND node_type = 'root' AND status = 'active'
+        RETURNING id
+        """,
+        bot_id,
+        qq,
+        text,
+        now,
+    )
+    if root_id is None:
+        return None
+    await conn.execute(
+        """
+        INSERT INTO user_global_profiles (bot_id, user_qq, global_traits_summary, updated_at)
+        VALUES ($1, $2, $3, $4)
+        ON CONFLICT (bot_id, user_qq) DO UPDATE SET
+            global_traits_summary = EXCLUDED.global_traits_summary,
+            updated_at = GREATEST(user_global_profiles.updated_at, EXCLUDED.updated_at)
+        """,
+        bot_id,
+        qq,
+        text,
+        now,
+    )
+    return {**change, "node_id": root_id}
 
 
 async def _fuse_impressions(
