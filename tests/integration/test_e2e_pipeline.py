@@ -1,7 +1,6 @@
 """Replay groups across OneBot v11 WebSockets and model HTTP APIs."""
 
 import asyncio
-import json
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
@@ -37,6 +36,7 @@ _GEMINI_KEY = "loopback-gemini-key"
 _GEMINI_PATH = "/v1beta/models/gemini-3.5-flash-lite:generateContent"
 _CHAT_MODEL = "lin_xiaoman"
 _GATE_MODEL = "lin_gate"
+_REACTION_MODEL = "lin_reaction"
 _WORKER_MODEL = "lin_worker"
 _WAIT = 4.0
 
@@ -95,6 +95,9 @@ class MemoryStore:
     async def load_user_impressions(
         self, bot_id: str, group_id: int, user_qqs: Sequence[int]
     ) -> list[UserImpression]:
+        if self.release_recall is not None:
+            self.recall_started.set()
+            await self.release_recall.wait()
         return [
             item
             for (bot, group, user), item in self.impressions.items()
@@ -112,9 +115,6 @@ class MemoryStore:
         query_text: str = "",
         limit: int = 5,
     ) -> list[MemoryNote]:
-        if self.release_recall is not None:
-            self.recall_started.set()
-            await self.release_recall.wait()
         return [
             note for note in self.notes if (note.bot_id, note.scope_group_id) == (bot_id, group_id)
         ][:limit]
@@ -282,6 +282,7 @@ def _replay_profiles(
     *,
     gemini: bool,
     debug: bool,
+    gate_rpm_limit: int | None,
     lin_options: dict[str, Any],
 ) -> list[BotProfile]:
     profiles = []
@@ -300,10 +301,15 @@ def _replay_profiles(
         options = lin_options if bot_id == _LIN_BOT_ID else {}
         for key_field, worker_model in (
             ("gate_model_key", _GATE_MODEL),
+            ("reaction_model_key", _REACTION_MODEL),
             ("worker_model_key", _WORKER_MODEL),
         ):
             if key_field in options:
-                models[options[key_field]] = {**model, "model": worker_model}
+                models[options[key_field]] = {
+                    **model,
+                    "model": worker_model,
+                    "rpm_limit": gate_rpm_limit if key_field == "gate_model_key" else None,
+                }
         if gemini and bot_id == _LIN_BOT_ID:
             model.update(
                 provider="google_ai_studio",
@@ -318,12 +324,22 @@ def _replay_profiles(
                     "bot_id": bot_id,
                     "self_id": self_id,
                     "nickname": nickname,
+                    "trigger_names": [nickname],
                     "persona_prompt": f"我是{nickname}。",
                     "llm": models,
                     "allowed_groups": [_GROUP],
                     "trigger_mode": trigger_mode,
                     "debug_groups": [_GROUP] if debug and bot_id == _LIN_BOT_ID else [],
-                    "debounce": {"normal_seconds": normal, "mention_seconds": 0.015},
+                    "coalesce": {
+                        "calm_quiet_seconds": normal,
+                        "calm_max_seconds": max(normal, 0.25),
+                        "active_quiet_seconds": normal,
+                        "active_max_seconds": max(normal, 0.25),
+                        "burst_quiet_seconds": normal,
+                        "burst_max_seconds": max(normal, 0.25),
+                        "fast_quiet_seconds": 0.015,
+                        "fast_max_seconds": 0.05,
+                    },
                     "rate_limit": {"cooldown_seconds": 0, "peer_bot_max_turns": 2},
                     **options,
                 }
@@ -349,6 +365,7 @@ async def make_replay() -> AsyncIterator[Callable[..., Awaitable[Replay]]]:
             status_messages: bool = False,
             gemini: bool = False,
             debug: bool = False,
+            gate_rpm_limit: int | None = None,
             lin_options: dict[str, Any] | None = None,
             store: MemoryStore | None = None,
         ) -> Replay:
@@ -368,6 +385,7 @@ async def make_replay() -> AsyncIterator[Callable[..., Awaitable[Replay]]]:
                 trigger_mode,
                 gemini=gemini,
                 debug=debug,
+                gate_rpm_limit=gate_rpm_limit,
                 lin_options=lin_options or {},
             )
             assert {profile.self_id for profile in profiles} == {_LIN_ID, _CHEN_ID}
@@ -463,9 +481,11 @@ async def test_online_and_group_poke_send_status_messages(
 
 
 @pytest.mark.parametrize("mention", [False, True])
-async def test_name_and_at_share_reply_and_veto_debugging(make_replay, mention: bool) -> None:
+async def test_name_and_at_force_a_reply_after_ambient_filter(make_replay, mention: bool) -> None:
     case = await make_replay(trigger_mode=None, gemini=True, debug=True)
-    case.model.planned.extend([Completion("我在。"), Completion("<|act:silent|>")])
+    case.model.planned.extend(
+        [Completion("我在。"), Completion("<|act:silent|>"), Completion("听见啦。")]
+    )
     await case.lin.group_message(61, _text("大家猜猜几点了"))
     await case.lin.expect_no_send()
     assert case.model.received == []
@@ -480,17 +500,15 @@ async def test_name_and_at_share_reply_and_veto_debugging(make_replay, mention: 
     await case.lin.group_message(63, text)
     await case.lin.group_message(64, _text("刚才已经有人回答了"), sender=_HUMAN + 1)
     debug_request = await case.model.next_request()
-    instruction = debug_request["systemInstruction"]["parts"][0]["text"]
-    assert "仅输出 <|act:silent|>" in instruction
+    instruction = debug_request["contents"][-1]["parts"][0]["text"]
+    assert "必须输出群聊回复正文" in instruction
     sent = await case.lin.next_send()
-    assert sent.segments == [{"type": "reply", "data": {"id": "63"}}] + _text(
-        "这条触发成功但是模型选择沉默"
-    )
+    assert sent.segments == _text("听见啦。")
     decision = await case.store.next_audit()
-    assert decision.main_vetoed and decision.final_reply is None
-    assert (_LIN_BOT_ID, _GROUP, str(sent.msg_id)) not in case.store.messages
+    assert not decision.main_vetoed and decision.final_reply == "听见啦。"
+    assert (await case.store.written(_LIN_BOT_ID, sent.msg_id))[0].content == "听见啦。"
     await case.lin.expect_no_send()
-    assert len(case.model.received) == 2
+    assert len(case.model.received) == 3
 
 
 async def test_model_endpoint_error_is_delivered_to_a_group_without_debug(make_replay) -> None:
@@ -507,7 +525,7 @@ async def test_model_endpoint_error_is_delivered_to_a_group_without_debug(make_r
 
 
 async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_replay) -> None:
-    case = await make_replay(trigger_mode=None, gemini=True, debug=True)
+    case = await make_replay(gemini=True, debug=True)
     reply_parts = ["我在。", "这是一段可以完整发出去的说明。" * 120]
     long_reply = "\n\n".join(reply_parts)
     reply_thought = "直接问候适合回一句。"
@@ -530,11 +548,12 @@ async def test_long_gemini_reply_and_silence_notice_keep_context_clean(make_repl
     saved = await case.store.written(_LIN_BOT_ID, *(reply.msg_id for reply in replies))
     assert [message.content for message in saved] == reply_parts
 
-    await case.lin.group_message(72, _text("林小满，再确认一下？"))
+    await case.lin.group_message(72, _text("刚才说好的事情再确认一下？"))
     later = await case.model.next_request()
-    assert [item["parts"] for item in later["contents"] if item["role"] == "model"] == [
-        [{"text": "\n".join(reply_parts)}]
+    model_turns = [
+        item["parts"][0]["text"] for item in later["contents"] if item["role"] == "model"
     ]
+    assert [turn.split("] ", 1)[1] for turn in model_turns] == reply_parts
     assert all(reply_thought not in str(item) for item in later["contents"])
     silent_debug = await case.lin.next_send()
     assert silent_debug.segments == [{"type": "reply", "data": {"id": "72"}}] + _text(
@@ -567,11 +586,19 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
 
     request = await case.model.next_request()
     assert request["model"] == "lin_xiaoman"
-    assert [message["role"] for message in request["messages"]] == ["system", "user"]
-    turn = request["messages"][1]["content"]
-    assert turn.startswith("[m21]") and "[m22]" not in turn
-    assert "要下雨了[图片] / @我去散步吗？" in turn
-    assert "private-fixture.png" not in turn and "[CQ:" not in turn
+    assert [message["role"] for message in request["messages"]] == [
+        "system",
+        "user",
+        "user",
+        "user",
+    ]
+    first_turn, second_turn = [message["content"] for message in request["messages"][1:3]]
+    assert first_turn.startswith("[m21]") and "要下雨了[图片]" in first_turn
+    assert second_turn.startswith("[m22]") and "@我去散步吗？" in second_turn
+    assert all(
+        "private-fixture.png" not in turn and "[CQ:" not in turn
+        for turn in (first_turn, second_turn)
+    )
     first = await case.lin.next_send()
     assert first.segments == _text(first_reply)
     audit = await case.store.next_audit()
@@ -584,16 +611,23 @@ async def test_burst_role_split_and_two_bots_on_one_gateway(make_replay) -> None
     await case.lin.group_message(23, _text("我到楼下了"), timestamp=int(time.time()) + 1)
     request = await case.model.next_request()
     messages = request["messages"]
-    assert [message["role"] for message in messages] == ["system", "user", "assistant", "user"]
-    assert messages[2] == {"role": "assistant", "content": first_reply}
-    assert "[m23]" in messages[3]["content"]
+    assert [message["role"] for message in messages] == [
+        "system",
+        "user",
+        "user",
+        "assistant",
+        "user",
+        "user",
+    ]
+    assert messages[3]["content"].split("] ", 1)[1] == first_reply
+    assert "[m23]" in messages[4]["content"]
     assert (await case.lin.next_send()).segments == _text("门口见。")
     assert (await case.store.next_audit()).bot_id == _LIN_BOT_ID
 
     await case.chen.group_message(24, _text("屋里开空调了吗？"))
     request = await case.model.next_request()
     assert request["model"] == "chen_adai"
-    assert [message["role"] for message in request["messages"]] == ["system", "user"]
+    assert [message["role"] for message in request["messages"]] == ["system", "user", "user"]
     assert "我是陈阿呆。" in request["messages"][0]["content"]
     assert "[m24]" in request["messages"][1]["content"]
     assert "[m21]" not in request["messages"][1]["content"]
@@ -689,18 +723,18 @@ async def test_peer_bot_turn_limit_stops_full_network_loop(make_replay) -> None:
 def _gate_options(**settings: Any) -> dict[str, Any]:
     return {
         "gate_model_key": "gate",
+        "reaction_model_key": "reaction",
         "gate": {
             "enabled": True,
             "persona_card": "爱聊做饭",
-            "energy_recover_per_min": 0,
             **settings,
         },
     }
 
 
-async def test_m2_model_gate_silence_bypasses_chat_and_onebot_actions(make_replay) -> None:
+async def test_model_gate_silence_bypasses_chat_and_onebot_actions(make_replay) -> None:
     case = await make_replay(lin_options=_gate_options())
-    case.model.plan(_GATE_MODEL, '{"action":"silent","reason":"随意闲聊"}')
+    case.model.plan(_GATE_MODEL, '{"speak":false,"react_intents":[],"reason":"随意闲聊"}')
 
     await case.lin.group_message(101, _text("我在等车。"))
     audit = await case.store.next_audit()
@@ -713,11 +747,17 @@ async def test_m2_model_gate_silence_bypasses_chat_and_onebot_actions(make_repla
     assert case.lin._reactions.empty()
 
 
-async def test_m2_gate_reacts_over_websocket_and_persists_only_the_action_audit(
+async def test_gate_reacts_over_websocket_and_persists_only_the_action_audit(
     make_replay,
 ) -> None:
     case = await make_replay(lin_options=_gate_options())
-    case.model.plan(_GATE_MODEL, '{"action":"react","candidate_target":"m101","emoji_id":"76"}')
+    case.model.plan(
+        _GATE_MODEL,
+        '{"speak":false,"react_intents":[{"target_msg_id":"m101","mood":"祝贺"}],"reason":"表示祝贺"}',
+    )
+    case.model.plan(
+        _REACTION_MODEL, '{"reactions":[{"target_msg_id":"m101","emoji_id":"76","emoji_type":"1"}]}'
+    )
 
     await case.lin.group_message(101, _text("今晚终于吃到云吞了！"))
     reaction = await case.lin.next_reaction()
@@ -725,14 +765,19 @@ async def test_m2_gate_reacts_over_websocket_and_persists_only_the_action_audit(
     await case.store.written(_LIN_BOT_ID, 101)
 
     assert reaction["action"] == "set_msg_emoji_like" and reaction["echo"]
-    assert reaction["params"] == {"message_id": "101", "emoji_id": "76", "set": True}
+    assert reaction["params"] == {
+        "message_id": "101",
+        "emoji_id": "76",
+        "emoji_type": "1",
+        "set": True,
+    }
     assert (audit.stale_action, audit.action_type, audit.target_msg_id, audit.emoji_id) == (
         "GATE_REACT",
         "react",
         "101",
         "76",
     )
-    assert [request["model"] for request in case.model.received] == [_GATE_MODEL]
+    assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _REACTION_MODEL]
     assert [key[2] for key in case.store.messages] == ["101"]
     assert [
         message.msg_id for message in case.manager.runtimes[_LIN_ID].sessions[_GROUP].buffer
@@ -741,9 +786,9 @@ async def test_m2_gate_reacts_over_websocket_and_persists_only_the_action_audit(
 
 
 @pytest.mark.parametrize("answer", ["<|act:silent|>", "<|act:react:m102:66|>"])
-async def test_m2_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer: str) -> None:
+async def test_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer: str) -> None:
     case = await make_replay(lin_options=_gate_options(), debug=True)
-    case.model.plan(_GATE_MODEL, '{"action":"pass","candidate_target":"m102","reason":"可以接话"}')
+    case.model.plan(_GATE_MODEL, '{"speak":true,"react_intents":[],"reason":"可以接话"}')
     case.model.plan(_CHAT_MODEL, answer)
 
     await case.lin.group_message(102, _text("你们想吃什么？"))
@@ -768,52 +813,60 @@ async def test_m2_chat_model_can_veto_or_react_after_gate_pass(make_replay, answ
         )
         await case.lin.expect_no_send()
     assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _CHAT_MODEL]
-    prompt = case.model.received[1]["messages"][0]["content"]
-    assert "初筛建议目标 m102" in prompt and "仅供参考" in prompt
+    gate, main = (request["messages"] for request in case.model.received)
+    assert gate[:-1] == main[:-1]
+    assert "L1-b gate_reason：可以接话" in main[-1]["content"]
     await case.store.written(_LIN_BOT_ID, 102)
     assert [key[2] for key in case.store.messages] == ["102"]
 
 
-async def test_m2_over_budget_context_is_summarized_and_restored_across_restart(
+async def test_epoch_context_is_summarized_and_restored_across_restart(
     make_replay,
 ) -> None:
     options = {
         "worker_model_key": "worker",
         "compaction": {
             "enabled": True,
-            "input_token_budget": 512,
-            "trigger_ratio": 1.0,
-            "summary_max_tokens": 64,
-            "keep_recent_messages": 2,
+            "input_token_budget": 768,
+            "trigger_tokens": 512,
+            "target_summary_tokens": 128,
+            "epoch_soft_messages": 2,
             "max_persisted_summaries": 2,
         },
     }
     first_run = await make_replay(trigger_mode="mention_only", lin_options=options)
     summary_text = "群友讨论了两件旧事，随后约好周五见。"
     first_run.model.plan(_WORKER_MODEL, summary_text)
+    first_run.model.plan(_CHAT_MODEL, "说定了。")
     timestamp = int(time.time()) - 60
     for offset, content in enumerate(
         (
             "旧记录甲" + "甲" * 182,
             "旧记录乙" + "乙" * 182,
             "续接第一条，订好时间。",
-            "续接第二条，" + "丙" * 70,
+            f"[CQ:at,qq={_LIN_ID}]续接第二条，" + "丙" * 120,
         )
     ):
         msg_id = 91 + offset
         await first_run.lin.group_message(
-            msg_id, _text(content), sender=_HUMAN + offset, timestamp=timestamp + offset
+            msg_id, content, sender=_HUMAN + offset, timestamp=timestamp + offset
         )
         await first_run.store.written(_LIN_BOT_ID, msg_id)
 
     summary = await first_run.store.first_summary(_LIN_BOT_ID, _GROUP)
     assert summary.summary_text == summary_text and summary.covered_until_msg_id == "92"
+    assert summary.uses_receipt_order
     assert summary.covered_until_at == datetime.fromtimestamp(timestamp + 1, UTC)
-    (worker_request,) = first_run.model.received
-    assert worker_request["model"] == _WORKER_MODEL and worker_request["max_tokens"] == 64
+    (worker_request,) = [
+        request for request in first_run.model.received if request["model"] == _WORKER_MODEL
+    ]
+    assert worker_request["model"] == _WORKER_MODEL and worker_request["max_tokens"] == 128
     assert "旧记录甲" in worker_request["messages"][1]["content"]
     assert "旧记录乙" in worker_request["messages"][1]["content"]
     assert "续接第一条" not in worker_request["messages"][1]["content"]
+    sent = await first_run.lin.next_send()
+    await first_run.store.written(_LIN_BOT_ID, sent.msg_id)
+    assert sent.segments == _text("说定了。")
     await first_run.close()
 
     rebuilt = await make_replay(
@@ -826,6 +879,8 @@ async def test_m2_over_budget_context_is_summarized_and_restored_across_restart(
     sent = await rebuilt.lin.next_send()
     assert sent.segments == _text("好呀，周五见。")
     audit = await rebuilt.store.next_audit()
+    while audit.final_reply != "好呀，周五见。":
+        audit = await rebuilt.store.next_audit()
     prompt = audit.context_snapshot
     assert prompt[0]["role"] == "system" and summary_text in prompt[0]["content"]
     transcript = "\n".join(message["content"] for message in prompt[1:])
@@ -838,7 +893,7 @@ async def test_m2_over_budget_context_is_summarized_and_restored_across_restart(
     assert rebuilt.manager.runtimes[_LIN_ID] is not first_run.manager.runtimes[_LIN_ID]
 
 
-async def test_m2_chat_reads_warmed_impressions_and_notes_during_slow_recall(make_replay) -> None:
+async def test_chat_reads_warmed_impressions_during_slow_recall(make_replay) -> None:
     case = await make_replay(
         trigger_mode="mention_only",
         lin_options={"memory": {"enabled": True, "warm_trigger_messages": 1}},
@@ -853,21 +908,11 @@ async def test_m2_chat_reads_warmed_impressions_and_notes_during_slow_recall(mak
             updated_at=datetime.now(UTC),
         )
     )
-    await case.store.save_memory_note(
-        MemoryNote(
-            bot_id=_LIN_BOT_ID,
-            scope_group_id=_GROUP,
-            entity_qqs=[_HUMAN],
-            summary_text="大家约过周五试做云吞",
-            keywords=["云吞"],
-            created_at=datetime.now(UTC),
-        )
-    )
     await case.lin.group_message(110, _text("今天来聊云吞。"))
     worker = case.manager.memory_worker
     assert worker is not None
     async with asyncio.timeout(_WAIT):
-        while not worker.get_warm_memory(_LIN_BOT_ID, _GROUP).notes:
+        while not worker.get_warm_memory(_LIN_BOT_ID, _GROUP).impressions:
             await asyncio.sleep(0)
     assert case.model.received == []
 
@@ -879,37 +924,41 @@ async def test_m2_chat_reads_warmed_impressions_and_notes_during_slow_recall(mak
         sent = await case.lin.next_send()
         assert sent.segments == _text("要不要一起试试？")
         (request,) = case.model.received
-        prompt = request["messages"][0]["content"]
-        assert "阿明：喜欢记录食谱" in prompt and "大家约过周五试做云吞" in prompt
+        prompt = request["messages"][-1]["content"]
+        assert "<working_memory>" in prompt and "喜欢记录食谱" in prompt
         assert (await case.store.next_audit()).final_reply is not None
     finally:
         case.store.release_recall.set()
 
 
-async def test_m2_energy_limits_ambient_chat_and_direct_mentions_still_pass(make_replay) -> None:
-    case = await make_replay(normal=0.03, lin_options=_gate_options(energy_max=50))
-    gate_pass = json.dumps({"action": "pass", "reason": "接得上"})
+async def test_rpm_limits_ambient_gate_and_direct_mentions_still_pass(make_replay) -> None:
+    case = await make_replay(normal=0.03, lin_options=_gate_options(), gate_rpm_limit=2)
+    gate_pass = '{"speak":true,"react_intents":[],"reason":"接得上"}'
     case.model.plan(_GATE_MODEL, gate_pass, gate_pass)
     case.model.plan(_CHAT_MODEL, "我去买云吞。", "今天改骑车吧。", "我在。")
     for msg_id, text in ((120, "聊晚饭。"), (121, "聊出行。")):
         await case.lin.group_message(msg_id, _text(text))
         await case.lin.next_send()
         assert (await case.store.next_audit()).stale_action == "SEND_DIRECT"
-    assert case.manager.runtimes[_LIN_ID].sessions[_GROUP].energy == 0
-
     with capture_logs() as logs:
         await case.lin.group_message(122, _text("有人想聊天吗？"))
         await case.store.written(_LIN_BOT_ID, 122)
         await case.lin.expect_no_send()
     assert any(
-        log["event"] == "group_trigger_filtered" and log["reason"] == "low_energy" for log in logs
+        log["event"] == "pipeline_decision"
+        and log["msg_id"] == "122"
+        and "L1a:provider_rpm_limit" in log["decision_branch"]
+        for log in logs
     )
+    deferred = await case.store.next_audit()
+    assert (deferred.stale_action, deferred.action_type) == ("FILTERED", "silent")
+    assert deferred.gate_output["l1a_reason"] == "provider_rpm_limit"
     assert [request["model"] for request in case.model.received] == [_GATE_MODEL, _CHAT_MODEL] * 2
 
     await case.lin.group_message(123, f"[CQ:at,qq={_LIN_ID}]在吗？")
     assert (await case.lin.next_send()).segments == _text("我在。")
     audit = await case.store.next_audit()
-    assert audit.gate_output["reason"] == "direct_address" and audit.final_reply == "我在。"
+    assert audit.final_reply == "我在。"
     assert [request["model"] for request in case.model.received] == [
         _GATE_MODEL,
         _CHAT_MODEL,

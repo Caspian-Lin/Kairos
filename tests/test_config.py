@@ -264,7 +264,8 @@ def test_preset_preserves_yaml_subsystem_settings(config_tree: Path, preset: str
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     profile = load_bot_profile(load_global_config(config_tree))
-    assert profile.gate.enabled and profile.gate_model_key == profile.reaction_model_key == "gate"
+    assert not profile.gate.enabled
+    assert profile.gate_model_key == profile.reaction_model_key == "gate"
     assert profile.gate.persona_card == "爱聊烹饪"
     assert profile.gate.decision_prompt == "只聊做饭"
     assert profile.schedule.enabled and profile.memory.enabled

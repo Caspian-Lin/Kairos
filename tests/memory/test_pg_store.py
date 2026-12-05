@@ -1047,8 +1047,7 @@ async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_dis
             assert rows == [new, following]
             restored = GroupSession(profile, 200)
             restored.warmup(rows, [marker], history_after_reset=True)
-            assert [message.last_msg_id for message in restored.buffer] == [following.msg_id]
-            assert len(restored.buffer) == 1 and restored.buffer[-1].msg_id == new.msg_id
+            assert list(restored.buffer) == [new, following]
 
             summary = _summary(bot_id, "covered", at=marker.created_at + timedelta(seconds=1))
             await store.save_summary(summary)

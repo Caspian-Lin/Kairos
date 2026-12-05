@@ -340,9 +340,9 @@ class ContextBuilder:
                 turns.append(_inspect_turn(turn))
 
         reminder = ""
-        if (
-            profile.preset is not None or force_reply is not None or profile.instruction_reminder
-        ) and (last_user := _last_user(request)) is not None:
+        if (force_reply is not None or profile.instruction_reminder) and (
+            last_user := _last_user(request)
+        ) is not None:
             _, separator, suffix = last_user.content.rpartition(_REMINDER_START)
             if separator and suffix.endswith(_REMINDER_END):
                 reminder = suffix.removesuffix(_REMINDER_END)
@@ -744,13 +744,12 @@ def _system_sections(
 ) -> list[tuple[str, str]]:
     roster_text = "、".join(roster) or "暂无"
     split_hint = "\n自由文本需要连发两条短消息时用 || 分隔。"
-    if profile.preset is not None:
+    if force_reply is not None:
         split_hint = "\n需要多条聊天气泡时，正文每条写一行。代码块和 JSON 保持完整。"
     elif profile.prompt_style == "strict":
         split_hint = "\n自由文本需要连发两条短消息时用 || 单独一行分隔。保留用户指定的输出格式。"
     if not (
-        profile.preset is not None
-        or force_reply is not None
+        force_reply is not None
         or reactions
         or enable_react
         or warm_memory is not None
@@ -808,7 +807,7 @@ def _system_sections(
 
     runtime = f"当前活跃群友：{roster_text}"
     if (
-        profile.preset is None
+        force_reply is None
         and gate_decision is not None
         and (gate_decision.candidate_target or gate_decision.reason)
     ):
