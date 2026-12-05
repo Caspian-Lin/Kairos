@@ -119,3 +119,37 @@ def test_recall_preserves_silence_reaction_and_repeat_handling() -> None:
     repeated = process_llm_output("明天见" + recall, ["明天见"])
     assert repeated.repeated_dropped and repeated.content == ""
     assert repeated.recall_query == "旧线索"
+
+
+def test_tool_recall_syntax_is_primary_and_cleanly_stripped() -> None:
+    standalone = process_llm_output("<|tool:recall:   苔鲸-47Q9\n 接头口令  |>", [])
+    assert standalone.action.action == ActionType.RECALL
+    assert standalone.content == ""
+    assert standalone.recall_query == "苔鲸-47Q9 接头口令"
+
+    mixed = process_llm_output("我先想想。<|tool:recall:上次聚餐|><|act:note:查聚餐|>", [])
+    assert mixed.content == "我先想想。"
+    assert mixed.recall_query == "上次聚餐"
+    assert mixed.note_text == "查聚餐"
+
+    broken = process_llm_output("好的。<|tool:recall:   |> <|tool:recall:未闭合", [])
+    assert broken.content == "好的。" and broken.recall_query is None
+
+
+def test_bare_and_trailing_chat_metadata_are_stripped_and_flagged() -> None:
+    trailing = process_llm_output("QQ安全检查又开始了？\n\n<#59 [12-05 18:16]>", [])
+    assert trailing.content == "QQ安全检查又开始了？"
+    assert trailing.stripped_metadata is True
+
+    bare = process_llm_output("快去睡吧。\n<#40>不然明天头发该掉光了。\n<#41>", [])
+    assert bare.content == "快去睡吧。\n不然明天头发该掉光了。"
+    assert bare.stripped_metadata is True
+
+    strict_echo = process_llm_output("收到。\n<#12 [18:16]>", [], strict=True)
+    assert strict_echo.content == "收到。"
+    assert strict_echo.stripped_metadata is True
+
+    clean = process_llm_output("<回复 #34> 好呀", [])
+    assert clean.content == "好呀"
+    assert clean.action.target_msg_id == "#34"
+    assert clean.stripped_metadata is False

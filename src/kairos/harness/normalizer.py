@@ -5,6 +5,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Collection, Sequence
 
+from kairos.harness.emoji_catalog import describe_qq_face
 from kairos.models import (
     MAX_CHAT_IMAGES,
     MessageImage,
@@ -215,8 +216,27 @@ class MessageNormalizer:
                 case "reply":
                     if reply_to_msg_id is None:
                         reply_to_msg_id = _as_message_id(segment.data.get("id"))
+                case "face":
+                    face_label = describe_qq_face(segment.data.get("id"))
+                    if not face_label:
+                        raw = segment.data.get("raw")
+                        if isinstance(raw, dict) and isinstance(raw.get("faceText"), str):
+                            face_label = raw["faceText"].strip(" /[]")[:20]
+                    parts.append(f"[QQ表情:{face_label}]" if face_label else _MEDIA_TEXT["face"])
                 case "image" | "mface":
-                    parts.append(_MEDIA_TEXT[segment.type])
+                    raw_summary = segment.data.get("summary")
+                    summary = (
+                        raw_summary.strip(" []")[:24]
+                        if isinstance(raw_summary, str)
+                        and raw_summary.strip(" []")
+                        and raw_summary.strip(" []") not in {"图片", "动画表情", "表情"}
+                        else ""
+                    )
+                    if summary:
+                        tag = "表情包" if segment.type == "mface" else "图片"
+                        parts.append(f"[{tag}:{summary}]")
+                    else:
+                        parts.append(_MEDIA_TEXT[segment.type])
                     url = segment.data.get("url") or segment.data.get("file")
                     if isinstance(url, str) and url.startswith("https://") and len(url) <= 4096:
                         images.append(MessageImage(event.msg_id, url))

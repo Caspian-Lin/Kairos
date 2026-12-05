@@ -160,7 +160,13 @@ function httpLabel(attempt: ModelAttempt, index: number): string {
   ].filter(Boolean).join(" · ");
 }
 
-export function OperationTimings({ step, operations }: { step: PipelineStep; operations: PipelineOperation[] }) {
+export function OperationTimingDetails({
+  step,
+  operations,
+}: {
+  step: PipelineStep;
+  operations: PipelineOperation[];
+}) {
   if (step.status === "skipped") return null;
   const extra = [
     ["防抖等待", step.detail?.debounce_wait_ms],
@@ -169,38 +175,49 @@ export function OperationTimings({ step, operations }: { step: PipelineStep; ope
   ] as const;
   let sendIndex = 0;
   return (
-    <details className="panel stage-timing-box">
-      <summary><span>耗时明细</span><span className="tabular">总耗时 {formatMs(step.latency_ms)}</span></summary>
-      <div className="stage-timing-body">
+    <div className="stage-timing-body">
+      <div className="group-send-receipt tabular">
+        {step.offset_ms != null && <span>开始偏移 +{formatMs(step.offset_ms)}</span>}
+        {extra.map(([label, value]) => typeof value === "number" && (
+          <span key={label}>{label} {ms(value)}</span>
+        ))}
+      </div>
+      {step.stage === "L1b_model_gate" && step.detail?.first_text_timeout_seconds != null && (
         <div className="group-send-receipt tabular">
-          {step.offset_ms != null && <span>开始偏移 +{formatMs(step.offset_ms)}</span>}
-          {extra.map(([label, value]) => typeof value === "number" && (
-            <span key={label}>{label} {ms(value)}</span>
-          ))}
+          <span>响应头上限 {String(step.detail.timeout_seconds)} 秒</span>
+          <span>额外重试 {String(step.detail.response_headers_retries)} 次</span>
+          <span>首段文本上限 {String(step.detail.first_text_timeout_seconds)} 秒</span>
         </div>
-        {step.stage === "L1b_model_gate" && step.detail?.first_text_timeout_seconds != null && (
-          <div className="group-send-receipt tabular">
-            <span>响应头上限 {String(step.detail.timeout_seconds)} 秒</span>
-            <span>额外重试 {String(step.detail.response_headers_retries)} 次</span>
-            <span>首段文本上限 {String(step.detail.first_text_timeout_seconds)} 秒</span>
-          </div>
-        )}
-        {operations.map((operation, index) => {
+      )}
+      {operations.length === 0 ? (
+        <p className="stage-status-note">本阶段无外部 I/O 子操作耗时。</p>
+      ) : (
+        operations.map((operation, index) => {
           const groupSend = isGroupSend(operation);
           return (
             <div key={index} className="operation-timing-item">
               <h3>{operationTitle(operation)}{groupSend ? ` · 第 ${++sendIndex} 条` : ""}</h3>
               {groupSend ? <GroupSendTiming operation={operation} /> : <TimingMarks timing={operation} />}
               {operation.attempts?.map((attempt, number) => (
-                <details className="operation-attempt" key={number} open={operation.attempts?.length === 1}>
+                <details className="operation-attempt" key={number}>
                   <summary>{httpLabel(attempt, number)}</summary>
                   <TimingMarks timing={attempt} />
                 </details>
               ))}
             </div>
           );
-        })}
-      </div>
+        })
+      )}
+    </div>
+  );
+}
+
+export function OperationTimings({ step, operations }: { step: PipelineStep; operations: PipelineOperation[] }) {
+  if (step.status === "skipped") return null;
+  return (
+    <details className="panel stage-timing-box">
+      <summary><span>耗时明细</span><span className="tabular">总耗时 {formatMs(step.latency_ms)}</span></summary>
+      <OperationTimingDetails step={step} operations={operations} />
     </details>
   );
 }
@@ -317,7 +334,7 @@ export function OperationDetails({ operations, mainContext, step }: OperationDet
         const status = operation.write_result === "duplicate" ? "已存在，跳过写入"
           : timedOut ? "超时" : statusLabels[operation.status] ?? operation.status;
         return (
-          <details key={`${operation.kind}-${index}`} className="section-box operation" open={index === 0 || operation.kind === "postgres"}>
+          <details key={`${operation.kind}-${index}`} className="section-box operation" open={operation.status === "error" || timedOut}>
             <summary>
               <span>{operationTitle(operation)}</span>
               {operation.model && operation.model !== operation.name && <span className="operation-model">{operation.model}</span>}

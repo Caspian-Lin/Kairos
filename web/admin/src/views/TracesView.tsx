@@ -4,8 +4,9 @@ import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { GroupRuntimeStatus } from "../components/GroupRuntimeStatus";
 import { PipelineFlowchart } from "../components/PipelineFlowchart";
-import { OperationDetails, OperationTimings } from "../components/OperationDetails";
+import { OperationDetails } from "../components/OperationDetails";
 import { StageDetailPanel } from "../components/StageDetailPanel";
+import { StageTimings } from "../components/StageTimings";
 import type { PipelineStep, PipelineTrace } from "../types";
 import { useLiveStatus } from "../useLiveStatus";
 import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
@@ -418,11 +419,19 @@ export function TracesView({
               selectedStage={selectedStage}
               onSelectStage={setSelectedStage}
             />
+            {detail && (
+              <StageTimings
+                trace={detail}
+                activeStep={activeStep}
+                activeOperations={activeOperations}
+                selectedStage={selectedStage}
+                onSelectStage={setSelectedStage}
+              />
+            )}
           </div>
 
           {detail && activeStep && (
             <section ref={stageDetails} className="trace-selection" id="trace-stage-details" aria-label="阶段详情">
-              <OperationTimings key={`timings:${activeStep.stage}`} step={activeStep} operations={activeOperations} />
               <StageDetailPanel key={`detail:${activeStep.stage}`} step={activeStep} api={api} trace={detail}
                 hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)}>
                 {activeOperations.length > 0 && (

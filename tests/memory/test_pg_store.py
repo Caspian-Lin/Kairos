@@ -377,14 +377,14 @@ async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgS
         ],
         settings,
     )
-    note = fact.model_copy(update={"origin": "l2_note", "summary_text": "长" * 60})
+    note = fact.model_copy(update={"origin": "l2_note", "summary_text": "长" * 100})
     trimmed = await store.append_scratchpad(bot_id, 201, [note], settings)
     assert [(row.origin, row.source_node_id) for row in trimmed] == [
         ("l4a_fact", None),
         ("m2_recalled", personal.id),
         ("l2_note", None),
     ]
-    assert trimmed[-1].summary_text == "长" * 40
+    assert trimmed[-1].summary_text == "长" * 80
     assert trimmed[-1].expires_at == trimmed[-1].created_at + timedelta(hours=4)
     nodes, edges = await store.load_memory_tree(bot_id, "group", 201)
     assert next(row for row in nodes if row.id == local.id).last_used_at is None

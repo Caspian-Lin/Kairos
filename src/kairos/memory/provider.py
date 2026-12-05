@@ -3,15 +3,25 @@
 import asyncio
 import heapq
 import re
-from collections import Counter, defaultdict
-from collections.abc import Awaitable, Collection, Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Awaitable, Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 
 from kairos.config import MemoryConfig
 from kairos.harness.compactor import estimate_tokens
-from kairos.memory.embedding import cosine_similarity
+from kairos.memory.embedding import OpenAICompatibleEmbeddingClient, cosine_similarity
+from kairos.memory.lexical import (
+    IndexedNodeInput,
+    LexicalIndex,
+    _keyword_terms,
+    _keywords,
+    character_grams,
+    extract_keywords,
+    lexical_relevance,
+)
 from kairos.models import (
     MemoryRecallHit,
     MemoryScope,
@@ -32,140 +42,35 @@ from kairos.protocols import (
 
 _log = structlog.get_logger()
 _SEMANTIC_FLOOR = 0.56
-_WORDS = re.compile(r"[a-z][a-z0-9_-]{1,31}|[\u3400-\u9fff]+")
-_EN_STOP = frozenset(
-    [
-        "about",
-        "and",
-        "are",
-        "can",
-        "could",
-        "did",
-        "for",
-        "from",
-        "had",
-        "has",
-        "have",
-        "hello",
-        "hey",
-        "hi",
-        "how",
-        "just",
-        "like",
-        "more",
-        "not",
-        "our",
-        "out",
-        "that",
-        "the",
-        "their",
-        "them",
-        "then",
-        "there",
-        "these",
-        "they",
-        "this",
-        "too",
-        "was",
-        "were",
-        "what",
-        "when",
-        "which",
-        "who",
-        "will",
-        "with",
-        "would",
-        "you",
-        "your",
-    ]
-)
-_ZH_STOP = re.compile(
-    r"晚上好|早上好|中午好|大家好|你好|您好|收到|明白了?|好的|嗯嗯|哈哈|差不多|准备|"
-    r"开场|提前|到齐|先等|今天|昨天|刚才|现在|大家|这个|那个|我们|你们|"
-    r"[我你他她它的了是在和有也都就很呢吗吧啊呀]"
-)
 
-
-def extract_keywords(
-    messages: Sequence[NormalizedMessage],
-    max_keywords: int = 12,
-    *,
-    trigger_message: NormalizedMessage | None = None,
-) -> list[str]:
-    if max_keywords <= 0:
-        return []
-    return _keywords(
-        (
-            message.content
-            for message in reversed(messages[-16:])
-            if trigger_message is None or message.last_msg_id != trigger_message.last_msg_id
-        ),
-        max_keywords,
-        priority_text=trigger_message.content if trigger_message is not None else "",
-    )
-
-
-def _keyword_terms(text: str) -> Iterable[str]:
-    for word in _WORDS.findall(text[:256].casefold()):
-        if word.isascii():
-            if word not in _EN_STOP:
-                yield word
-            continue
-        for phrase in _ZH_STOP.split(word):
-            if 2 <= len(phrase) <= 8:
-                yield phrase
-            if len(phrase) > 2:
-                yield from (phrase[index : index + 2] for index in range(len(phrase) - 1))
-
-
-def _keywords(texts: Iterable[str], limit: int, *, priority_text: str = "") -> list[str]:
-    priority = Counter(_keyword_terms(priority_text))
-    counts = Counter({term: count * 3 for term, count in priority.items()})
-    for text in texts:
-        counts.update(_keyword_terms(text))
-    return sorted(counts, key=lambda term: (term in priority, counts[term]), reverse=True)[:limit]
-
-
-def character_grams(text: str) -> set[str]:
-    return {text[index : index + 2] for index in range(len(text) - 1)}
-
-
-def lexical_relevance(
-    terms: Sequence[str],
-    leaf_text: str,
-    *,
-    topic_text: str = "",
-    entity_match: bool = False,
-    priority_terms: Collection[str] = (),
-) -> float:
-    if not terms:
-        return 0.0
-    leaf_text, topic_text = leaf_text.casefold(), topic_text.casefold()
-    leaf_grams = character_grams(leaf_text)
-    scores = []
-    for term in terms:
-        if term in leaf_text:
-            strength = 1.0
-        elif term in topic_text:
-            strength = 0.65
-        else:
-            grams = character_grams(term)
-            overlap = len(grams & leaf_grams)
-            strength = 0.55 * overlap / len(grams) if overlap >= 2 else 0.0
-        scores.append(strength if not priority_terms or term in priority_terms else 0.75 * strength)
-    best = max(scores)
-    if not best:
-        return 0.0
-    return min(1.0, 0.75 * best + 0.25 * sum(scores) / len(scores) + 0.08 * entity_match)
+__all__ = [
+    "PgMemoryProvider",
+    "bound_scratchpad",
+    "character_grams",
+    "current_speaker_names",
+    "extract_keywords",
+    "lexical_relevance",
+    "memory_path_costs",
+    "recall_items",
+    "render_scratchpad",
+    "request_embeddings",
+]
 
 
 async def request_embeddings(
-    client: EmbeddingClient | None, texts: Sequence[str]
+    client: EmbeddingClient | None,
+    texts: Sequence[str],
+    *,
+    is_query: bool = False,
 ) -> list[list[float]] | None:
     if client is None or not texts:
         return None
     try:
-        vectors = await client.embed(texts)
+        vectors = (
+            await client.embed_queries(texts)
+            if is_query and isinstance(client, OpenAICompatibleEmbeddingClient)
+            else await client.embed(texts)
+        )
         return vectors if vectors and len(vectors) == len(texts) else None
     except Exception as exc:  # noqa: BLE001 - Recall and consolidation can use lexical evidence.
         _log.warning("memory_embedding_failed", error_type=type(exc).__name__)
@@ -347,6 +252,10 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         self._adaptive_store = adaptive_store
         self._memory_config = memory_config
         self._embedding_client = embedding_client
+        self._last_recall_traces: dict[tuple[str, int], dict[str, Any]] = {}
+
+    def last_recall_trace(self, bot_id: str, group_id: int) -> dict[str, Any] | None:
+        return self._last_recall_traces.get((bot_id, group_id))
 
     async def recall(
         self,
@@ -430,7 +339,9 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             else _semantic_query(scoped_messages, trigger_message)
         )
         vectors = await request_embeddings(
-            self._embedding_client, [query_text] if query_text else []
+            self._embedding_client,
+            [query_text] if query_text else [],
+            is_query=True,
         )
         query_embedding = vectors[0] if vectors else None
         budget = config.deep_budget if deep_recall else config.normal_budget
@@ -463,6 +374,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         )
         results: list[tuple[float, MemoryRecallHit]] = []
         parent_topics: dict[int, set[int]] = defaultdict(set)
+        candidates: list[tuple[int, MemoryTreeNode, int | None, bool, bool, float]] = []
+        index_inputs: list[IndexedNodeInput] = []
         for index, (nodes, edges) in enumerate(trees):
             owner = users[index - 1] if index else None
             nodes = [
@@ -505,41 +418,60 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                     or not node.summary_text.strip()
                 ):
                     continue
-                lexical = lexical_relevance(
-                    terms,
-                    " ".join([node.title, node.summary_text, *node.cue_terms]),
-                    topic_text=" ".join(parent_texts[node.id]),
-                    entity_match=not set(users).isdisjoint(node.entity_qqs),
-                    priority_terms=priority_terms,
-                )
-                dense = (
-                    cosine_similarity(query_embedding, node.embedding_json)
-                    if query_embedding and node.embedding_json
-                    else 0.0
-                )
-                semantic_floor = config.embedding.min_similarity
-                dense = dense if dense >= semantic_floor else 0.0
-                if not (lexical or dense or (is_leaf and owner is not None and user_fallback)):
-                    continue
-                relevance = (
-                    0.7 * max(lexical, dense) + 0.3 * (0.6 * dense + 0.4 * lexical)
-                    if query_embedding
-                    else lexical
-                )
-                if is_topic:
-                    relevance *= 0.85
-                cost = paths[node.id]
-                score = relevance - 0.03 * cost + min(0.15, max(0.0, node.utility_score) * 0.02)
-                results.append(
-                    (
-                        score,
-                        MemoryRecallHit(
-                            node=node,
-                            path_cost=cost,
-                            display_name=names.get(owner) if owner is not None else None,
-                        ),
+                doc_idx = len(index_inputs)
+                index_inputs.append(
+                    IndexedNodeInput(
+                        doc_id=doc_idx,
+                        title=node.title,
+                        summary_text=node.summary_text,
+                        cue_terms=node.cue_terms,
+                        topic_text=" ".join(parent_texts[node.id]),
                     )
                 )
+                candidates.append((doc_idx, node, owner, is_leaf, is_topic, paths[node.id]))
+
+        lexical_index = LexicalIndex.build(index_inputs)
+        lexicon_hits = lexical_index.lexicon_matches(query_text) if query_text else []
+        prepared_query = lexical_index.prepare_query(
+            terms, priority_terms=priority_terms, query_text=query_text
+        )
+        user_set = set(users)
+        semantic_floor = config.embedding.min_similarity
+        scored_debug: dict[int, tuple[float, float, float]] = {}
+        for doc_idx, node, owner, is_leaf, is_topic, cost in candidates:
+            lexical = lexical_index.score_prepared(
+                doc_idx,
+                *prepared_query,
+                entity_match=not user_set.isdisjoint(node.entity_qqs),
+            )
+            dense = (
+                cosine_similarity(query_embedding, node.embedding_json)
+                if query_embedding and node.embedding_json
+                else 0.0
+            )
+            dense = dense if dense >= semantic_floor else 0.0
+            if not (lexical or dense or (is_leaf and owner is not None and user_fallback)):
+                continue
+            relevance = (
+                0.7 * max(lexical, dense) + 0.3 * (0.6 * dense + 0.4 * lexical)
+                if query_embedding
+                else lexical
+            )
+            if is_topic:
+                relevance *= 0.85
+            score = relevance - 0.03 * cost + min(0.15, max(0.0, node.utility_score) * 0.02)
+            if node.id is not None:
+                scored_debug[node.id] = (lexical, dense, score)
+            results.append(
+                (
+                    score,
+                    MemoryRecallHit(
+                        node=node,
+                        path_cost=cost,
+                        display_name=names.get(owner) if owner is not None else None,
+                    ),
+                )
+            )
         results.sort(
             key=lambda row: (
                 -row[0],
@@ -558,6 +490,32 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 break
             if hit.node.id is not None and hit.node.node_type == "leaf":
                 covered_topics.update(parent_topics[hit.node.id])
+        self._last_recall_traces[(bot_id, group_id)] = {
+            "mode": "deep" if deep_recall else "on_demand",
+            "budget": budget,
+            "extracted_terms": list(terms),
+            "priority_terms": sorted(priority_terms)[:12],
+            "lexicon_hits": lexicon_hits[:12],
+            "semantic_query": query_text[:200],
+            "embedding_used": bool(query_embedding),
+            "embedding_dim": len(query_embedding) if query_embedding else None,
+            "candidate_count": len(candidates),
+            "matched_count": len(results),
+            "recalled_hits": [
+                {
+                    "node_id": hit.node.id,
+                    "node_type": hit.node.node_type,
+                    "scope_type": hit.node.scope_type,
+                    "title": hit.node.title,
+                    "summary_text": hit.node.summary_text[:160],
+                    "path_cost": round(hit.path_cost, 2),
+                    "lexical": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[0], 3),
+                    "dense": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[1], 3),
+                    "score": round(scored_debug.get(hit.node.id or -1, (0.0, 0.0, 0.0))[2], 3),
+                }
+                for hit in selected
+            ],
+        }
         return selected
 
     async def _recall_adaptive(

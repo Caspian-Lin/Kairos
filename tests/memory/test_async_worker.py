@@ -962,3 +962,84 @@ async def test_idle_extraction_debounces_on_humans_and_cancels_on_reset_and_shut
         assert shutdown_timer.cancelled() and store.load_unextracted_messages.await_count == 2
     finally:
         await worker.shutdown()
+
+
+async def test_l4c_association_supports_multi_hop_reasoning_until_done() -> None:
+    store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store, adaptive_providers={"bot": provider})
+    profile = _profile(worker_key="worker")
+    profile.memory.associative_hint_max_chars = 80
+    store.load_memory_tree.return_value = ([], [])
+    hop1_node = MemoryTreeNode(
+        id=21,
+        bot_id="bot",
+        scope_type="group",
+        scope_group_id=10,
+        node_type="leaf",
+        title="密室预约",
+        summary_text="上周密室是老张订的",
+    )
+    hop2_node = MemoryTreeNode(
+        id=22,
+        bot_id="bot",
+        scope_type="group",
+        scope_group_id=10,
+        node_type="leaf",
+        title="老张偏好",
+        summary_text="老张喜欢推理本且预算 180",
+    )
+    llm.chat_completion.side_effect = [
+        _slow_result({"queries": ["密室"], "done": False}),
+        _slow_result({"queries": ["老张 推理本"], "done": True}),
+    ]
+    provider.recall_memory_tree.side_effect = [
+        [MemoryRecallHit(node=hop1_node, path_cost=2.0)],
+        [MemoryRecallHit(node=hop2_node, path_cost=3.0)],
+    ]
+    saved = [
+        _recall().model_copy(update={"source_node_id": 21, "origin": "l4c_assoc"}),
+        _recall().model_copy(update={"source_node_id": 22, "origin": "l4c_assoc"}),
+    ]
+    store.append_scratchpad.return_value = saved
+    try:
+        task = worker.schedule_association(
+            profile, 10, "密室谁订的 顺便想想他的偏好", [_message(3)]
+        )
+        assert task is not None
+        await task
+        assert llm.chat_completion.await_count == 2
+        hop2_payload = json.loads(llm.chat_completion.await_args_list[1].args[1][1].content)
+        assert hop2_payload["hop"] == 2
+        assert hop2_payload["found_so_far"][0]["title"] == "密室预约"
+        appended = store.append_scratchpad.await_args.args[2]
+        assert [item.source_node_id for item in appended] == [21, 22]
+        assert all(item.origin == "l4c_assoc" for item in appended)
+    finally:
+        await worker.shutdown()
+
+
+async def test_recall_deep_falls_back_to_verbatim_group_archive_when_tree_misses() -> None:
+    store = AsyncMock(spec=PgStore)
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    worker = AsyncMemoryWorker(adaptive_store=store, adaptive_providers={"bot": provider})
+    profile = _profile()
+    provider.recall_memory_tree.return_value = []
+    archived_msg = _message(99).model_copy(update={"content": "接头口令是 苔鲸-47Q9"})
+    store.search_group_messages.return_value = [archived_msg]
+    archive_scratch = MemoryScratchpadItem(
+        id=77,
+        bot_id="bot",
+        scope_group_id=10,
+        origin="m2_recalled",
+        source_msg_ids=["99"],
+        summary_text="[历史原话 11-27 00:00] U1:小明: 接头口令是 苔鲸-47Q9",
+    )
+    store.append_scratchpad.return_value = [archive_scratch]
+    try:
+        recalled = await worker.recall_deep(profile, 10, "苔鲸-47Q9 接头口令", [_message(1)])
+        assert len(recalled) == 1
+        assert "苔鲸-47Q9" in recalled[0].summary_text
+        store.search_group_messages.assert_awaited_once()
+    finally:
+        await worker.shutdown()

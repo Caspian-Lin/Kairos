@@ -30,9 +30,25 @@ class OpenAICompatibleEmbeddingClient:
         self._cache: OrderedDict[_CacheKey, _Vector] = OrderedDict()
         self._dimensions = config.dimensions
 
-    async def embed(self, texts: Sequence[str]) -> list[list[float]] | None:
+    def _prepare_text(self, text: str, *, is_query: bool) -> str:
+        limit = self._config.max_input_chars
+        prefix = self._config.query_prefix if is_query else ""
+        if prefix:
+            room = max(1, limit - len(prefix))
+            return f"{prefix}{text[:room]}"
+        return text[:limit]
+
+    async def embed_queries(self, texts: Sequence[str]) -> list[list[float]] | None:
+        return await self.embed(texts, is_query=True)
+
+    async def embed(
+        self, texts: Sequence[str], *, is_query: bool = False
+    ) -> list[list[float]] | None:
         config = self._config
-        keys = [(config.model, config.dimensions, text) for text in texts]
+        keys = [
+            (config.model, config.dimensions, self._prepare_text(text, is_query=is_query))
+            for text in texts
+        ]
         resolved: dict[_CacheKey, _Vector] = {}
         missing: list[_CacheKey] = []
         for key in dict.fromkeys(keys):

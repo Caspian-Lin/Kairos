@@ -842,13 +842,13 @@ async def test_deep_recall_action_uses_one_search_and_refreshes_l2(
     deep_recall = AsyncMock(side_effect=recall)
     monkeypatch.setattr(worker, "recall_deep", deep_recall)
     reply = scratch.summary_text if error_type is None else "暂时查不到聚餐地址。"
-    repeat = "<|act:recall:再查一次|>"
+    repeat = "<|tool:recall:再查一次|>"
     follow_up = {
         "mixed": repeat + reply,
         "repeat": repeat,
         "retry": repeat,
     }.get(scenario, reply)
-    responses = [_result("<|act:recall:聚餐   地址|>"), _result(follow_up)]
+    responses = [_result("<|tool:recall:聚餐   地址|>"), _result(follow_up)]
     if scenario == "retry":
         responses.append(_result(reply))
     case.llm.chat_completion.side_effect = responses
@@ -867,15 +867,15 @@ async def test_deep_recall_action_uses_one_search_and_refreshes_l2(
         case.manager.runtimes[1].sessions[_GROUP].llm_session_id
     }
     assert first[:-1] == second[:-1]
-    assert "<|act:recall:检索词|>" in first[-1].content
+    assert "<|tool:recall:检索词|>" in first[-1].content
     assert scratch.summary_text not in first[-1].content
-    assert "<|act:recall:检索词|>" not in second[-1].content
-    assert "禁止再次输出 <|act:recall:...|>" in second[-1].content
+    assert "<|tool:recall:检索词|>" not in second[-1].content
+    assert "禁止再次输出 <|tool:recall:...|>" in second[-1].content
     assert (scratch.summary_text in second[-1].content) is (error_type is None)
     assert ("深度记忆检索失败" in second[-1].content) is (error_type is not None)
     if retry:
         assert "上一次没有可发送内容" in retry[0][-1].content
-        assert "<|act:recall:检索词|>" not in retry[0][-1].content
+        assert "<|tool:recall:检索词|>" not in retry[0][-1].content
     if scenario == "repeat":
         assert audit.stale_action == "RECALL_IGNORED"
         case.sender.send_group_msg.assert_not_awaited()
@@ -961,7 +961,7 @@ async def test_deep_recall_tool_is_attached_only_in_tool_mode(make_case, monkeyp
             ["deep_recall_memory"] if mode == "tool" else []
         )
         assert ("deep_recall_memory" in call.args[1][0].content) is (mode == "tool")
-        assert "<|act:recall:" not in call.args[1][-1].content
+        assert "<|tool:recall:" not in call.args[1][-1].content
 
 
 async def test_shared_memory_worker_uses_each_bots_own_llm_client(make_case) -> None:

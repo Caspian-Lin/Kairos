@@ -194,3 +194,38 @@ async def test_malformed_response_returns_none_and_is_not_cached(response_body: 
 )
 def test_cosine_similarity(left: Sequence[float], right: Sequence[float], expected: float) -> None:
     assert cosine_similarity(left, right) == pytest.approx(expected)
+
+
+async def test_query_prefix_and_max_input_chars_truncation_for_local_servers() -> None:
+    seen_inputs: list[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        assert "dimensions" not in body
+        seen_inputs.append(body["input"])
+        return httpx.Response(
+            200,
+            json={
+                "data": [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(body["input"]))]
+            },
+        )
+
+    config = EmbeddingConfig(
+        enabled=True,
+        base_url="http://127.0.0.1:18081/v1",
+        model="bge-base-zh-v1.5",
+        dimensions=None,
+        query_prefix="为这个句子生成表示以用于检索相关文章：",
+        max_input_chars=64,
+    )
+    async with aclosing(
+        OpenAICompatibleEmbeddingClient(config, transport=httpx.MockTransport(respond))
+    ) as client:
+        long_text = "甲" * 200
+        assert await client.embed([long_text]) == [[1.0, 0.0]]
+        assert await client.embed_queries([long_text]) == [[1.0, 0.0]]
+
+    assert len(seen_inputs) == 2
+    assert seen_inputs[0][0] == "甲" * 64
+    assert seen_inputs[1][0].startswith("为这个句子生成表示以用于检索相关文章：")
+    assert len(seen_inputs[1][0]) == 64

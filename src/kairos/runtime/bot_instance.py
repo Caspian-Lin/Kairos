@@ -175,6 +175,13 @@ class _TurnTrace:
         self.sent_bubbles = 0
         self.audit_record: AuditRecord | None = None
         if enabled:
+            received_utc = datetime.now(UTC) - timedelta(seconds=max(0, monotonic() - received_at))
+            qq_sent_utc = (
+                message.created_at.replace(tzinfo=UTC)
+                if message.created_at.tzinfo is None
+                else message.created_at.astimezone(UTC)
+            )
+            delivery_lag_ms = round((received_utc - qq_sent_utc).total_seconds() * 1000)
             self.trace = PipelineTrace(
                 trace_id=self.trace_id,
                 bot_id=message.bot_id,
@@ -182,9 +189,27 @@ class _TurnTrace:
                 msg_id=message.last_msg_id,
                 sender_alias=message.sender_alias,
                 input_preview=message.content[:320],
-                started_at=datetime.now(UTC) - timedelta(seconds=max(0, monotonic() - received_at)),
+                started_at=received_utc,
                 steps=[
-                    PipelineStep(stage="onebot_event", status="ok", offset_ms=0),
+                    PipelineStep(
+                        stage="onebot_event",
+                        status="ok",
+                        offset_ms=0,
+                        detail={
+                            "event_type": "message.group",
+                            "qq_sent_at": qq_sent_utc.isoformat(),
+                            "received_at": received_utc.isoformat(),
+                            "delivery_lag_ms": delivery_lag_ms,
+                            "msg_id": message.last_msg_id,
+                            "sender_qq": message.sender_qq,
+                            "sender_alias": message.sender_alias,
+                            "content": message.content[:500],
+                            "is_at_bot": message.is_at_bot,
+                            "is_reply_to_bot": message.is_reply_to_bot,
+                            "reply_to_msg_id": message.reply_to_msg_id,
+                            "image_count": len(message.images),
+                        },
+                    ),
                     PipelineStep(
                         stage="L0_ingest",
                         status="ok",
@@ -1322,6 +1347,11 @@ class BotRuntime:
                 return "CONTEXT_RESET"
         memory = self._working_memory(session, history)
         tools = self._configured_tools()
+        recall_trace = (
+            worker.last_recall_trace(profile.bot_id, group_id)
+            if on_demand_recalled and worker is not None and hasattr(worker, "last_recall_trace")
+            else None
+        )
         trace.end(
             attached_tools=[tool.name for tool in tools],
             enabled_tools=list(profile.enabled_tools),
@@ -1336,7 +1366,28 @@ class BotRuntime:
             workspace_files_count=len(memory.workspace_files),
             threads_count=len(memory.threads),
             impression_users=[item.nickname for item in memory.impressions[:8]],
+            impressions=[
+                {
+                    "nickname": item.nickname,
+                    "user_qq": item.user_qq,
+                    "summary": item.impression_summary[:180],
+                }
+                for item in memory.impressions[:10]
+            ],
             note_previews=[item.summary_text[:80] for item in memory.scratchpad[:5]],
+            scratchpad_items=[
+                {
+                    "origin": item.origin,
+                    "summary_text": item.summary_text[:180],
+                    "source_node_id": item.source_node_id,
+                    "cue_terms": list(item.cue_terms[:6]),
+                }
+                for item in memory.scratchpad[:20]
+            ],
+            summary_previews=[item.summary_text[:180] for item in memory.summaries[:3]],
+            inspiration_previews=[item.summary[:120] for item in memory.inspirations[:4]],
+            workspace_files=[item.rel_path for item in memory.workspace_files[:8]],
+            recall_trace=recall_trace,
         )
         trace.start("shared_context")
         context_time = datetime.now(UTC)
@@ -1412,6 +1463,7 @@ class BotRuntime:
                 forced_reply_retry=forced_reply_retry,
                 allow_recall_action=worker is not None,
                 deep_recall_note=deep_recall_note,
+                metadata_echo_warning=session.recent_metadata_echo,
                 now=context_time,
             )
 
@@ -1506,7 +1558,7 @@ class BotRuntime:
                 "深度记忆检索失败。" if error else f"已完成深度记忆检索，命中 {len(hits)} 条。"
             ) + (
                 "请根据当前 <working_memory> 和对话直接回复，缺少的事实请如实说明。"
-                f"禁止再次输出 <|act:recall:...|>。查询：{escape(recall_query, quote=False)}"
+                f"禁止再次输出 <|tool:recall:...|>。查询：{escape(recall_query, quote=False)}"
             )
             chat_messages = build_context(tool_facts=facts)
             inspected = inspect_request(chat_messages)
@@ -1557,6 +1609,7 @@ class BotRuntime:
         if not self.fsm.allows_ambient_reply(addressed=forced_reply)[0]:
             return "FSM_SLEEPING"
         trace.start("postprocess")
+        session.recent_metadata_echo = processed.stripped_metadata
         if empty_after_retry:
             processed = process_output(fallback or SILENT_ACTION)
         reply_text, media = await self._resolve_media(processed.content)
@@ -1583,8 +1636,11 @@ class BotRuntime:
             target_msg_id=processed.action.target_msg_id,
             emoji_id=processed.action.emoji_id,
             reply_preview=reply_text[:400],
+            raw_output_preview=result.content[:600],
             think_hint=processed.think_hint,
             note_text=processed.note_text,
+            recall_query=processed.recall_query,
+            stripped_metadata=processed.stripped_metadata,
         )
         if action_type in {ActionType.THINK, ActionType.NOTE}:
             self._schedule_output_memory(
@@ -1700,6 +1756,7 @@ class BotRuntime:
     ) -> GateDecision:
         trace.start("L1b_model_gate")
         gate = self._gate_hook
+        gate_raw_output: str | None = None
         if isinstance(gate, ModelGate):
             decision = await gate.evaluate(
                 self.profile,
@@ -1721,6 +1778,8 @@ class BotRuntime:
                             request_messages=context,
                         )
                         operation["request_context"] = inspected
+                        if isinstance(operation.get("output"), str):
+                            gate_raw_output = operation["output"][:600]
                         break
         elif isinstance(gate, GateHook):
             decision = await gate.evaluate(self.profile, history, latest_msg=trigger)
@@ -1744,6 +1803,7 @@ class BotRuntime:
             first_text_timeout_seconds=self.profile.gate.first_text_timeout_seconds,
             model_slot=self.profile.gate_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
+            raw_output=gate_raw_output,
         )
         return decision
 
@@ -1835,7 +1895,9 @@ class BotRuntime:
             timeout_seconds=self.profile.reaction_timeout_seconds,
             candidate_emojis=[
                 {
-                    **entry.model_dump(include={"emoji_id", "emoji_type", "name", "mood"}),
+                    **entry.model_dump(
+                        include={"emoji_id", "emoji_type", "name", "mood", "caption"}
+                    ),
                     "source": self.emoji_catalog.candidate_source(entry),
                 }
                 for entry in catalog

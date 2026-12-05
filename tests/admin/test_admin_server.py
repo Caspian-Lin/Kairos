@@ -30,10 +30,12 @@ from kairos.models import (
     DreamingAuditRecord,
     LLMResult,
     MemoryAttributionRecord,
+    MemoryExtractionWatermark,
     MemoryScratchpadItem,
     MemoryTreeEdge,
     MemoryTreeNode,
     MessageSegment,
+    NormalizedMessage,
     PipelineStep,
     PipelineTrace,
     RawGroupEvent,
@@ -762,6 +764,182 @@ async def test_run_reloads_preset_and_model_from_yaml_then_shuts_down_before_res
             await asyncio.wait_for(service, 3)
 
 
+async def test_memory_overview_reports_scoped_pipeline_without_credentials(admin) -> None:
+    server, url, _ = admin
+    route = f"{url}/api/bots/1/memory/overview"
+    runtime = server.manager.get_runtime("1")
+    runtime.profile.allowed_groups = [42]
+    config = runtime.profile.memory
+    config.embedding.enabled = True
+    config.embedding.api_key = "admin-embedding-credential"
+    async with (
+        ClientSession(headers=_AUTH) as client,
+        client.get(route, params={"group_id": "42"}) as response,
+    ):
+        assert response.status == 503
+
+    now = datetime.now(UTC)
+    store = Mock(spec=PgStore)
+    server.manager._memory_store = store
+    store.load_extraction_watermark.return_value = MemoryExtractionWatermark(
+        bot_id="1",
+        group_id=42,
+        covered_until_msg_id="m100",
+        covered_until_at=now,
+    )
+    note = MemoryScratchpadItem(
+        bot_id="1",
+        scope_group_id=42,
+        origin="l4a_fact",
+        summary_text="蓝色铁盒",
+        corrected=True,
+        expires_at=now + timedelta(hours=1),
+    )
+    store.load_scratchpad.return_value = [
+        note,
+        note.model_copy(update={"origin": "l2_note", "expires_at": now - timedelta(hours=1)}),
+    ]
+    nodes = [
+        MemoryTreeNode(
+            id=node_id,
+            bot_id="1",
+            scope_type="group",
+            scope_group_id=42,
+            node_type=node_type,
+            title="节点",
+            summary_text=summary,
+            status=status,
+            embedding_json=vector,
+        )
+        for node_id, node_type, summary, status, vector in [
+            (1, "root", "", "active", None),
+            (2, "topic", "主题印象", "active", [0.14]),
+            (3, "topic", "", "active", None),
+            (4, "leaf", "路线", "hot_shortcut", [0.25]),
+            (5, "leaf", "集合点", "active", None),
+            (6, "leaf", "旧集合点", "superseded", [0.52]),
+        ]
+    ]
+    store.load_memory_tree.return_value = (
+        nodes,
+        [MemoryTreeEdge(bot_id="1", parent_id=1, child_id=4, edge_kind="shortcut")],
+    )
+    store.load_dreaming_logs.return_value = [
+        DreamingAuditRecord(
+            id=1,
+            bot_id="1",
+            local_date=now.date(),
+            mode="dry_run",
+            changes=[
+                {"action": "promote", "group_id": 42},
+                {"action": "adjust_edge", "node_id": 4, "edge_cost": 1.5},
+                {"action": "compact_topic", "group_id": 43},
+            ],
+        )
+    ]
+    attribution = MemoryAttributionRecord(
+        id=8,
+        bot_id="1",
+        group_id=42,
+        source_node_id=4,
+        verdict="used_positive",
+        reply_msg_id="m110",
+        reply_text=config.embedding.api_key,
+    )
+
+    def fetch(query, bot_id, ids):
+        assert bot_id == "1"
+        if "FROM memory_tree_nodes" in query:
+            assert ids == [4]
+            return [{"id": 4, "scope_type": "group", "scope_group_id": 42, "owner_user_qq": None}]
+        assert ids == [42]
+        if "GROUP BY verdict" in query:
+            return [{"verdict": "used_positive", "total": 302}, {"verdict": "pending", "total": 2}]
+        return [attribution.model_dump()]
+
+    store._connected_pool.return_value = Mock(
+        fetch=AsyncMock(side_effect=fetch),
+        fetchval=AsyncMock(return_value=9),
+    )
+    for i, (event_type, group_id, detail) in enumerate(
+        [
+            ("l4a", 42, {}),
+            ("message", 42, {"on_demand_recalled": True, "embedding_json": [0.42]}),
+            ("message", 42, {"tool_results": [{"tool_name": "deep_recall_memory"}]}),
+            ("message", 42, {"deep_recall_reinvoked": False}),
+            ("l4c", 43, {}),
+            ("l4d", 0, {}),
+        ]
+    ):
+        server.traces.record(
+            _trace().model_copy(
+                update={
+                    "trace_id": f"memory-{i}",
+                    "event_type": event_type,
+                    "group_id": group_id,
+                    "input_preview": config.embedding.api_key,
+                    "steps": [
+                        PipelineStep(stage="hot_memory_and_tools", status="ok", detail=detail)
+                    ],
+                }
+            )
+        )
+
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(route.replace("/bots/1/", "/bots/missing/")) as response:
+            assert response.status == 404
+        async with client.get(route, params={"group_id": "43"}) as response:
+            assert response.status == 404
+        async with client.get(route, params={"group_id": "42"}) as response:
+            assert response.status == 200
+            overview = await response.json()
+        async with client.get(route) as response:
+            assert response.status == 200
+            unscoped = await response.json()
+        async with client.get(route.replace("/overview", "/dreaming/logs")) as response:
+            (log,) = (await response.json())["logs"]
+            assert log["changes"][1]["scope_id"] == "42"
+
+    assert overview["config"]["embedding"]["enabled"] is True
+    assert overview["config"]["m1_snapshot_max_tokens"] == config.memory_snapshot_max_tokens
+    assert set(overview["config"]["model_slots"]) == {"l4a", "l4b", "l4c", "l4d"}
+    assert overview["m0"]["group_id"] == "42"
+    assert overview["m0"]["watermark"]["covered_until_msg_id"] == "m100"
+    assert overview["m1"]["total_items"] == overview["m1"]["by_origin"]["l4a_fact"] == 1
+    assert overview["m1"]["corrected_count"] == overview["m1"]["expiring_count"] == 1
+    assert overview["m1"]["estimated_tokens"] == 4
+    assert overview["m2"] == {
+        "total_nodes": 6,
+        "topics": 2,
+        "leaves": 3,
+        "by_status": {"active": 4, "hot_shortcut": 1, "folded_archive": 0, "superseded": 1},
+        "embedded_nodes": 2,
+        "embeddable_nodes": 3,
+        "shortcut_edges": 1,
+        "known_users_count": 9,
+    }
+    attributions = overview["l4"]["attributions"]
+    assert attributions["total"] == 304
+    assert attributions["used_positive"] == 302 and attributions["pending"] == 2
+    assert attributions["recent"][0]["reply_text"] == "[REDACTED]"
+    dreaming = overview["l4"]["dreaming_latest"]
+    assert dreaming["total_changes"] == 2
+    assert dreaming["by_action"]["promote"] == dreaming["by_action"]["adjust_edge"] == 1
+    events = overview["l4"]["recent_events"]
+    assert [event["trace_id"] for event in events] == [
+        "memory-5",
+        "memory-2",
+        "memory-1",
+        "memory-0",
+    ]
+    assert events[1]["summary"] == "Deep Recall" and events[2]["summary"] == "On-Demand"
+    serialized = json.dumps(overview)
+    assert all(
+        value not in serialized for value in ("api_key", "embedding_json", config.embedding.api_key)
+    )
+    assert unscoped["m0"] is unscoped["m1"] is unscoped["m2"] is None
+
+
 async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
     server, url, _ = admin
     store = Mock(spec=PgStore)
@@ -786,6 +964,25 @@ async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
             (leaf, "leaf", _TOKEN, "folded_archive"),
         ]
     ]
+    nodes[-1].embedding_json = [0.1, 0.2, 0.3]
+    nodes[-1].source_msg_ids = [str(i) for i in range(25)]
+    message = NormalizedMessage(
+        bot_id="1",
+        group_id=group_id,
+        msg_id="0",
+        last_msg_id="0",
+        sender_qq=group_id + 8,
+        sender_alias="阿青",
+        content=f"蓝色铁盒 {_TOKEN}",
+        reply_to_msg_id=None,
+        is_bot=False,
+        is_at_bot=False,
+        is_reply_to_bot=False,
+        is_peer_bot=False,
+        created_at=datetime.now(UTC),
+        latest_at=datetime.now(UTC),
+    )
+    store.load_memory_evidence.return_value = [message]
     store.load_memory_tree.return_value = (
         nodes,
         [
@@ -809,7 +1006,14 @@ async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
             bot_id="1",
             local_date=datetime.now(UTC).date(),
             mode="active",
-            changes=[{"action": "adjust_edge", "node_id": leaf, "edge_cost": 12}],
+            changes=[
+                {"action": "adjust_edge", "node_id": leaf, "edge_cost": 12},
+                {"action": "promote", "node_id": leaf + 1, "superseded_node_id": leaf},
+                {"action": "compact_topic", "topic_id": topic, "compacted_leaf_ids": [leaf]},
+                {"action": "compact_topic", "topic_id": topic, "new_leaf_id": leaf},
+                {"action": "adjust_edge", "node_id": topic},
+                {"action": "adjust_edge", "node_id": leaf, "group_id": 43},
+            ],
         )
     ]
     route = f"{url}/api/bots/1/memory/tree"
@@ -823,6 +1027,12 @@ async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
             assert normal["nodes"][-1]["id"] == str(leaf)
             assert normal["nodes"][-1]["title"] == "[REDACTED]"
             assert normal["nodes"][-1]["visible_under_budget"] is False
+            assert normal["nodes"][-1]["full_path_cost"] == 15
+            assert normal["nodes"][-1]["has_embedding"] is True
+            assert normal["nodes"][-1]["embedding_dim"] == 3
+            assert normal["nodes"][0]["has_embedding"] is False
+            assert normal["nodes"][0]["embedding_dim"] == 0
+            assert "embedding_json" not in json.dumps(normal)
         async with client.get(
             route, params={**params, "budget": "30", "node_id": str(leaf)}, headers=_AUTH
         ) as response:
@@ -831,7 +1041,25 @@ async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
             assert deep["nodes"][-1]["visible_under_budget"] is True
             assert deep["nodes"][-1]["path_cost"] == deep["edges"][-1]["path_cost"] == 15
             assert deep["attributions"][0]["source_node_id"] == str(leaf)
-            assert deep["dreaming"][0]["changes"][0]["node_id"] == str(leaf)
+            adjust, promote, compacted, new_leaf = deep["dreaming"][0]["changes"]
+            assert adjust["node_id"] == promote["superseded_node_id"] == str(leaf)
+            assert compacted["compacted_leaf_ids_text"] == [str(leaf)]
+            assert new_leaf["new_leaf_id_text"] == str(leaf)
+            (evidence,) = deep["evidence_messages"]
+            assert evidence == {
+                **message.model_dump(
+                    mode="json",
+                    include={
+                        "msg_id",
+                        "last_msg_id",
+                        "sender_alias",
+                        "created_at",
+                        "is_bot",
+                    },
+                ),
+                "sender_qq": str(group_id + 8),
+                "content": "蓝色铁盒 [REDACTED]",
+            }
         async with client.get(
             route, params={**params, "scope_id": "42"}, headers=_AUTH
         ) as response:
@@ -839,6 +1067,9 @@ async def test_memory_tree_reports_budget_paths_and_exact_ids(admin) -> None:
         async with client.get(route, params={**params, "budget": "20"}, headers=_AUTH) as response:
             assert response.status == 400
     store.load_memory_tree.assert_awaited_with("1", "group", group_id)
+    store.load_memory_evidence.assert_awaited_once_with(
+        "1", group_id, nodes[-1].source_msg_ids[:20]
+    )
 
 
 async def test_memory_alias_search_scratchpad_and_dreaming_are_scoped(admin) -> None:
@@ -865,6 +1096,26 @@ async def test_memory_alias_search_scratchpad_and_dreaming_are_scoped(admin) -> 
     }
     store.search_global_profiles.return_value = [profile]
     store.load_group_impressions.return_value = []
+    store.load_memory_tree.return_value = (
+        [
+            MemoryTreeNode(
+                bot_id="1",
+                scope_type="user",
+                owner_user_qq=qq,
+                node_type=node_type,
+                title="回忆",
+                summary_text="喜欢海边散步",
+                status=status,
+                embedding_json=[0.71],
+            )
+            for node_type, status in (
+                ("root", "active"),
+                ("leaf", "active"),
+                ("leaf", "superseded"),
+            )
+        ],
+        [],
+    )
     store.load_scratchpad.return_value = [
         MemoryScratchpadItem(
             id=42,
@@ -897,7 +1148,18 @@ async def test_memory_alias_search_scratchpad_and_dreaming_are_scoped(admin) -> 
             assert [alias["group_id"] for alias in users[0]["known_aliases"]] == ["42"]
         async with client.get(f"{base}/users", params={"q": "原名"}) as response:
             assert response.status == 200
-            assert (await response.json())["users"][0]["impressions"] == []
+            (user,) = (await response.json())["users"]
+            assert user["impressions"] == []
+            assert user["root_impression"] == "喜欢海边散步"
+            assert user["user_leaf_count"] == 1
+            assert "embedding_json" not in json.dumps(user)
+        store.load_memory_tree.side_effect = RuntimeError("unavailable")
+        store.load_global_profiles.return_value = [profile]
+        async with client.get(f"{base}/users", params={"user_qq": str(qq)}) as response:
+            assert response.status == 200
+            (user,) = (await response.json())["users"]
+            assert user["root_impression"] == ""
+            assert user["user_leaf_count"] == 0
         async with client.get(f"{base}/scratchpad", params={"group_id": "42"}) as response:
             (item,) = (await response.json())["items"]
             assert item["origin"] == "l2_note"
@@ -909,6 +1171,41 @@ async def test_memory_alias_search_scratchpad_and_dreaming_are_scoped(admin) -> 
     store.search_memory.assert_awaited_once_with(
         "1", "原名", group_id=None, user_qq=None, status=None, limit=50
     )
+
+
+async def test_memory_user_browse_uses_exact_qq_cursor(admin) -> None:
+    server, url, _ = admin
+    store = Mock(spec=PgStore)
+    server.manager._memory_store = store
+    first_qq = 2**53 + 1
+    profiles = [UserGlobalProfile(bot_id="1", user_qq=qq) for qq in (first_qq, first_qq + 1)]
+    pool = Mock(
+        fetch=AsyncMock(
+            side_effect=[
+                [{"user_qq": profile.user_qq} for profile in profiles],
+                [{"user_qq": profiles[1].user_qq}],
+            ]
+        )
+    )
+    store._connected_pool.return_value = pool
+    store.load_global_profiles.side_effect = [[profile] for profile in profiles]
+    store.load_group_impressions.return_value = []
+    store.load_memory_tree.return_value = ([], [])
+
+    async with ClientSession(headers=_AUTH) as client:
+        route = f"{url}/api/bots/1/memory/users"
+        async with client.get(route, params={"after_qq": "", "limit": "1"}) as response:
+            assert response.status == 200
+            page = await response.json()
+            assert page["next_cursor"] == page["users"][0]["user_qq"] == str(first_qq)
+        async with client.get(
+            route, params={"after_qq": page["next_cursor"], "limit": "1"}
+        ) as response:
+            assert response.status == 200
+            page = await response.json()
+            assert page["next_cursor"] is None
+            assert page["users"][0]["user_qq"] == str(first_qq + 1)
+    assert [call.args[2] for call in pool.fetch.await_args_list] == [0, first_qq]
 
 
 async def test_group_context_gate_reason_is_independent_and_redacted(admin) -> None:

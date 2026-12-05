@@ -85,14 +85,53 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
 
   const renderStructured = () => {
     switch (step.stage) {
-      case "onebot_event":
-        return <div className="kv-grid">
-          <Kv label="事件" value="收到群消息" />
-          <Kv label="到达时间" value={formatTime(trace.started_at)} mono />
-          <Kv label="消息 ID" value={trace.msg_id} mono />
-          {exactGroupId(trace) && <Kv label="群号" value={exactGroupId(trace) ?? ""} mono />}
-          {trace.sender_alias && <Kv label="发言人" value={trace.sender_alias} />}
-        </div>;
+      case "onebot_event": {
+        const qqSentAt = asString(d.qq_sent_at);
+        const receivedAt = asString(d.received_at) || trace.started_at;
+        const lagMs = asNumber(d.delivery_lag_ms);
+        const content = asString(d.content) || trace.input_preview;
+        const imgCount = asNumber(d.image_count) ?? 0;
+        const lagText = lagMs === null ? "—" : lagMs >= 0 ? `+${lagMs} ms` : `${lagMs} ms（时钟偏移）`;
+        return (
+          <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>{asString(d.event_type) === "message.group" ? "收到 OneBot 群消息事件" : "收到群消息"}</strong>
+                {lagMs !== null && (
+                  <span className={`badge mono ${lagMs > 3000 ? "filtered" : "ok"}`}>
+                    发出→到达 {lagText}
+                  </span>
+                )}
+              </div>
+              <div className="stage-focus-meta tabular">
+                {qqSentAt && <span>QQ 客户端发出 <strong>{formatTime(qqSentAt)}</strong></span>}
+                <span>Kairos 收到 <strong>{formatTime(receivedAt)}</strong></span>
+              </div>
+            </div>
+            <div className="kv-grid">
+              <Kv label="消息 ID" value={`m${asString(d.msg_id) || trace.msg_id}`} mono />
+              {exactGroupId(trace) && <Kv label="群号" value={exactGroupId(trace) ?? ""} mono />}
+              {(asString(d.sender_alias) || trace.sender_alias) && (
+                <Kv label="发言人" value={asString(d.sender_alias) || trace.sender_alias} />
+              )}
+              {asNumber(d.sender_qq) !== null && <Kv label="发言人 QQ" value={asNumber(d.sender_qq) ?? ""} mono />}
+              {d.reply_to_msg_id ? <Kv label="引用消息" value={`m${String(d.reply_to_msg_id)}`} mono /> : null}
+              {imgCount > 0 && <Kv label="附带图片/表情包" value={`${imgCount} 张`} mono />}
+            </div>
+            <div className="chips-row">
+              {asBool(d.is_at_bot) && <span className="badge accent">✓ @Bot</span>}
+              {asBool(d.is_reply_to_bot) && <span className="badge accent">✓ 引用 Bot</span>}
+              {imgCount > 0 && <span className="badge info-blue">含视觉媒体 ({imgCount})</span>}
+            </div>
+            {content && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>收到的原始消息内容</div>
+                <pre className="code-block">{content}</pre>
+              </div>
+            )}
+          </>
+        );
+      }
       case "L0_coalesce": {
         if (step.status === "skipped") return <p className="stage-status-note">该阶段未执行。</p>;
         const tiers: Record<string, string> = { calm: "平稳", active: "活跃", burst: "突发", fast: "快速通道" };
@@ -192,23 +231,48 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
           );
         }
         const intents = asRecords(d.react_intents);
+        const rawOutput = asString(d.raw_output);
+        const decisionBadge =
+          d.speak === true ? "放行发言 (speak=true)" : intents.length > 0 ? "仅贴表情 (speak=false)" : "保持沉默 (speak=false)";
 
         return (
           <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>本阶段决策：{decisionBadge}</strong>
+                <span className={`badge ${d.speak === true ? "ok" : "filtered"}`}>{gateActionLabel(d.action)}</span>
+              </div>
+              {asString(d.reason) && <p className="stage-focus-reason">{reasonLabel(d.reason)}</p>}
+            </div>
+
             <div className="kv-grid">
               <Kv label="最终门控动作" value={gateActionLabel(d.action)} />
+              <Kv label="生成回复" value={typeof d.speak === "boolean" ? (d.speak ? "是" : "否") : "—"} />
+              <Kv label="表情意图数" value={intents.length} mono />
               <Kv label="门控模型槽" value={asString(d.model_slot) || "—"} mono />
-              {typeof d.timeout_seconds === "number" && d.first_text_timeout_seconds == null &&
-                <Kv label="单次门控时限" value={`${d.timeout_seconds} 秒`} />}
-              <Kv label="判断理由" value={reasonLabel(d.reason)} />
-              {typeof d.speak === "boolean" && !d.error_type && <Kv label="生成回复" value={d.speak ? "是" : "否"} />}
+              {typeof d.is_reply_to_bot === "boolean" && (
+                <Kv label="回复给 Bot" value={d.is_reply_to_bot ? "是" : "否"} />
+              )}
             </div>
+
             {intents.length > 0 && (
-              <ul className="check-list" aria-label="表情意图">
-                {intents.map((intent, index) => <li className="check-row" key={index}>
-                  m{asString(intent.target_msg_id).replace(/^m/, "")} · {asString(intent.mood)}
-                </li>)}
-              </ul>
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>解析后的表情意图</div>
+                <ul className="check-list" aria-label="表情意图">
+                  {intents.map((intent, index) => (
+                    <li className="check-row" key={index}>
+                      <span className="mono">m{asString(intent.target_msg_id).replace(/^m/, "")}</span> · {asString(intent.mood)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {rawOutput && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>门控模型原始输出</div>
+                <pre className="code-block">{rawOutput}</pre>
+              </div>
             )}
           </>
         );
@@ -226,13 +290,14 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
               <summary>候选表情与来源 ({candidates.length})</summary>
               <div className="table-wrap reaction-candidates" tabIndex={0} aria-label="候选表情与来源">
                 <table>
-                  <thead><tr><th>表情</th><th>ID / 类型</th><th>情绪</th><th>来源</th></tr></thead>
+                  <thead><tr><th>表情</th><th>ID / 类型</th><th>情绪</th><th>含义说明</th><th>来源</th></tr></thead>
                   <tbody>
                     {candidates.map((item) => (
                       <tr key={`${item.emoji_id}-${item.emoji_type}`}>
                         <td>{asString(item.name)}</td>
                         <td className="mono">{asString(item.emoji_id)} / {asString(item.emoji_type)}</td>
                         <td>{asString(item.mood)}</td>
+                        <td>{asString(item.caption) || "—"}</td>
                         <td>{emojiSources[asString(item.source)] ?? asString(item.source)}</td>
                       </tr>
                     ))}
@@ -283,36 +348,163 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
         const attached = asStringArray(d.attached_tools);
         const enabled = asStringArray(d.enabled_tools);
         const users = asStringArray(d.impression_users);
+        const impressions = asRecords(d.impressions);
+        const scratchpadItems = asRecords(d.scratchpad_items);
         const notes = asStringArray(d.note_previews);
+        const summaryPreviews = asStringArray(d.summary_previews);
+        const inspirationPreviews = asStringArray(d.inspiration_previews);
+        const workspaceFiles = asStringArray(d.workspace_files);
+        const recallTrace =
+          d.recall_trace && typeof d.recall_trace === "object" && !Array.isArray(d.recall_trace)
+            ? (d.recall_trace as Record<string, unknown>)
+            : null;
+        const extractedTerms = recallTrace ? asStringArray(recallTrace.extracted_terms) : [];
+        const priorityTerms = recallTrace ? asStringArray(recallTrace.priority_terms) : [];
+        const lexiconHits = recallTrace ? asStringArray(recallTrace.lexicon_hits) : [];
+        const recalledHits = recallTrace ? asRecords(recallTrace.recalled_hits) : [];
         const threads = Array.isArray(d.active_threads)
           ? (d.active_threads as Record<string, unknown>[])
           : [];
+        const originLabels: Record<string, string> = {
+          l2_note: "L2 短期便签",
+          l4a_fact: "L4-a 短期事实",
+          m2_recalled: "M2 树召回",
+          l4c_assoc: "L4-c 后台联想",
+        };
 
         return (
           <>
-            <div className="kv-grid">
-              <Kv label="热缓存状态" value={asBool(d.warm) ? "已命中热缓存" : "未读取热缓存"} />
-              <Kv label="滚动摘要" value={asNumber(d.summaries_count) ?? 0} mono />
-              <Kv label="群友画像" value={asNumber(d.impressions_count) ?? 0} mono />
-              <Kv label="召回笔记" value={asNumber(d.notes_count) ?? 0} mono />
-              <Kv label="活跃线程" value={asNumber(d.threads_count) ?? 0} mono />
-              <Kv label="命中潜伏灵感" value={asNumber(d.inspiration_count) ?? 0} mono />
-              <Kv label="工作区参考文件" value={asNumber(d.workspace_files_count) ?? 0} mono />
-              <Kv label="按需挂载工具" value={`${attached.length} / ${enabled.length}`} mono />
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>
+                  {asBool(d.on_demand_recalled) ? "已执行按需召回并读取热记忆" : "已读取热记忆缓存"}
+                </strong>
+                <span className="badge mono">
+                  M1 {asNumber(d.notes_count) ?? 0} 条 · 印象 {asNumber(d.impressions_count) ?? 0} 人 · 摘要 {asNumber(d.summaries_count) ?? 0} 段
+                </span>
+              </div>
+              {recallTrace && (
+                <div className="stage-focus-meta tabular">
+                  <span>预算 B={String(recallTrace.budget ?? "—")}</span>
+                  <span>候选节点 {String(recallTrace.candidate_count ?? 0)} → 命中 {recalledHits.length}</span>
+                  <span>
+                    {asBool(recallTrace.embedding_used)
+                      ? `混合检索 (BM25F + ${String(recallTrace.embedding_dim ?? "?")}d 向量)`
+                      : "纯词法检索 (语料级 BM25F)"}
+                  </span>
+                </div>
+              )}
             </div>
 
-            {attached.length > 0 && (
-              <div>
-                <div className="kv-label" style={{ marginBottom: 4 }}>本次挂载的工具 Schema</div>
-                <div className="chips-row">
-                  {attached.map((name) => (
-                    <span key={name} className="badge info-blue mono">{name}</span>
-                  ))}
+            {recallTrace && (
+              <div className="section-box memory-trace-box">
+                <div className="kv-label" style={{ marginBottom: 6 }}>分词取词与检索过程</div>
+                {asString(recallTrace.semantic_query) && (
+                  <p className="memory-trace-query">
+                    <strong>检索语义句：</strong>{asString(recallTrace.semantic_query)}
+                  </p>
+                )}
+                <div className="memory-term-groups">
+                  <div>
+                    <span className="kv-label">提取关键词 ({extractedTerms.length})：</span>
+                    <div className="chips-row">
+                      {extractedTerms.length > 0 ? extractedTerms.map((term) => (
+                        <span
+                          key={term}
+                          className={`badge mono ${priorityTerms.includes(term) ? "accent" : ""}`}
+                          title={priorityTerms.includes(term) ? "触发消息高权词 (3×)" : "背景上下文词"}
+                        >
+                          {term}
+                        </span>
+                      )) : <span className="stage-status-note">无有效关键词</span>}
+                    </div>
+                  </div>
+                  {lexiconHits.length > 0 && (
+                    <div>
+                      <span className="kv-label">命中群内领域词典：</span>
+                      <div className="chips-row">
+                        {lexiconHits.map((term) => (
+                          <span key={term} className="badge info-blue mono">{term}</span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
+                {recalledHits.length > 0 ? (
+                  <div className="table-wrap panel" style={{ marginTop: 8 }}>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>命中节点</th>
+                          <th>词法 BM25F</th>
+                          <th>向量余弦</th>
+                          <th>路径代价</th>
+                          <th>总分</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {recalledHits.map((hit, idx) => (
+                          <tr key={`${String(hit.node_id)}-${idx}`}>
+                            <td>
+                              <div>
+                                <strong>{asString(hit.title) || `#${String(hit.node_id ?? "")}`}</strong>{" "}
+                                <span className="badge mono">{asString(hit.scope_type)}/{asString(hit.node_type)}</span>
+                              </div>
+                              <div className="stage-status-note">{asString(hit.summary_text)}</div>
+                            </td>
+                            <td className="mono">{asNumber(hit.lexical)?.toFixed(3) ?? "—"}</td>
+                            <td className="mono">{asNumber(hit.dense)?.toFixed(3) ?? "—"}</td>
+                            <td className="mono">{asNumber(hit.path_cost)?.toFixed(2) ?? "—"}</td>
+                            <td className="mono"><strong>{asNumber(hit.score)?.toFixed(3) ?? "—"}</strong></td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="stage-status-note" style={{ marginTop: 6 }}>本轮按需树检索无命中节点。</p>
+                )}
               </div>
             )}
 
-            {users.length > 0 && (
+            {scratchpadItems.length > 0 ? (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>读到的 M1 工作台条目 ({scratchpadItems.length})</div>
+                <div className="check-list">
+                  {scratchpadItems.map((item, i) => (
+                    <div key={i} className="check-row memory-read-row">
+                      <span className="badge mono">{originLabels[asString(item.origin)] ?? asString(item.origin)}</span>
+                      <span>{asString(item.summary_text)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : notes.length > 0 ? (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>读到的 M1 预览 ({notes.length})</div>
+                <div className="check-list">
+                  {notes.map((n, i) => (
+                    <div key={i} className="check-row">{n}</div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <p className="stage-status-note">当前 M1 工作台为空。</p>
+            )}
+
+            {impressions.length > 0 ? (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>读到的活跃群友印象 ({impressions.length})</div>
+                <div className="check-list">
+                  {impressions.map((imp, idx) => (
+                    <div key={idx} className="check-row memory-read-row">
+                      <strong>{asString(imp.nickname) || String(imp.user_qq ?? "")}</strong>
+                      <span>{asString(imp.summary) || "（无印象文本）"}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : users.length > 0 ? (
               <div>
                 <div className="kv-label" style={{ marginBottom: 4 }}>已注入画像的活跃群友</div>
                 <div className="chips-row">
@@ -321,16 +513,34 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
                   ))}
                 </div>
               </div>
-            )}
+            ) : null}
 
-            {notes.length > 0 && (
+            {summaryPreviews.length > 0 && (
               <div>
-                <div className="kv-label" style={{ marginBottom: 4 }}>召回的事件笔记预览</div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>读到的历史滚动摘要 ({summaryPreviews.length})</div>
                 <div className="check-list">
-                  {notes.map((n, i) => (
-                    <div key={i} className="check-row">{n}</div>
+                  {summaryPreviews.map((text, idx) => (
+                    <div key={idx} className="check-row">{text}</div>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {inspirationPreviews.length > 0 && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>命中潜伏灵感 ({inspirationPreviews.length})</div>
+                <div className="check-list">
+                  {inspirationPreviews.map((text, idx) => (
+                    <div key={idx} className="check-row">{text}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {(attached.length > 0 || workspaceFiles.length > 0) && (
+              <div className="kv-grid">
+                <Kv label="按需挂载工具" value={attached.join("、") || `无 (已启用 ${enabled.length})`} />
+                {workspaceFiles.length > 0 && <Kv label="工作区参考文件" value={workspaceFiles.join("、")} mono />}
               </div>
             )}
 
@@ -447,14 +657,39 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
         const toolResults = Array.isArray(d.tool_results)
           ? d.tool_results.filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
           : [];
+        const deepQuery = asString(d.deep_recall_action_query);
         return (
           <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>主模型完成生成 · {asString(d.model) || asString(d.model_slot) || "chat"}</strong>
+                <span className="badge mono">
+                  输入 {asNumber(d.prompt_usage)?.toLocaleString() ?? "—"} / 输出 {asNumber(d.completion_usage)?.toLocaleString() ?? "—"} tok
+                </span>
+              </div>
+              {deepQuery && (
+                <div className="stage-focus-meta">
+                  <span>
+                    触发同步深挖 <code className="mono">{deepQuery}</code> · 命中 {asNumber(d.deep_recall_action_hits) ?? 0} 条
+                    {asBool(d.deep_recall_reinvoked) ? " · 已重调 L2" : ""}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {asString(d.raw_output_preview) && (
+              <div>
+                <div className="kv-label" style={{ marginBottom: 4 }}>模型原始输出</div>
+                <pre className="code-block">{asString(d.raw_output_preview)}</pre>
+              </div>
+            )}
+
             <div className="kv-grid">
               <Kv label="实际模型" value={asString(d.model) || "—"} mono />
               <Kv label="配置槽位" value={asString(d.model_slot) || "chat"} mono />
-              <Kv label="输入 Token" value={asNumber(d.prompt_usage)?.toLocaleString() ?? "—"} mono />
-              <Kv label="输出 Token" value={asNumber(d.completion_usage)?.toLocaleString() ?? "—"} mono />
               <Kv label="输出字符数" value={asNumber(d.output_chars) ?? "—"} mono />
+              {asBool(d.forced_reply_retried) && <Kv label="必回重试" value="已触发重试" />}
+              {asBool(d.forced_reply_fallback) && <Kv label="兜底回复" value="已使用兜底文本" />}
             </div>
             {toolCalls.length > 0 && (
               <div>
@@ -483,12 +718,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
                 </ul>
               </div>
             )}
-            {asString(d.raw_output_preview) && (
-              <div>
-                <div className="kv-label" style={{ marginBottom: 4 }}>主模型原始输出预览</div>
-                <pre className="code-block">{asString(d.raw_output_preview)}</pre>
-              </div>
-            )}
           </>
         );
       }
@@ -499,14 +728,39 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
         }
         const sim = asNumber(d.max_similarity) ?? 0;
         const threshold = asNumber(d.similarity_threshold) ?? 0.7;
+        const rawPreview = asString(d.raw_output_preview);
+        const replyPreview = asString(d.reply_preview);
+        const actionLabel = asString(d.action).toUpperCase() || "—";
         return (
           <>
+            <div className="stage-focus-banner">
+              <div className="stage-focus-title">
+                <strong>解析结果：{actionLabel}</strong>
+                {asBool(d.vetoed) && <span className="badge filtered">主模型沉默</span>}
+                {asBool(d.repeated) && <span className="badge filtered">防复读拦截</span>}
+                {asString(d.recall_query) && <span className="badge info-blue">同步检索: {asString(d.recall_query)}</span>}
+                {asString(d.note_text) && <span className="badge accent">写入便签: {asString(d.note_text)}</span>}
+                {asString(d.think_hint) && <span className="badge accent">后台联想: {asString(d.think_hint)}</span>}
+              </div>
+            </div>
+
+            {(rawPreview || replyPreview) && (
+              <div className="raw-vs-parsed-grid">
+                {rawPreview && (
+                  <div>
+                    <div className="kv-label" style={{ marginBottom: 4 }}>模型原始输出</div>
+                    <pre className="code-block">{rawPreview}</pre>
+                  </div>
+                )}
+                <div>
+                  <div className="kv-label" style={{ marginBottom: 4 }}>解析后待发正文</div>
+                  <pre className="code-block">{replyPreview || "（无正文输出）"}</pre>
+                </div>
+              </div>
+            )}
+
             <div className="kv-grid">
-              <Kv label="解析动作" value={asString(d.action).toUpperCase() || "—"} mono />
-              {asString(d.think_hint) && <Kv label="L4-c 联想提示" value={asString(d.think_hint)} />}
-              {asString(d.note_text) && <Kv label="M1 便签" value={asString(d.note_text)} />}
-              <Kv label="主模型选择沉默" value={asBool(d.vetoed) ? "是" : "否"} />
-              <Kv label="防复读拦截" value={asBool(d.repeated) ? "是（相似度超阈值）" : "否"} />
+              <Kv label="解析动作" value={actionLabel} mono />
               <Kv label="最高二元组相似度" value={`${sim.toFixed(3)} / ${threshold.toFixed(2)}`} mono />
               {d.target_msg_id ? (
                 <Kv label="表情目标" value={`m${String(d.target_msg_id)}`} mono />
@@ -530,12 +784,6 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, childre
                 <div className="threshold-mark" style={{ left: `${threshold * 100}%` }} />
               </div>
             </div>
-            {asString(d.reply_preview) && (
-              <div>
-                <div className="kv-label" style={{ marginBottom: 4 }}>通过后处理的待发正文</div>
-                <pre className="code-block">{asString(d.reply_preview)}</pre>
-              </div>
-            )}
           </>
         );
       }

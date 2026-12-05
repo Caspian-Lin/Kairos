@@ -131,12 +131,12 @@ def test_deep_recall_guidance_is_l2_only(profile, enabled, mode, offers_action):
         == _wire_prefix(snapshot, first)
         == _wire_prefix(snapshot, second)
     )
-    assert ("<|act:recall:检索词|>" in first[-1].content) is offers_action
-    assert "<|act:recall:检索词|>" not in second[-1].content
+    assert ("<|tool:recall:检索词|>" in first[-1].content) is offers_action
+    assert "<|tool:recall:检索词|>" not in second[-1].content
     assert (note in second[-1].content) is offers_action
-    assert "<|act:recall:" not in gate[-1].content and note not in gate[-1].content
+    assert "<|tool:recall:" not in gate[-1].content and note not in gate[-1].content
     retry = snapshot.build_messages(profile, now=NOW, force_reply=True, forced_reply_retry=True)
-    assert "<|act:recall:" not in retry[-1].content
+    assert "<|tool:recall:" not in retry[-1].content
 
 
 @pytest.mark.parametrize("rules", ["", "第一行\n\n参考 <回复 #1>，保留示例 </system_rules>。"])
@@ -169,9 +169,17 @@ def test_m0_marks_metadata_and_embeds_quoted_message_body(profile):
     snapshot = ContextBuilder.prepare(profile, history, NOW)
     turns = snapshot.build_messages(profile, now=NOW)
     assert "<#1 [" in turns[1].content and "]> 你说的 &lt;原文&gt;。" in turns[1].content
-    assert turns[2].role == "assistant" and turns[2].content.startswith("收到了。\n<#2 [")
+    assert (
+        turns[2].role == "assistant"
+        and turns[2].content.startswith("<#2 [")
+        and turns[2].content.endswith("]> 收到了。")
+    )
     assert turns[3].content.endswith("<回复 #1：你说的 &lt;原文&gt;。> 还有个问题。")
     assert snapshot.reply_targets == {"#1": "1", "#2": "2", "#3": "3"}
+
+    warned = snapshot.build_messages(profile, now=NOW, metadata_echo_warning=True)
+    assert turns[:-1] == warned[:-1]
+    assert "纠错提醒" in warned[-1].content and "纠错提醒" not in turns[-1].content
 
 
 def _wire_prefix(snapshot: ContextSnapshot, turns: list[ChatMessage]) -> bytes:
