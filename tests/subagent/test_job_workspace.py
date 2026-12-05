@@ -39,6 +39,34 @@ async def test_workspace_isolation_paths_quotas_and_tools(tmp_path: Path) -> Non
     assert not first.root.exists() and second.root.exists()
 
 
+def test_workspace_binary_io_and_resolution_use_same_boundaries(tmp_path: Path) -> None:
+    workspace = JobWorkspace(tmp_path, "bot", uuid4().hex, max_file_bytes=8, max_total_bytes=10)
+    workspace.prepare()
+    draft = "drafts/pixels.png"
+    data = b"\x89PNG\r\n\x1a\n"
+    workspace.write_bytes(draft, data)
+    assert workspace.read_bytes(draft) == data
+    assert workspace.resolve_path(draft) == workspace.root / draft
+    with pytest.raises(WorkspaceQuotaError):
+        workspace.write_bytes(draft, data + b"!")
+    with pytest.raises(WorkspaceQuotaError):
+        workspace.write_bytes("too-much", b"abc")
+    with pytest.raises(WorkspacePathError):
+        workspace.write_bytes("../escaped", b"bad")
+    (workspace.root / "link").symlink_to(workspace.root / draft)
+    (workspace.root / "linked-dir").symlink_to(workspace.root / "drafts", target_is_directory=True)
+    for path in ("link", "linked-dir/pixels.png", "../outside", str(workspace.root / draft)):
+        with pytest.raises(WorkspacePathError):
+            workspace.read_bytes(path)
+        with pytest.raises(WorkspacePathError):
+            workspace.resolve_path(path)
+    (workspace.root / draft).write_bytes(data + b"!")
+    with pytest.raises(WorkspaceQuotaError):
+        workspace.read_bytes(draft)
+    with pytest.raises(WorkspaceQuotaError):
+        workspace.resolve_path(draft)
+
+
 def test_skill_store_read_only_and_note_backup_rotation(tmp_path: Path) -> None:
     note = tmp_path / "note.md"
     skill = tmp_path / "SKILL.md"

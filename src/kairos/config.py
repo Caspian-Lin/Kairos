@@ -474,12 +474,12 @@ class DrawSubAgentConfig(_ConfigModel):
     enabled: bool = False
     backend: Literal["sd_cpp_server", "sd_cpp_cli"] = "sd_cpp_server"
     endpoint: str = "http://127.0.0.1:17860"
-    model: str = "sd-cpp-local"
+    model: str = Field(default="sd-cpp-local", min_length=1)
     require_empty_loras: bool = True
-    default_width: int = Field(default=512, gt=0)
-    default_height: int = Field(default=512, gt=0)
-    max_width: int = Field(default=1024, gt=0)
-    max_height: int = Field(default=1024, gt=0)
+    default_width: int = Field(default=512, ge=256, multiple_of=64)
+    default_height: int = Field(default=512, ge=256, multiple_of=64)
+    max_width: int = Field(default=1024, ge=256, multiple_of=64)
+    max_height: int = Field(default=1024, ge=256, multiple_of=64)
     default_steps: int = Field(default=20, gt=0)
     max_steps: int = Field(default=40, gt=0)
     default_cfg_scale: float = Field(default=3.0, gt=0)
@@ -491,6 +491,25 @@ class DrawSubAgentConfig(_ConfigModel):
     note_path: str = ""
     note_max_chars: int = Field(default=4000, gt=0)
     fallback_ack: str = "我去画一张，稍等一下。"
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        error = "Drawing endpoint must be an absolute HTTP(S) URL without credentials, query or fragment"
+        if any(char.isspace() or ord(char) <= 32 or char in "\\?#\x7f" for char in value):
+            raise ValueError(error)
+        try:
+            url = urlsplit(value)
+            if (
+                url.scheme in {"http", "https"}
+                and url.hostname
+                and url.username is None
+                and url.port != 0
+            ):
+                return value.rstrip("/")
+        except ValueError:
+            pass
+        raise ValueError(error)
 
     @model_validator(mode="after")
     def validate_generation_bounds(self) -> Self:

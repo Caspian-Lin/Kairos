@@ -422,7 +422,7 @@ bot:
 
     subagents: &subagents
       enabled: false
-      model: "" # 空值沿用 L2 模型槽
+      model: "" # 空值沿用 L2 模型槽。绘画自审需要支持视觉和工具调用的模型。
       max_concurrent_web_per_group: 2
       max_concurrent_draw_per_group: 1
       job_ttl_minutes: 15
@@ -438,15 +438,16 @@ bot:
         skill_path: ""
         fallback_ack: "我去查一下，稍等。"
       draw:
-        enabled: false # 预留，接入绘画运行器后生效
-        backend: sd_cpp_server
+        enabled: false # 同时开启 subagents.enabled 和 workspace.enabled。用 scripts/start_moss_server.sh 启动本地服务。
+        backend: sd_cpp_server # 当前实现的绘画后端
         endpoint: "http://127.0.0.1:17860"
         model: sd-cpp-local
-        require_empty_loras: true
+        require_empty_loras: true # 出图前后均要求服务的 LoRA 列表为空
         default_width: 512
         default_height: 512
         max_width: 1024
         max_height: 1024
+        # sd_cpp_server 的采样步数和 CFG 由服务端启动参数控制。
         default_steps: 20
         max_steps: 40
         default_cfg_scale: 3.0
@@ -454,8 +455,8 @@ bot:
         max_generations: 3
         max_turns: 10
         timeout_seconds: 300.0
-        skill_path: ""
-        note_path: ""
+        skill_path: "" # 空值使用内置只读绘画技能
+        note_path: "" # 可填写绘画笔记路径以启用迭代，模板见 docs/drawing/note.md
         note_max_chars: 4000
         fallback_ack: "我去画一张，稍等一下。"
 

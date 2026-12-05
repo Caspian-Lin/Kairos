@@ -48,6 +48,7 @@ class SubAgentToolOutput:
     images: tuple[MessageImage, ...] = ()
     stop: bool = False
     deliverable: dict[str, Any] | None = None
+    end_turn: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -32,6 +32,7 @@ from kairos.harness.gate import ModelGate
 from kairos.harness.tool_registry import ToolRegistry
 from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
 from kairos.llm.router import LLMRouter
+from kairos.llm.vision import supports_vision
 from kairos.memory import pg_store
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.memory.embedding import build_embedding_client
@@ -62,6 +63,12 @@ from kairos.protocols import (
 )
 from kairos.runtime.bot_instance import BotRuntime
 from kairos.sandbox.workspace import BotWorkspaceSandbox
+from kairos.subagent.draw_agent import (
+    GPU_DRAW_SLOT,
+    MAX_DRAW_IMAGE_BYTES,
+    DrawSubAgent,
+    SdCppServerBackend,
+)
 from kairos.subagent.manager import AsyncToolManager
 from kairos.subagent.types import SubAgentRunner
 from kairos.subagent.web_agent import TavilySearchProvider, WebSubAgent
@@ -154,6 +161,7 @@ class MultiBotManager:
         )
         self._inspiration_store = inspiration_store
         self._activity_http_client = activity_http_client
+        self._draw_http_client: httpx.AsyncClient | None = None
         self._image_activity = (
             AsyncImageGenActivity(OpenAICompatibleImageGen(activity_http_client))
             if activity_http_client is not None
@@ -240,30 +248,38 @@ class MultiBotManager:
                 trace_store=self.trace_store,
             )
         for profile in profiles:
-            tool_manager = None
-            if profile.subagents.enabled:
-                runners: dict[AsyncToolName, SubAgentRunner] = {}
-                web = profile.subagents.web
-                if web.enabled and self._activity_http_client is not None:
-                    runners["web"] = WebSubAgent(
-                        workers[profile.bot_id],
-                        profile.subagents.model or profile.chat_model_key,
-                        web,
-                        TavilySearchProvider(web, self._activity_http_client),
-                    )
-                tool_manager = AsyncToolManager(
-                    profile.bot_id,
-                    profile.subagents,
-                    runners,
-                    root=Path(profile.workspace.root_dir),
-                    store=self._store,
-                    trace_store=self.trace_store,
-                )
             workspace = (
                 BotWorkspaceSandbox(profile.bot_id, profile.workspace)
                 if profile.workspace.enabled
                 else None
             )
+            tool_manager = None
+            if profile.subagents.enabled:
+                runners: dict[AsyncToolName, SubAgentRunner] = {}
+                model = profile.subagents.model or profile.chat_model_key
+                web = profile.subagents.web
+                if web.enabled and self._activity_http_client is not None:
+                    runners["web"] = WebSubAgent(
+                        workers[profile.bot_id],
+                        model,
+                        web,
+                        TavilySearchProvider(web, self._activity_http_client),
+                    )
+                if profile.subagents.draw.enabled:
+                    runner = self._build_draw_runner(
+                        profile, workers[profile.bot_id], model, workspace
+                    )
+                    if runner is not None:
+                        runners["draw"] = runner
+                tool_manager = AsyncToolManager(
+                    profile.bot_id,
+                    profile.subagents,
+                    runners,
+                    root=Path(profile.workspace.root_dir),
+                    draw_max_file_bytes=min(MAX_DRAW_IMAGE_BYTES, profile.workspace.max_file_bytes),
+                    store=self._store,
+                    trace_store=self.trace_store,
+                )
             activities: list[ActivityPlugin] = []
             if workspace is not None:
                 if profile.activity.enabled and self._activity_http_client is not None:
@@ -432,12 +448,45 @@ class MultiBotManager:
         if (runtime := self.runtimes.get(self_id)) is not None:
             await runtime.handle_group_poke(group_id)
 
+    def _build_draw_runner(
+        self, profile: BotProfile, llm: LLMClient, model: str, workspace: BotWorkspaceSandbox | None
+    ) -> DrawSubAgent | None:
+        config = profile.subagents.draw
+        if workspace is None:
+            _log.warning("draw_workspace_required", bot_id=profile.bot_id)
+            return None
+        if config.backend != "sd_cpp_server":
+            _log.warning("draw_backend_unavailable", bot_id=profile.bot_id, backend=config.backend)
+            return None
+        if (model_config := profile.llm.get(model)) is not None and not supports_vision(
+            model_config
+        ):
+            _log.warning("draw_vision_model_required", bot_id=profile.bot_id, model_slot=model)
+            return None
+        if self._draw_http_client is None:
+            self._draw_http_client = httpx.AsyncClient(
+                trust_env=False, timeout=httpx.Timeout(None, connect=5.0)
+            )
+        backend = SdCppServerBackend(
+            config,
+            self._draw_http_client,
+            gpu_slot=GPU_DRAW_SLOT,
+            max_file_bytes=profile.workspace.max_file_bytes,
+        )
+        return DrawSubAgent(
+            llm, model, config, backend, workspace, persona_prompt=profile.persona_prompt
+        )
+
     async def shutdown(self) -> None:
         async with self._reload_lock:
             self._closing = True
             await self._context_idle.wait()
             embedding_clients, self._embedding_clients = self._embedding_clients, {}
-            await self._stop_runtimes(self.runtimes, self.memory_worker, embedding_clients)
+            try:
+                await self._stop_runtimes(self.runtimes, self.memory_worker, embedding_clients)
+            finally:
+                if self._draw_http_client is not None:
+                    await self._draw_http_client.aclose()
 
     @staticmethod
     async def _stop_runtimes(

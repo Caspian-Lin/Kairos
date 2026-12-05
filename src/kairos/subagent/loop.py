@@ -122,6 +122,8 @@ class PiStyleAgentLoop:
                             f"Arguments: {escape(arguments, quote=False)}\n{body}\n</tool_result>"
                         )
                         images.extend(output.images)
+                        if output.end_turn:
+                            break
                     messages.append(
                         ChatMessage(role="user", content="\n\n".join(blocks), images=tuple(images))
                     )

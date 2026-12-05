@@ -1759,13 +1759,16 @@ async def test_async_tool_callback_keeps_group_live_and_does_not_reenter(
     runner.run.assert_awaited_once()
 
 
-async def test_draw_callback_passes_approved_artwork_to_l2_and_sends_image(make_case, tmp_path):
-    from unittest.mock import AsyncMock
+async def test_draw_callback_passes_approved_artwork_to_l2_and_sends_image(
+    make_case, tmp_path, monkeypatch
+):
+    from base64 import b64encode
+    from io import BytesIO
 
     from PIL import Image
 
-    from kairos.subagent.manager import AsyncToolManager
-    from kairos.subagent.types import SubAgentRunResult
+    from kairos.config import LLMModelConfig
+    from kairos.llm.vision import prepare_images
 
     profile = _profile()
     profile.trigger_mode = "mention_only"
@@ -1773,58 +1776,129 @@ async def test_draw_callback_passes_approved_artwork_to_l2_and_sends_image(make_
     profile.workspace.root_dir = str(tmp_path)
     profile.subagents.enabled = True
     profile.subagents.draw.enabled = True
+    profile.subagents.model = "draw-vision"
+    generation_started = asyncio.Event()
+    group_caught_up = asyncio.Event()
+    receipt = asyncio.Event()
+    prompts = []
+    vision_config = LLMModelConfig(provider="openai", model="gpt-4o", api_key="test")
+    profile.llm = {profile.chat_model_key: vision_config, "draw-vision": vision_config}
+
+    def png(color):
+        buffer = BytesIO()
+        Image.new("RGB", (32, 32), color).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    drafts = [png("red"), png("blue")]
+
+    async def sd_cpp(_transport, request):
+        assert request.url.host == "127.0.0.1"
+        if request.url.path == "/sdapi/v1/loras":
+            return httpx.Response(200, json=[])
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "sd-cpp-local"}]})
+        assert request.url.path == "/v1/images/generations"
+        body = json.loads(request.content)
+        draft = drafts[len(prompts)]
+        prompts.append(body["prompt"])
+        generation_started.set()
+        await group_caught_up.wait()
+        return httpx.Response(200, json={"data": [{"b64_json": b64encode(draft).decode()}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", sd_cpp)
     case = make_case([profile])
     runtime = case.manager.runtimes[1]
+    assert runtime.async_tool_manager.has_capacity(_GROUP, "draw")
+    assert case.manager._draw_http_client.trust_env is False
     root = runtime.workspace.root
-    artwork = root / "artworks" / "cat.png"
-    artwork.parent.mkdir(parents=True)
-    Image.new("RGB", (32, 32)).save(artwork)
-    receipt = asyncio.Event()
 
     async def send_image(*_args, **_kwargs):
         receipt.set()
         return "artwork-receipt"
 
     case.sender.send_group_image = AsyncMock(side_effect=send_image)
-    runner = Mock(
-        run=AsyncMock(
-            return_value=SubAgentRunResult(
-                "画好了",
-                {"artwork_path": "artworks/cat.png", "review_notes": "通过"},
-            )
-        )
-    )
-    runtime.async_tool_manager = AsyncToolManager(
-        profile.bot_id,
-        profile.subagents,
-        {"draw": runner},
-        root=tmp_path,
-    )
 
-    async def reply(_slot, messages, **_overrides):
+    def call(name, **arguments):
+        return _result().model_copy(
+            update={"tool_calls": [ToolCall(id=name, name=name, arguments=arguments)]}
+        )
+
+    async def reply(slot, messages, **_overrides):
         tail = messages[-1]
+        if slot == "draw-vision":
+            assert profile.persona_prompt in messages[0].content
+            if not prompts:
+                return call("sd_generate", prompt="雨中的小猫")
+            [draft] = tail.images
+            assert draft.max_edge == 1024
+            assert draft.local_path.read_bytes() == drafts[len(prompts) - 1]
+            vision = await prepare_images(
+                case.manager._draw_http_client, vision_config, messages, asyncio.Semaphore(1)
+            )
+            assert vision[len(messages) - 1][0].msg_id == draft.msg_id
+            assert runtime.workspace.list_files() == []
+            if len(prompts) == 1:
+                return call("sd_generate", prompt="雨中全身小猫，四爪完整", rationale="首稿裁脚")
+            return call(
+                "finalize_artwork",
+                draft_path="drafts/draft_02.png",
+                caption="雨中小猫",
+                tags=["小猫"],
+                creative_notes="雨线衬托猫的暖色。",
+                review_notes="小猫数量、全身轮廓和雨景检查通过。",
+            )
         if "<tool_callback " in tail.content:
-            assert len(tail.images) == 1
-            assert tail.images[0].local_path == artwork
-            assert tail.images[0].allowed_root == root
-            assert "审阅说明：通过" in tail.content
-            return _result("小猫来了。<|act:image:artworks/cat.png|>")
-        return _result("<|tool:draw:小猫|>")
+            [image] = tail.images
+            assert image.allowed_root == root
+            assert image.local_path.read_bytes() == drafts[1]
+            vision = await prepare_images(
+                case.manager._draw_http_client, vision_config, messages, asyncio.Semaphore(1)
+            )
+            assert vision[len(messages) - 1][0].msg_id == image.msg_id
+            assert "小猫数量、全身轮廓和雨景检查通过" in tail.content
+            assert any("群聊继续 2" in message.content for message in messages)
+            return _result("小猫来了。")
+        return _result("我先画一稿。<|tool:draw:雨中的小猫|>")
 
     case.llm.chat_completion.side_effect = reply
-    await case.manager.handle_group_event(_event("origin", mention=True, text="画一只小猫"))
+    await case.manager.handle_group_event(_event("origin", mention=True, text="画一只雨中的小猫"))
     opening = await asyncio.wait_for(case.sends.get(), timeout=2)
-    assert opening[2] == "我去画一张，稍等一下。"
+    assert opening[2] == "我先画一稿。"
+    await asyncio.wait_for(generation_started.wait(), timeout=2)
+    assert not runtime.sessions[_GROUP].pipeline_lock.locked()
+    for index in range(3):
+        await case.manager.handle_group_event(
+            _event(f"chat-{index}", sender=100 + index, text=f"群聊继续 {index}")
+        )
+    group_caught_up.set()
     await asyncio.wait_for(receipt.wait(), timeout=2)
+    assert prompts == ["雨中的小猫", "雨中全身小猫，四爪完整"]
+    [entry] = runtime.workspace.list_files()
+    artwork = runtime.workspace.resolve_path(entry.rel_path)
     case.sender.send_group_image.assert_awaited_once_with(
         1,
         _GROUP,
         artwork,
         workspace_root=root,
         caption="小猫来了。",
-        reply_to_msg_id=None,
+        reply_to_msg_id="origin",
     )
-    assert runtime.sessions[_GROUP].buffer[-1].content == "小猫来了。 [图片:artworks/cat.png]"
+    assert runtime.sessions[_GROUP].buffer[-1].reply_to_msg_id == "origin"
+    await case.manager.shutdown()
+    assert case.manager._draw_http_client.is_closed
+
+
+def test_draw_is_not_registered_when_workspace_is_disabled(make_case) -> None:
+    profile = _profile()
+    profile.subagents.enabled = True
+    profile.subagents.draw.enabled = True
+    assert not profile.workspace.enabled
+    with capture_logs() as logs:
+        case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    assert not runtime.async_tool_manager.has_capacity(_GROUP, "draw")
+    assert any(record["event"] == "draw_workspace_required" for record in logs)
+    assert case.manager._draw_http_client is None
 
 
 async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(

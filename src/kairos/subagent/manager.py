@@ -41,6 +41,7 @@ class AsyncToolManager:
         runners: Mapping[AsyncToolName, SubAgentRunner],
         *,
         root: Path = Path("data/bots"),
+        draw_max_file_bytes: int | None = None,
         store: object = None,
         trace_store: PipelineTraceStore | None = None,
     ) -> None:
@@ -52,6 +53,7 @@ class AsyncToolManager:
             if config.enabled and getattr(config, name).enabled
         }
         self._root = root
+        self._draw_max_file_bytes = draw_max_file_bytes
         self._store = store if isinstance(store, ToolJobStore) else None
         self._trace_store = trace_store
         self._active: Counter[tuple[str, int, AsyncToolName]] = Counter()
@@ -100,7 +102,12 @@ class AsyncToolManager:
         if origin.bot_id != self.bot_id or not self.has_capacity(origin.group_id, tool.name):
             return None
         job_id = uuid4().hex
-        workspace = JobWorkspace(self._root, self.bot_id, job_id)
+        if tool.name == "draw" and self._draw_max_file_bytes is not None:
+            workspace = JobWorkspace(
+                self._root, self.bot_id, job_id, max_file_bytes=self._draw_max_file_bytes
+            )
+        else:
+            workspace = JobWorkspace(self._root, self.bot_id, job_id)
         now = datetime.now(UTC)
         job = ToolJobRecord(
             id=job_id,

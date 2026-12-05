@@ -77,9 +77,22 @@ class JobWorkspace:
             return [path.lstrip("/") for path, _ in self._entries(root)]
 
     def _read(self, root: int, path: str) -> str:
+        return self._read_binary(root, path).decode()
+
+    def _read_binary(self, root: int, path: str) -> bytes:
         *parents, name = self._parts(path)
         with _parent(root, parents) as parent:
-            return _read_bytes(parent, name, self._file_limit).decode()
+            return _read_bytes(parent, name, self._file_limit)
+
+    def read_bytes(self, path: str) -> bytes:
+        with self._open() as root:
+            return self._read_binary(root, path)
+
+    def resolve_path(self, path: str) -> Path:
+        *parents, name = self._parts(path)
+        with self._open() as root, _parent(root, parents) as parent:
+            _check_file(os.stat(name, dir_fd=parent, follow_symlinks=False), self._file_limit)
+            return self.root.joinpath(*parents, name)
 
     def read_file(self, path: str, offset: int = 0, limit: int = 80) -> str:
         if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 200:
@@ -88,9 +101,8 @@ class JobWorkspace:
             lines = self._read(root, path).splitlines()
         return "\n".join(lines[offset : offset + limit])[:12_000]
 
-    def _write(self, root: int, path: str, text: str) -> None:
+    def _write(self, root: int, path: str, data: bytes) -> None:
         *parents, name = self._parts(path)
-        data = text.encode()
         if len(data) > self._file_limit:
             raise WorkspaceQuotaError("Job file exceeds the per-file quota")
         entries = self._entries(root)
@@ -106,8 +118,11 @@ class JobWorkspace:
             _replace_bytes(parent, name, data)
 
     def write_file(self, path: str, text: str) -> None:
+        self.write_bytes(path, text.encode())
+
+    def write_bytes(self, path: str, data: bytes) -> None:
         with self._open(write=True) as root:
-            self._write(root, path, text)
+            self._write(root, path, data)
 
     def edit_file(self, path: str, target: str, replacement: str) -> None:
         with self._open(write=True) as root:
@@ -115,7 +130,7 @@ class JobWorkspace:
             index = text.find(target)
             if not target or index < 0 or text.find(target, index + 1) >= 0:
                 raise ValueError("Exact target must occur once")
-            self._write(root, path, text.replace(target, replacement, 1))
+            self._write(root, path, text.replace(target, replacement, 1).encode())
 
     def grep_files(self, query: str, use_regex: bool = False) -> list[str]:
         if not 1 <= len(query) <= 200:
@@ -154,7 +169,11 @@ class JobWorkspace:
                     # shutil uses directory descriptors and resists symlink replacement on Linux.
                     shutil.rmtree(name, dir_fd=jobs)
 
-    def tool_specs(self) -> list[SubAgentToolSpec]:
+    def tool_specs(self, *, read_only_dirs: frozenset[str] = frozenset()) -> list[SubAgentToolSpec]:
+        def check_writable(path: str) -> None:
+            if self._parts(path)[0] in read_only_dirs:
+                raise WorkspacePathError("This directory is reserved for tool output")
+
         async def list_files() -> SubAgentToolOutput:
             paths = await asyncio.to_thread(self.list_files)
             return SubAgentToolOutput(json.dumps(paths, ensure_ascii=False))
@@ -163,10 +182,12 @@ class JobWorkspace:
             return SubAgentToolOutput(await asyncio.to_thread(self.read_file, path, offset, limit))
 
         async def write_file(path: str, text: str) -> SubAgentToolOutput:
+            check_writable(path)
             await asyncio.to_thread(self.write_file, path, text)
             return SubAgentToolOutput("File written.")
 
         async def edit_file(path: str, target: str, replacement: str) -> SubAgentToolOutput:
+            check_writable(path)
             await asyncio.to_thread(self.edit_file, path, target, replacement)
             return SubAgentToolOutput("File edited.")
 
