@@ -23,7 +23,7 @@
 | `m1.snapshot_max_tokens` | `2400` | `Zone D-1` 工作台渲染预算（同时受 `token_budget // 10` 上界保护）。 |
 | `m2.warm_trigger_messages` | `0` | 非负整数；**`0` 关闭基于消息条数的周期预热**，避免“冷问漏召回”。 |
 | `m2.on_demand_recall_enabled` | `true` | 开启后在每次触发构建共享上下文前执行按需检索。 |
-| `m2.on_demand_timeout_seconds` | `2.0` | 按需检索超时秒数；超时或异常 fail-open 回退热缓存，不阻塞群聊。 |
+| `m2.on_demand_timeout_seconds` | `2.0` | 超时涵盖等待工作台锁及检索。超时或异常时沿用热缓存，群聊继续处理。 |
 | `m2.deep_recall_mode` | `"action"` | `"action"`（`<\|tool:recall:...\|>` 同步阻塞深挖并重调 L2，向下兼容 `<\|act:recall:...\|>`，推荐用于 `anya`）、`"tool"`（常驻 Function Calling `deep_recall_memory`，适用于 `strict`）、`"off"`（关闭深挖）。 |
 | `m2.embedding.*` | `enabled: false` | `provider`（`openai_compatible \| zhipu`）、`base_url`、`api_key`（空串不发认证头）、`model`、`dimensions`（`512` 或 `null` 自动适配本地固定维度服务）、`query_prefix`（仅拼在查询文本前，文档入库不拼）、`max_input_chars`（默认 `1200`，防本地 `llama.cpp` 超长整批报错）、`min_similarity`（默认 `0.56`，`bge` 建议标定至 `0.62` 左右）、`timeout_seconds`、`max_retries`、`batch_size`。 |
 | `l4a.idle_extract_seconds` / `idle_extract_min_messages` | `1800.0` / `6` | 群静默达阈值且未抽取消息数达标时触发空闲 `L4-a` 提取（`0` 关闭），缩短低频群事实进入 `M1` 的延迟。 |
@@ -73,9 +73,9 @@ flowchart TB
   * L1-b 沉默仅写 PG `decision_audit_logs`（`GATE_SILENT`）、`PipelineTraceStore` 与 `LogRingBuffer`，**绝不写入 `M0`**；`_gate_tail` 与 `l1b.reminder` 明确 `speak=false` 立即结束本轮、应发言时优先 `speak=true` 且通常留空 `react_intents=[]`。
   * `EmojiCatalogEntry` 新增 `caption` 字段，内置 41 QQ 系统表情 + 12 Unicode 表情（按情绪分桶优先排序，保证 `inject_limit=20` 时核心表情全覆盖），`observe()` 对 Unicode 反应自动通过 `chr()`/`unicodedata.name()` 解码，L1-c 匹配时同时读取 `name / mood / caption`；`MessageNormalizer` 将群友发来的 `face` 还原为 `[QQ表情:名称]`、保留 `mface`/`image` 摘要并附带图片供 VLM 直接识别。
 * **5 段式上下文、统一前标防模仿与 `tool` / `act` 协作（[context_builder.py](../../src/kairos/harness/context_builder.py)、[postprocess.py](../../src/kairos/harness/postprocess.py)）**：
-  * `Zone A`（系统头 + 固定顺序工具 Schema）、`Zone B`（Epoch 摘要）、`Zone C`（`user` 与 `assistant` 统一使用前置 `<#编号 [HH:MM]>` 头的只追加 `M0`，兼顾 Bot 时间感知与 `<回复 #编号>` 自引用）、`Zone D-1`（统一 `M1` 工作台 + 去重后的活跃说话人树印象）在同轮 `L1-b → L2` 间逐字节一致。
+  * `Zone A`（系统头 + 固定顺序工具 Schema）、`Zone B`（Epoch 摘要）、`Zone C`（`user` 与 `assistant` 统一使用前置 `<#编号 [HH:MM]>` 头的只追加 `M0`，兼顾 Bot 时间感知与 `<回复 #编号>` 自引用）、`Zone D-1`（统一 `M1` 工作台 + 去重后的活跃说话人树印象）构成同轮的共享快照。首次 `L1-b → L2` 使用同一模型槽且有效的静态系统头、工具和历史一致时，模型服务可以逐字节复用此前缀。表情回执追加历史以及深挖重调可以更新快照。
   * **元信息防模仿三层防线**：① `system_rules` 明示历史开头的 `<#编号 [时间]>` 与 `<回复 #编号：原文>` 均由系统标注、严禁输出或模仿；② `postprocess.py` 全量剥离前/尾标 `<#59 [12-05 18:16]>`、裸 `<#40>`、贴表情回执与 `<回复 #34：原文>`（`companion`/`strict` 均生效，保护 JSON/代码块）并标记 `stripped_metadata`；③ 一旦发生剥离，`GroupSession.recent_metadata_echo` 仅在下一轮 `Zone D-2` 注入一次瞬态纠错提醒（不破坏 `Zone A/B/C` KV 前缀），干净回复后自动清除。
-  * **`tool` vs `act` 协议解析**：`_MEMORY_ACTION` 同时支持 `<|tool:recall:...>`（主协议，同步阻塞）与 `<|act:recall:...>`（向下兼容），以及回复末尾附带的 `<|act:think:...>`（异步多跳）和 `<|act:note:...>`（短期目标便签）。在 `deep_recall_mode == "action"` 首轮，`Zone D-2` 引导缺事实时单独输出 `<|tool:recall:检索词|>`；`recall_deep` 完成后重建 `Zone D-1` 并在 `Zone D-2` 附加禁止再次输出 `<|tool:recall:...>` 尾注，保证最多重调 1 轮。
+  * **`tool` vs `act` 协议解析**：`_MEMORY_ACTION` 同时支持 `<|tool:recall:...>`（主协议，同步阻塞）与 `<|act:recall:...>`（向下兼容），以及回复末尾附带的 `<|act:think:...>`（异步多跳）和 `<|act:note:...>`（短期目标便签）。在 `deep_recall_mode == "action"` 首轮，`Zone D-2` 引导缺事实时单独输出 `<|tool:recall:检索词|>`；`recall_deep` 完成后重建 `Zone D-1` 并在 `Zone D-2` 附加检索结果及禁止再次深挖的尾注，保证最多重调 1 轮。树检索无命中或仅命中主题时，优先由 `l4c.model`（可回退至 `l4a.model`）参考主题目录改写最多三个查询词。
   * 在 `deep_recall_mode == "tool"` 下，`_configured_tools` 常驻挂载 `deep_recall_memory` 至 `Zone A`（移除旧 `_DEEP_REQUEST` 正则，同时保证 `Zone A` 工具 Schema 跨轮稳定）。
 
 ---
