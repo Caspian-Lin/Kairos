@@ -13,6 +13,7 @@ import httpx
 import pytest
 from aiohttp import ClientSession
 from conftest import FakeSender, FakeStore
+from runtime_config_fixture import runtime_config
 from structlog.testing import capture_logs
 
 from kairos import main as entry_point
@@ -23,7 +24,7 @@ from kairos.config import (
     GlobalConfig,
     OneBotWSConfig,
     PostgresConfig,
-    RateLimitConfig,
+    ScheduleConfig,
     WorkspaceConfig,
 )
 from kairos.gateway.onebot_ws import OneBotSendError, OneBotWSGateway
@@ -69,24 +70,25 @@ _REPLY = "收到，下次见。"
     ],
 )
 def test_online_greeting_time_buckets(hour: int, greeting: str) -> None:
-    assert bot_instance._online_greeting(hour) == greeting
+    assert bot_instance._online_greeting(hour, runtime_config(ScheduleConfig)) == greeting
 
 
 def _profile(bot_id: str = "first", self_id: int = 1) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id=bot_id,
         self_id=self_id,
         nickname=f"昵称 {bot_id}",
         persona_prompt=f"独立人设 {bot_id}",
         chat_model_key=f"{bot_id}-model",
         trigger_mode="all_with_veto",
-        coalesce=CoalesceConfig(
+        coalesce=runtime_config(
+            CoalesceConfig,
             calm_quiet_seconds=0,
             active_quiet_seconds=0,
             burst_quiet_seconds=0,
             fast_quiet_seconds=0,
         ),
-        rate_limit=RateLimitConfig(cooldown_seconds=0),
     )
 
 
@@ -200,6 +202,44 @@ async def make_case() -> AsyncIterator[Callable[[Sequence[BotProfile]], _Runtime
             return case
 
         yield create
+
+
+@pytest.mark.parametrize("greeting", ["在这里打招呼", ""])
+async def test_online_only_sends_configured_greeting(make_case, greeting: str) -> None:
+    profile = _profile()
+    profile.allowed_groups = [_GROUP]
+    settings = profile.schedule.online_greetings
+    settings.morning = settings.midday = settings.evening = greeting
+    case = make_case([profile])
+
+    await case.manager.runtimes[1].handle_online()
+
+    if greeting:
+        assert case.sends.get_nowait() == (1, _GROUP, greeting, None)
+    else:
+        case.sender.send_group_msg.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fallback_text", ["听到啦。", ""])
+async def test_addressed_empty_reply_only_sends_explicit_fallback(
+    make_case, fallback_text: str
+) -> None:
+    profile = _profile()
+    profile.empty_reply_fallback = fallback_text
+    profile.debug_groups = [_GROUP]
+    case = make_case([profile])
+    case.llm.chat_completion.return_value = _result("")
+
+    await case.manager.handle_group_event(_event("10", mention=True))
+    audit = await case.next_audit()
+
+    assert case.llm.chat_completion.await_count == 2
+    if fallback_text:
+        assert audit.final_reply == fallback_text
+        assert case.sends.get_nowait() == (1, _GROUP, fallback_text, None)
+    else:
+        assert audit.stale_action == "VETOED"
+        case.sender.send_group_msg.assert_not_awaited()
 
 
 async def test_reply_echo_updates_history_store_and_audit(make_case) -> None:
@@ -370,16 +410,28 @@ async def test_postprocess_stops_send_and_saves_audit(
     )
 
 
-@pytest.mark.parametrize(("delta", "action"), [(3, "SEND_WITH_REPLY"), (6, "DROP_STALE")])
+@pytest.mark.parametrize(
+    ("delta", "reference", "action", "target"),
+    [
+        (0, "#1", "SEND_WITH_REPLY", "earlier"),
+        (3, None, "SEND_WITH_REPLY", "first-part"),
+        (3, "#1", "SEND_WITH_REPLY", "earlier"),
+        (3, "#99", "SEND_WITH_REPLY", "first-part"),
+        (6, "#1", "DROP_STALE", None),
+    ],
+)
 async def test_ingress_during_inference_drives_stale_decision(
-    make_case, delta: int, action: str
+    make_case, delta: int, reference: str | None, action: str, target: str | None
 ) -> None:
     profile = _profile()
     profile.trigger_mode = "mention_only"
     case = make_case([profile])
+    case.store.load_recent_messages.return_value = [_history("earlier", 41, "U1:群友", "先前消息")]
     inference_started = asyncio.Event()
     release_inference = asyncio.Event()
     generated = f"{_REPLY}\n\n我还有个想法。"
+    if reference:
+        generated = f"<回复 {reference}> {generated}"
 
     async def reply(*_args, **_kwargs) -> LLMResult:
         inference_started.set()
@@ -391,25 +443,26 @@ async def test_ingress_during_inference_drives_stale_decision(
     await case.manager.handle_group_event(_event("last-part"))
     await asyncio.wait_for(inference_started.wait(), timeout=2)
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert session.seq == 2
+    assert session.seq == 3
     assert session.buffer[-1].last_msg_id == "last-part"
     for index in range(delta):
         await asyncio.wait_for(
             case.manager.handle_group_event(_event(str(index), sender=100 + index)), timeout=2
         )
-    assert session.seq == 2 + delta
+    assert session.seq == 3 + delta
     release_inference.set()
     record = await case.next_audit()
     await case.manager.shutdown()
 
     assert record.stale_action == action
-    if delta == 3:
+    assert record.target_msg_id == target
+    if target:
         assert case.sender.send_group_msg.await_args_list == [
-            ((1, _GROUP, _REPLY), {"reply_to_msg_id": "first-part"}),
+            ((1, _GROUP, _REPLY), {"reply_to_msg_id": target}),
             ((1, _GROUP, "我还有个想法。"), {"reply_to_msg_id": None}),
         ]
         assert record.final_reply == f"{_REPLY}\n我还有个想法。"
-        assert session.buffer[-2].reply_to_msg_id == "first-part"
+        assert session.buffer[-2].reply_to_msg_id == target
         assert session.buffer[-1].reply_to_msg_id is None
     else:
         case.sender.send_group_msg.assert_not_called()
@@ -508,9 +561,10 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     case = make_case([_gated_profile()])
     case.store.load_recent_messages.return_value = [_history("9", 43, "U1", "另一条")]
     valid = target in {"9", "10"}
+    reference = {"9": "#1", "10": "#2", "999": "#99"}.get(target)
     case.llm.chat_completion.side_effect = [
-        _gate_plan(False, target),
-        *([_gate_mapping(target)] if valid else []),
+        _gate_plan(False, reference),
+        *([_gate_mapping(reference)] if valid else []),
     ]
     await case.manager.handle_group_event(_event("10"))
     audit = await case.next_audit()
@@ -528,8 +582,14 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     else:
         case.sender.set_msg_emoji_like.assert_not_awaited()
     session = case.manager.runtimes[1].sessions[_GROUP]
-    assert [message.msg_id for message in session.buffer] == ["9", "10"]
-    assert [call.args[0].msg_id for call in case.store.save_message.await_args_list] == ["10"]
+    assert [message.msg_id for message in session.buffer if message.event_kind == "message"] == [
+        "9",
+        "10",
+    ]
+    written = [call.args[0] for call in case.store.save_message.await_args_list]
+    assert [message.event_kind for message in written] == (
+        ["message", "reaction"] if valid else ["message"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -537,8 +597,8 @@ async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, ta
     [
         (_REPLY, "reply", "SEND_DIRECT", None),
         ("<|act:silent|>", "silent", "VETOED", None),
-        ("<|act:react:m10:76|>", "react", "MAIN_REACT", "10"),
-        ("<|act:react:m999:76|>", "react", "MAIN_REACT_INVALID", "999"),
+        ("<|act:react:#1:76|>", "react", "MAIN_REACT", "10"),
+        ("<|act:react:#999:76|>", "react", "MAIN_REACT_INVALID", None),
     ],
 )
 async def test_gate_pass_keeps_the_main_models_action_choice(
@@ -556,14 +616,17 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     calls = case.llm.chat_completion.await_args_list
     assert [call.args[0] for call in calls] == ["gate", "first-model"]
     prompt = calls[1].args[1][-1].content
-    assert "初筛理由" in prompt and "<|act:think:线索|>" in prompt
-    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
+    assert "初筛理由" in prompt
+    assert "<|act:think:线索|>" not in prompt
+    assert calls[0].args[1][1:-1] == calls[1].args[1][1:-1]
     assert (audit.action_type, audit.stale_action, audit.target_msg_id) == (action, outcome, target)
     assert audit.main_vetoed is (action == "silent")
-    ids = [call.args[0].msg_id for call in case.store.save_message.await_args_list]
+    messages = [call.args[0] for call in case.store.save_message.await_args_list]
+    ids = [message.msg_id for message in messages if message.event_kind == "message"]
     assert ids == (["10", "1001"] if action == "reply" else ["10"])
     if outcome == "MAIN_REACT":
         case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76")
+        assert messages[-1].event_kind == "reaction" and messages[-1].reply_to_msg_id == "10"
     else:
         case.sender.set_msg_emoji_like.assert_not_awaited()
 
@@ -572,13 +635,13 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     ("responses", "expected_outcome"),
     [
         (
-            [_gate_plan(False, "10"), _gate_mapping("10")],
+            [_gate_plan(False, "#1"), _gate_mapping("#1")],
             "GATE_REACT_FAILED",
         ),
         (
             [
                 _gate_plan(),
-                _result("<|act:react:m10:76|>"),
+                _result("<|act:react:#1:76|>"),
             ],
             "MAIN_REACT_FAILED",
         ),
@@ -895,7 +958,7 @@ async def test_cold_context_load_retries_before_replaying_history_if_watermark_q
 
 async def test_proactive_receipt_does_not_block_next_chat_turn(tmp_path: Path, make_case) -> None:
     profile = _profile()
-    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     profile.activity.enabled = True
     profile.activity.quiet_window_minutes = (0, 5)
     case = make_case([_profile()])
@@ -1036,10 +1099,10 @@ async def test_main_keeps_private_rss_urls_out_of_httpx_request_logs(
 ) -> None:
     subscription = "synthetic-rss-subscription"
     profile = _profile()
-    profile.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    profile.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     profile.activity.enabled = True
     profile.activity.rss_feeds = [f"https://feeds.invalid/rss?subscription={subscription}"]
-    profile.worker_model_key = "worker"
+    profile.activity_model_key = "worker"
     workspace = BotWorkspaceSandbox(profile.bot_id, profile.workspace)
     controller = entry_point.RestartController()
     received = []
@@ -1091,7 +1154,12 @@ async def test_enabled_tools_share_the_gate_and_main_snapshot(make_case) -> None
     calls = case.llm.chat_completion.await_args_list
     assert calls[0].kwargs["tools"] == calls[1].kwargs["tools"] == [tool]
     assert calls[0].kwargs["tool_choice"] == "none"
-    assert calls[0].args[1][:-1] == calls[1].args[1][:-1]
+    gate, main = [call.args[1] for call in calls]
+    assert gate[1:-1] == main[1:-1]
+    assert (
+        gate[0].content.partition("</system_rules>")[2]
+        == main[0].content.partition("</system_rules>")[2]
+    )
     (trace,) = case.traces.list_recent()
     assert trace.outcome == "SEND_DIRECT"
     assert [step.stage for step in trace.steps] == list(bot_instance._TRACE_STAGES)
@@ -1121,7 +1189,7 @@ async def test_tracing_keeps_short_circuits_and_errors(make_case, mode: str) -> 
     if mode == "silent":
         case.llm.chat_completion.return_value = _gate_plan(False)
     if mode == "react":
-        case.llm.chat_completion.side_effect = [_gate_plan(False, "10"), _gate_mapping("10")]
+        case.llm.chat_completion.side_effect = [_gate_plan(False, "#1"), _gate_mapping("#1")]
     if mode == "error":
         case.llm.chat_completion.side_effect = [_gate_plan(), OSError("offline")]
     await case.manager.handle_group_event(_event("10"))
@@ -1147,7 +1215,7 @@ async def test_reload_switches_profile_on_same_websocket_and_rolls_back(
 ) -> None:
     old, new = _profile(), _profile("second", 1)
     old.allowed_groups = new.allowed_groups = [_GROUP]
-    new.workspace = WorkspaceConfig(enabled=True, root_dir=str(tmp_path))
+    new.workspace = runtime_config(WorkspaceConfig, enabled=True, root_dir=str(tmp_path))
     case = make_case([old])
     gateway = OneBotWSGateway(OneBotWSConfig(port=0), case.manager.handle_group_event)
     gateway.on_bot_online = case.manager.handle_bot_online

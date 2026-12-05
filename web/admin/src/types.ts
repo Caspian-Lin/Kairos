@@ -2,20 +2,25 @@ export type StepStatus = "ok" | "skipped" | "filtered" | "error";
 
 export type StageKey =
   | "L0_ingest"
+  | "onebot_event"
+  | "L0_coalesce"
   | "L1a_rule_gate"
   | "L1b_model_gate"
   | "L1c_reaction"
   | "hot_memory_and_tools"
+  | "shared_context"
   | "L2_context_build"
   | "main_llm"
   | "postprocess"
   | "L3_stale_check"
-  | "dispatch";
+  | "dispatch"
+  | "archive";
 
 export interface PipelineStep {
   stage: StageKey | string;
   status: StepStatus;
   latency_ms: number;
+  offset_ms?: number | null;
   detail: Record<string, unknown>;
 }
 
@@ -30,6 +35,7 @@ export interface ContextTurn {
   content: string;
   tokens?: number;
   image_count?: number;
+  stage_tail?: boolean;
 }
 
 export interface RequestContext {
@@ -54,10 +60,77 @@ export interface PipelineTrace {
   sender_alias: string;
   input_preview: string;
   started_at: string;
+  event_type?: string;
   total_latency_ms: number;
   outcome: string;
   steps: PipelineStep[];
   request_context?: RequestContext | null;
+  operations?: PipelineOperation[];
+}
+
+export interface OperationTiming {
+  started_at: string;
+  marks: Record<string, number>;
+  status: string;
+  http_status?: number;
+  streaming?: boolean;
+  text_chunks?: number;
+  error_type?: string;
+  error?: string;
+  exception_type?: string;
+  error_detail?: string;
+}
+
+export interface ModelAttempt extends OperationTiming {
+  retry_scheduled?: boolean;
+  request_json?: unknown;
+  response_json?: unknown;
+  response_events?: unknown[];
+  response_events_truncated?: boolean;
+}
+
+export interface PipelineOperation extends OperationTiming {
+  kind: "llm" | "onebot" | "postgres" | "tool";
+  name: string;
+  stage: string;
+  model?: string;
+  provider?: string;
+  api_format?: string;
+  request_context?: RequestContext;
+  request_options?: Record<string, unknown>;
+  output?: string;
+  tool_calls?: unknown[];
+  prompt_tokens?: number | null;
+  completion_tokens?: number | null;
+  attempts?: ModelAttempt[];
+  msg_id?: string;
+  retcode?: number;
+  row_id?: string;
+  write_result?: "duplicate";
+  write_record?: Record<string, unknown>;
+  group_message?: {
+    group_id: string;
+    segments: string[];
+    preview: string;
+    reply_to_msg_id: string | null;
+  };
+}
+
+export interface HistoryMessage {
+  id: string;
+  msg_id: string;
+  reply_to_msg_id: string | null;
+  sender_qq: string;
+  sender_alias: string;
+  content: string;
+  is_bot: boolean;
+  created_at: string;
+  event_kind: "message" | "reaction";
+}
+
+export interface HistoryPage {
+  messages: HistoryMessage[];
+  next_before: string | null;
 }
 
 export interface LogEntry {
@@ -74,11 +147,15 @@ export interface BotGroupStatus {
   group_id: number;
   group_id_text?: string;
   coalesce_tier?: "calm" | "active" | "burst" | "fast";
+  coalesce_pending?: boolean;
+  quiet_wait_seconds?: number;
+  max_wait_seconds?: number;
   inbound_rate_per_min?: number;
   rpm_utilization?: number;
   gate_deferred?: boolean;
   buffered_messages: number;
   estimated_tokens: number;
+  estimated_input_tokens?: number;
 }
 
 export interface GateStats {
@@ -171,30 +248,43 @@ export interface ConfigYaml {
   diagnostic: YamlDiagnostic | null;
 }
 
+export type ModelPromptStage = "l1b" | "l1c" | "l2" | "l4a" | "l4b" | "l4c" | "l4d";
+
 export interface ActiveBotConfig {
   source: string;
   bot_id: string;
-  preset: "anya" | "strict" | null;
+  preset: "anya" | "strict";
   nickname: string;
   trigger_mode: "mention_only" | "all_with_veto";
   trigger_names: string[];
   prompt_style: "companion" | "strict";
   persona_prompt: string;
-  instruction_reminder: string;
+  system_rules?: Partial<Record<ModelPromptStage, string>> | string;
+  system_reminders?: { l1c: string; l2: string };
   allowed_group_ids: string[];
   gate: {
     enabled: boolean;
-    persona_card: string;
     decision_prompt: string;
-    recent_messages_limit: number;
     timeout_seconds: number;
+    response_headers_retries?: number;
+    first_text_timeout_seconds?: number;
     fail_open: boolean;
   };
-  model_roles: { chat: string; gate: string | null; reaction: string | null; worker: string | null };
+  reaction?: { recent_messages_limit: number; timeout_seconds: number };
+  model_roles: {
+    chat: string;
+    gate: string | null;
+    reaction: string | null;
+    l4a?: string | null;
+    l4b?: string | null;
+    l4c?: string | null;
+    l4d?: string | null;
+    activity?: string | null;
+  };
   model_slots: { slot: string; provider: string; format: string; model: string }[];
 }
 
-export type ViewKey = "traces" | "logs" | "config" | "context" | "control" | "workspace" | "memory";
+export type ViewKey = "traces" | "logs" | "config" | "context" | "control" | "workspace" | "memory" | "history";
 
 export type MemoryScope = "group" | "user";
 export type MemoryBudget = 10 | 30;

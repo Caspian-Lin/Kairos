@@ -8,6 +8,7 @@ from threading import Event
 import httpx
 import pytest
 from PIL import Image
+from runtime_config_fixture import runtime_config
 
 from kairos.config import BotProfile, LLMAPIFormat, LLMModelConfig, LLMProvider
 from kairos.harness.context_builder import ContextBuilder
@@ -40,7 +41,9 @@ def _gif() -> bytes:
 async def test_qq_image_reaches_vision_model_as_resized_first_frame(
     provider: LLMProvider, api_format: LLMAPIFormat, model: str
 ) -> None:
-    profile = BotProfile(bot_id="1", self_id=10, nickname="Anya", persona_prompt="你叫 Anya")
+    profile = runtime_config(
+        BotProfile, bot_id="1", self_id=10, nickname="Anya", persona_prompt="你叫 Anya"
+    )
     now = datetime.now(UTC)
     event = RawGroupEvent(
         self_id=10,
@@ -65,7 +68,7 @@ async def test_qq_image_reaches_vision_model_as_resized_first_frame(
     assert followup is not None
     combined, merged = coalesce_message([message], followup)
     assert merged and combined.images == message.images
-    turns = ContextBuilder.build_messages(profile, [combined], [], now)
+    turns = ContextBuilder.prepare(profile, [combined], now).build_messages(profile, now=now)
     requested = []
 
     def complete(request: httpx.Request) -> httpx.Response:
@@ -102,7 +105,12 @@ async def test_qq_image_reaches_vision_model_as_resized_first_frame(
             image_data = parts[-1]["image_url"]["url"].removeprefix("data:image/jpeg;base64,")
             response = {"choices": [{"message": {"content": "红色"}}]}
 
-        assert "这是什么颜色" in parts[0]["text"] and "m30" in parts[-2]["text"]
+        assert (
+            "这是什么颜色" in body["contents"][-2]["parts"][0]["text"]
+            if api_format == "gemini_generate_content"
+            else "这是什么颜色" in repr(body)
+        )
+        assert parts[-2]["text"] == "群消息 #1 的图片"
         with Image.open(BytesIO(base64.b64decode(image_data))) as image:
             assert image.format == "JPEG" and image.size == (768, 384)
             assert image.getpixel((0, 0)) == (254, 0, 0)

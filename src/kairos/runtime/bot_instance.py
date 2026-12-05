@@ -16,14 +16,20 @@ from zoneinfo import ZoneInfo
 
 import structlog
 
-from kairos.config import BotProfile
+from kairos.config import BotProfile, ScheduleConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError
 from kairos.harness.compactor import DefaultContextCompactor, estimate_tokens
 from kairos.harness.context_builder import ContextBuilder, ContextSnapshot
 from kairos.harness.emoji_catalog import EmojiCatalogManager
 from kairos.harness.gate import ModelGate
 from kairos.harness.normalizer import build_roster, clean_nickname
-from kairos.harness.postprocess import SILENT_ACTION, process_llm_output, split_reply_bubbles
+from kairos.harness.postprocess import (
+    SILENT_ACTION,
+    process_llm_output,
+    split_reply_bubbles,
+    split_reply_target,
+    strip_chat_prefixes,
+)
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.models import (
@@ -59,6 +65,7 @@ from kairos.protocols import (
     ActivityPlugin,
     ContextCompactor,
     GateHook,
+    GroupHistoryStore,
     InspirationStore,
     LLMClient,
     MessageStore,
@@ -73,10 +80,16 @@ from kairos.runtime.fsm import BioRhythmFSM
 from kairos.runtime.group_session import GroupSession, RuntimeGateHook
 from kairos.runtime.stale_check import evaluate_stale
 from kairos.telemetry.audit_logger import AuditLogger
-from kairos.telemetry.trace_store import PipelineTraceStore
+from kairos.telemetry.operations import (
+    Operation,
+    capture_operations,
+    set_operation_stage,
+    start_operation,
+    track_write,
+)
+from kairos.telemetry.trace_store import PipelineEvent, PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
-_GREETING_TIMEZONE = ZoneInfo("Asia/Shanghai")
 _MEDIA_ACTION = re.compile(r"<\|act:(image|sticker):([^|\r\n]*)\|>")
 _DEEP_RECALL = ToolDefinition(
     name="deep_recall_memory",
@@ -93,16 +106,18 @@ _DEEP_REQUEST = re.compile(
 )
 
 
-def _online_greeting(hour: int) -> str:
+def _online_greeting(hour: int, schedule: ScheduleConfig) -> str:
+    greetings = schedule.online_greetings
     if 5 <= hour < 11:
-        return "早上好"
+        return greetings.morning
     if 11 <= hour < 18:
-        return "中午好"
-    return "晚上好"
+        return greetings.midday
+    return greetings.evening
 
 
-def _missing_reply(content: str) -> bool:
+def _missing_reply(content: str, *, strict: bool) -> bool:
     text = content.strip()
+    _, text = split_reply_target(text if strict else strip_chat_prefixes(text))
     return text in {"", SILENT_ACTION} or text.startswith("<|act:react:")
 
 
@@ -121,16 +136,20 @@ def _group_error_detail(error: Exception) -> str:
 
 
 _TRACE_STAGES = (
+    "onebot_event",
     "L0_ingest",
+    "L0_coalesce",
     "L1a_rule_gate",
+    "hot_memory_and_tools",
+    "shared_context",
     "L1b_model_gate",
     "L1c_reaction",
-    "hot_memory_and_tools",
     "L2_context_build",
     "main_llm",
     "postprocess",
     "L3_stale_check",
     "dispatch",
+    "archive",
 )
 
 
@@ -147,6 +166,7 @@ class _TurnTrace:
         self.trace = None
         self.active: str | None = None
         self.started = received_at
+        self.ingested_ms = ingested_ms
         self.received_at = received_at
         self.trace_id = uuid4().hex
         self.message = message
@@ -167,17 +187,20 @@ class _TurnTrace:
                 input_preview=message.content[:320],
                 started_at=datetime.now(UTC) - timedelta(seconds=max(0, monotonic() - received_at)),
                 steps=[
+                    PipelineStep(stage="onebot_event", status="ok", offset_ms=0),
                     PipelineStep(
                         stage="L0_ingest",
                         status="ok",
                         latency_ms=ingested_ms,
+                        offset_ms=0,
                         detail=ingest_detail or {},
-                    )
+                    ),
                 ],
             )
 
     def start(self, stage: str) -> None:
         self.active = stage
+        set_operation_stage(stage)
         if self.trace is not None:
             self.started = monotonic()
 
@@ -186,6 +209,7 @@ class _TurnTrace:
         status: Literal["ok", "skipped", "filtered", "error"] = "ok",
         *,
         latency_ms: int | None = None,
+        offset_ms: int | None = None,
         **detail: Any,
     ) -> None:
         stage = self.active
@@ -216,10 +240,14 @@ class _TurnTrace:
                     latency_ms=int((monotonic() - self.started) * 1000)
                     if latency_ms is None
                     else latency_ms,
+                    offset_ms=max(0, int((self.started - self.received_at) * 1000))
+                    if offset_ms is None
+                    else offset_ms,
                     detail=detail,
                 )
             )
         self.active = None
+        set_operation_stage("")
 
     def set_step_detail(self, stage: str, **detail: Any) -> None:
         if self.trace is None:
@@ -229,9 +257,9 @@ class _TurnTrace:
                 step.detail.update(detail)
                 return
 
-    def finish(self, outcome: str, store: PipelineTraceStore | None) -> None:
+    def finish(self, outcome: str) -> None:
         latency_ms = int((monotonic() - self.received_at) * 1000)
-        if self.trace is not None and store is not None:
+        if self.trace is not None:
             self.trace.outcome = outcome
             self.trace.total_latency_ms = latency_ms
             steps = {step.stage: step for step in self.trace.steps}
@@ -239,10 +267,10 @@ class _TurnTrace:
                 steps[stage] if stage in steps else PipelineStep(stage=stage, status="skipped")
                 for stage in _TRACE_STAGES
             ]
-            try:
-                store.record(self.trace)
-            except Exception as exc:  # noqa: BLE001 - Telemetry cannot interrupt chat.
-                _log.warning("pipeline_trace_write_failed", error_type=type(exc).__name__)
+        self.outcome = outcome
+        self.latency_ms = latency_ms
+
+    def log(self) -> None:
         prefix = (f"FSM:{self.fsm_state}",)
         _log.info(
             "pipeline_decision",
@@ -251,13 +279,13 @@ class _TurnTrace:
             group_id=self.message.group_id,
             msg_id=self.message.last_msg_id,
             fsm_state=self.fsm_state,
-            outcome=outcome,
-            decision_branch="->".join((*prefix, *self.branch, outcome)),
+            outcome=self.outcome,
+            decision_branch="->".join((*prefix, *self.branch, self.outcome)),
             gate_action=self.gate_action,
             vetoed=self.vetoed,
             stale_action=self.stale_action,
             sent_bubbles=self.sent_bubbles,
-            latency_ms=latency_ms,
+            latency_ms=self.latency_ms,
         )
 
 
@@ -337,10 +365,10 @@ class BotRuntime:
     async def handle_online(self) -> None:
         self.start_background()
         if not self._closing and self.profile.allowed_groups and self.fsm.allows_proactive_share():
-            hour = datetime.now(_GREETING_TIMEZONE).hour
-            await self._send_status(
-                self.profile.allowed_groups[0], _online_greeting(hour), "online"
-            )
+            schedule = self.profile.schedule
+            hour = datetime.now(ZoneInfo(schedule.timezone)).hour
+            if greeting := _online_greeting(hour, schedule).strip():
+                await self._send_status(self.profile.allowed_groups[0], greeting, "online")
 
     async def handle_group_poke(self, group_id: int) -> None:
         reply = self.profile.poke_reply.strip()
@@ -411,7 +439,12 @@ class BotRuntime:
             return
         message, _ = session.ingest_event(event, self._hosted_bot_ids)
         if message is not None:
-            self._schedule_write(message)
+            ingest_timing = (
+                Operation("postgres", "group_messages", stage="L0_ingest")
+                if self._trace_store is not None
+                else None
+            )
+            ingest_task = self._schedule_write(message, ingest_timing)
             if self._memory_worker is not None and (
                 self.profile.memory.enabled
                 or self.profile.compaction.enabled
@@ -441,6 +474,7 @@ class BotRuntime:
                     received_at,
                     int((monotonic() - received_at) * 1000) if self._trace_store is not None else 0,
                     queued_generation=session.context_generation,
+                    ingest_write=(ingest_timing, ingest_task) if ingest_timing else None,
                 ),
                 slot_utilization=self._slot_utilization(),
             )
@@ -468,12 +502,31 @@ class BotRuntime:
             return
         self.background_started = True
         self._start_background(self.emoji_catalog.initialize(), "emoji_catalog")
+        if isinstance(self._store, GroupHistoryStore):
+            self._start_background(self._warm_group_history(self._store), "group_history_warmup")
         if self._memory_worker is not None and self.profile.memory.enabled:
             self._memory_worker.start_adaptive_jobs(self.profile)
-            if self.profile.memory.dreaming_mode != "off":
+            if self.profile.dreaming_model_key and self.profile.memory.dreaming_mode != "off":
                 self._dreaming_task = asyncio.create_task(self._dreaming_loop())
         if self.slow_brain is not None:
             self.slow_brain.start()
+
+    async def _warm_group_history(self, store: GroupHistoryStore) -> None:
+        groups = await store.list_history_groups(
+            self.profile.bot_id, self.profile.allowed_groups, 24
+        )
+        for group_id in groups:
+            if self._closing:
+                break
+            try:
+                await self._get_session(group_id)
+            except Exception as exc:  # noqa: BLE001 - One unavailable group must not block the rest.
+                _log.warning(
+                    "group_history_warmup_failed",
+                    bot_id=self.profile.bot_id,
+                    group_id=group_id,
+                    error_type=type(exc).__name__,
+                )
 
     async def handle_emoji_like_notice(self, event: EmojiLikeNoticeEvent) -> None:
         if (
@@ -490,7 +543,8 @@ class BotRuntime:
         if utilization is None:
             return 0.0
         profile = self.profile
-        return float(utilization(profile.gate_model_key or profile.chat_model_key))
+        model_key = profile.gate_model_key if profile.gate.enabled else profile.chat_model_key
+        return float(utilization(model_key)) if model_key else 0.0
 
     async def run_dreaming_due(
         self, now: datetime | None = None, *, jitter_seconds: float = 0.0
@@ -499,6 +553,7 @@ class BotRuntime:
         if (
             worker is None
             or not self.profile.memory.enabled
+            or not self.profile.dreaming_model_key
             or self.profile.memory.dreaming_mode == "off"
         ):
             return False
@@ -559,13 +614,19 @@ class BotRuntime:
         rate = self._slot_utilization()
         rows: list[dict[str, int | float | str | bool]] = []
         for session in self.sessions.values():
-            status = session.coalescer.status(slot_utilization=rate)
+            status = session.coalescer.status(slot_utilization=rate, scheduled=True)
             rows.append(
                 {
                     "group_id": session.group_id,
                     "buffered_messages": len(session.buffer),
                     "estimated_tokens": self._context_size(session),
+                    "estimated_input_tokens": self.preview_context(session.group_id)[
+                        "total_tokens"
+                    ],
                     "coalesce_tier": status.tier,
+                    "coalesce_pending": status.pending,
+                    "quiet_wait_seconds": status.quiet_wait_seconds,
+                    "max_wait_seconds": status.max_wait_seconds,
                     "inbound_rate_per_min": status.inbound_rate_per_min,
                     "rpm_utilization": status.rpm_utilization,
                     "gate_deferred": status.gate_deferred,
@@ -582,10 +643,10 @@ class BotRuntime:
         history = list(session.buffer) if session else []
         group_id = session.group_id if session else group_id
         decision = self._gate_decisions.get(group_id) if group_id is not None else None
-        tools = self._configured_tools()
+        latest_user = next((message for message in reversed(history) if not message.is_bot), None)
+        tools = self._tools_for(latest_user)
         memory = self._working_memory(session, history) if session else WarmMemory()
         snapshot = self._prepare_context(group_id, history, memory, tools)
-        latest_user = next((message for message in reversed(history) if not message.is_bot), None)
         return {
             **ContextBuilder.inspect_context(
                 self.profile,
@@ -644,23 +705,17 @@ class BotRuntime:
             return await asyncio.create_task(persist())
 
         self._pending_resets[group_id] += 1
+        event = PipelineEvent(
+            self._trace_store, self.profile.bot_id, group_id, "reset", "手动重置 M0"
+        )
         try:
-            async with session.pipeline_lock:
-                before_count, before_tokens = len(session.buffer), self._context_size(session)
-                evicted = list(session.buffer)
-                await session.reset_context_durably(save_watermark)
-                self._gate_decisions.pop(group_id, None)
-                self._schedule_extraction(group_id, evicted)
-                result = ContextOperationResult(
-                    bot_id=self.profile.bot_id,
-                    group_id=group_id,
-                    operation="reset",
-                    status="succeeded",
-                    before_tokens=before_tokens,
-                    after_tokens=self._context_size(session),
-                    cleared_messages=before_count,
-                    context_generation=session.context_generation,
-                )
+            with (
+                event.run(),
+                event.step("epoch_watermark", clear_hot_memory=clear_hot_memory) as step,
+            ):
+                result = await self._reset_group_history(session, save_watermark)
+                step.detail.update(result.model_dump(mode="json"))
+                event.outcome = "CONTEXT_RESET"
         finally:
             self._pending_resets[group_id] -= 1
             if self._pending_resets[group_id] == 0:
@@ -668,12 +723,50 @@ class BotRuntime:
         _log.info("manual_context_reset", **result.model_dump(mode="json"))
         return result
 
+    async def _reset_group_history(
+        self,
+        session: GroupSession,
+        save_watermark: Callable[[ContextSummary], Awaitable[ContextSummary]],
+    ) -> ContextOperationResult:
+        group_id = session.group_id
+        async with session.pipeline_lock:
+            before_count, before_tokens = len(session.buffer), self._context_size(session)
+            evicted = list(session.buffer)
+            await session.reset_context_durably(save_watermark)
+            self._gate_decisions.pop(group_id, None)
+            self._schedule_extraction(group_id, evicted)
+            return ContextOperationResult(
+                bot_id=self.profile.bot_id,
+                group_id=group_id,
+                operation="reset",
+                status="succeeded",
+                before_tokens=before_tokens,
+                after_tokens=self._context_size(session),
+                cleared_messages=before_count,
+                context_generation=session.context_generation,
+            )
+
     async def manual_compact_group_context(self, group_id: int) -> ContextOperationResult:
         store, compactor = self._summary_store, self._compactor
         if store is None or compactor is None:
             raise RuntimeError("Context compaction requires a summary store and compactor")
         session = await self._manual_session(group_id)
-        async with session.pipeline_lock:
+        event = PipelineEvent(
+            self._trace_store, self.profile.bot_id, group_id, "epoch", "手动压缩 M0"
+        )
+        with event.run():
+            async with session.pipeline_lock:
+                return await self._compact_group_history(session, compactor, store, event)
+
+    async def _compact_group_history(
+        self,
+        session: GroupSession,
+        compactor: ContextCompactor,
+        store: SummaryStore,
+        event: PipelineEvent,
+    ) -> ContextOperationResult:
+        group_id = session.group_id
+        with event.step("epoch_compact", trigger="manual") as step:
             before_count, before_tokens = len(session.buffer), self._context_size(session)
             messages, summaries = session.snapshot_for_manual_compaction()
             if isinstance(compactor, DefaultContextCompactor):
@@ -684,21 +777,28 @@ class BotRuntime:
                 outcome = await compactor.compact_with_outcome(
                     self.profile, group_id, messages, summaries
                 )
-            summary = outcome.summary
-            if summary is not None:
-                await self._apply_epoch(session, outcome, store)
-            return ContextOperationResult(
-                bot_id=self.profile.bot_id,
-                group_id=group_id,
-                operation="compact",
-                status=outcome.status,
-                attempts=outcome.attempts,
-                before_tokens=before_tokens,
-                after_tokens=self._context_size(session),
-                cleared_messages=max(0, before_count - len(session.buffer)),
-                summary_preview=summary.summary_text[:2000] if summary is not None else "",
-                context_generation=session.context_generation,
+            step.detail.update(
+                messages=len(messages), attempts=outcome.attempts, result=outcome.status
             )
+            if outcome.summary is None:
+                step.status = "filtered"
+        summary = outcome.summary
+        if summary is not None:
+            with event.step("epoch_commit", evicted=len(outcome.evicted_messages)):
+                await self._apply_epoch(session, outcome, store)
+        event.outcome = "COMPACTED" if summary else "COMPACTION_SKIPPED"
+        return ContextOperationResult(
+            bot_id=self.profile.bot_id,
+            group_id=group_id,
+            operation="compact",
+            status=outcome.status,
+            attempts=outcome.attempts,
+            before_tokens=before_tokens,
+            after_tokens=self._context_size(session),
+            cleared_messages=max(0, before_count - len(session.buffer)),
+            summary_preview=summary.summary_text[:2000] if summary is not None else "",
+            context_generation=session.context_generation,
+        )
 
     def _queue_epoch(self, session: GroupSession) -> None:
         compactor, store = self._compactor, self._summary_store
@@ -717,18 +817,48 @@ class BotRuntime:
         summaries = tuple(session.summaries)
 
         async def compact() -> None:
+            event = PipelineEvent(
+                self._trace_store,
+                self.profile.bot_id,
+                group_id,
+                "epoch",
+                "自动 Epoch 压缩",
+                source_msg_id=messages[-1].last_msg_id if messages else "",
+            )
             try:
-                outcome = await compactor.compact_epoch(self.profile, group_id, messages, summaries)
-                if outcome.summary is not None or outcome.status == "reset_required":
-                    async with session.pipeline_lock:
-                        if (
-                            not self._context_superseded(session, generation)
-                            and tuple(session.summaries) == summaries
-                        ):
+                with event.run():
+                    event.outcome = "COMPACTION_SKIPPED"
+                    with event.step(
+                        "epoch_compact", trigger="threshold", messages=len(messages)
+                    ) as step:
+                        outcome = await compactor.compact_epoch(
+                            self.profile, group_id, messages, summaries
+                        )
+                        step.detail.update(attempts=outcome.attempts, result=outcome.status)
+                        if outcome.summary is None:
+                            step.status = "filtered"
+                    if outcome.summary is not None or outcome.status == "reset_required":
+                        async with session.pipeline_lock:
+                            if (
+                                self._context_superseded(session, generation)
+                                or tuple(session.summaries) != summaries
+                            ):
+                                return
                             if outcome.summary is not None:
-                                await self._apply_epoch(session, outcome, store)
+                                with event.step(
+                                    "epoch_commit", evicted=len(outcome.evicted_messages)
+                                ):
+                                    await self._apply_epoch(session, outcome, store)
+                                event.outcome = "COMPACTED"
                             else:
-                                await self._reset_failed_epoch(session, messages, store)
+                                with event.step(
+                                    "epoch_watermark", trigger="compaction_failed"
+                                ) as reset:
+                                    if await self._reset_failed_epoch(session, messages, store):
+                                        event.outcome = "CONTEXT_RESET"
+                                    else:
+                                        reset.status = "skipped"
+                                        reset.detail["reason"] = "new_arrivals"
             except Exception as exc:  # noqa: BLE001 - The current epoch remains usable on failure.
                 _log.warning(
                     "context_epoch_failed",
@@ -744,10 +874,11 @@ class BotRuntime:
 
     async def _reset_failed_epoch(
         self, session: GroupSession, messages: Sequence[NormalizedMessage], store: SummaryStore
-    ) -> None:
+    ) -> bool:
         snapshot = {message.msg_id for message in messages}
-        if any(message.msg_id not in snapshot for message in session.buffer):
-            return
+        evicted = list(session.buffer)
+        if any(message.msg_id not in snapshot for message in evicted):
+            return False
 
         async def save(watermark: ContextSummary) -> ContextSummary:
             async with self._write_locks[session.group_id]:
@@ -763,6 +894,8 @@ class BotRuntime:
 
         await session.reset_context_durably(save)
         self._gate_decisions.pop(session.group_id, None)
+        self._schedule_extraction(session.group_id, evicted)
+        return True
 
     async def _apply_epoch(
         self, session: GroupSession, outcome: CompactionOutcome, store: SummaryStore
@@ -860,23 +993,61 @@ class BotRuntime:
             )
             raise
 
-    def _schedule_write(self, message: NormalizedMessage) -> None:
-        task = asyncio.create_task(self._persist_message(message))
+    def _schedule_write(
+        self, message: NormalizedMessage, timing: Operation | None = None
+    ) -> asyncio.Task[None]:
+        timing = timing or start_operation("postgres", "group_messages", stage="archive")
+        if timing:
+            timing.data.update(
+                msg_id=message.msg_id,
+                event_kind=message.event_kind,
+                write_record={
+                    **message.model_dump(
+                        mode="json",
+                        include={
+                            "bot_id",
+                            "msg_id",
+                            "sender_alias",
+                            "content",
+                            "reply_to_msg_id",
+                            "is_bot",
+                            "created_at",
+                            "event_kind",
+                        },
+                    ),
+                    "group_id": str(message.group_id),
+                    "sender_qq": str(message.sender_qq),
+                },
+            )
+        task = asyncio.create_task(self._persist_message(message, timing))
         self._writes.add(task)
         task.add_done_callback(self._writes.discard)
+        track_write(task)
+        return task
 
-    async def _persist_message(self, message: NormalizedMessage) -> None:
+    async def _persist_message(self, message: NormalizedMessage, timing: Operation | None) -> None:
         # Preserve insertion order when arrivals share a OneBot timestamp.
         async with self._write_locks[message.group_id]:
             try:
-                await self._store.save_message(message)
+                if timing:
+                    timing.mark("write_started")
+                row_id = await self._store.save_message(message)
             except Exception as exc:  # noqa: BLE001 - Keep store failures off the chat path.
+                if timing:
+                    timing.finish("error", error_type=type(exc).__name__)
                 _log.warning(
                     "group_message_write_failed",
                     bot_id=message.bot_id,
                     group_id=message.group_id,
                     error_type=type(exc).__name__,
                 )
+            else:
+                if timing:
+                    if row_id is False:
+                        timing.data["write_result"] = "duplicate"
+                    elif row_id is not None:
+                        timing.data["row_id"] = str(row_id)
+                    timing.finish()
 
     async def _run_pipeline(
         self,
@@ -886,6 +1057,7 @@ class BotRuntime:
         trigger_message: NormalizedMessage,
         *,
         queued_generation: int,
+        ingest_write: tuple[Operation, asyncio.Task[None]] | None = None,
     ) -> None:
         ingest_detail = (
             {
@@ -913,13 +1085,54 @@ class BotRuntime:
             self.fsm.current_state(),
             ingest_detail=ingest_detail,
         )
+        writes: list[asyncio.Task[None]] = []
+        if trace.trace is not None and ingest_write is not None:
+            trace.trace.operations.append(ingest_write[0].data)
+            writes.append(ingest_write[1])
+        try:
+            with capture_operations(
+                trace.trace.operations if trace.trace else None, writes if trace.trace else None
+            ):
+                await self._run_traced_decision(
+                    session, trigger_message, received_at, queued_generation, trace
+                )
+        finally:
+            if trace.trace is not None and self._trace_store is not None:
+                self._start_background(
+                    self._publish_turn_trace(trace, trace.trace, self._trace_store, writes),
+                    "pipeline_trace",
+                )
+            else:
+                trace.log()
+
+    async def _run_traced_decision(
+        self,
+        session: GroupSession,
+        trigger_message: NormalizedMessage,
+        received_at: float,
+        queued_generation: int,
+        trace: _TurnTrace,
+    ) -> None:
         outcome = "CANCELLED"
+        coalesced_at = monotonic()
         try:
             async with session.pipeline_lock:
                 trace.fsm_state = self.fsm.current_state()
-                trace.set_step_detail(
-                    "L0_ingest", debounce_wait_ms=max(0, int((monotonic() - received_at) * 1000))
+                wait_ms = max(0, int((coalesced_at - received_at) * 1000))
+                coalesce = session.running_window or session.coalescer.status(
+                    slot_utilization=self._slot_utilization()
                 )
+                trace.start("L0_coalesce")
+                trace.end(
+                    latency_ms=max(0, wait_ms - trace.ingested_ms),
+                    offset_ms=trace.ingested_ms,
+                    tier=coalesce.tier,
+                    inbound_rate_per_min=coalesce.inbound_rate_per_min,
+                    quiet_wait_seconds=coalesce.quiet_wait_seconds,
+                    max_wait_seconds=coalesce.max_wait_seconds,
+                    lock_wait_ms=max(0, int((monotonic() - coalesced_at) * 1000)),
+                )
+                trace.set_step_detail("L0_ingest", debounce_wait_ms=wait_ms)
                 if session.group_id in self._pending_resets or (
                     queued_generation != session.context_generation
                     and not any(
@@ -946,8 +1159,52 @@ class BotRuntime:
             self._veto_count += int(trace.vetoed)
             if (audit := trace.audit_record) is not None:
                 audit.stale_action = outcome
+                trace.start("archive")
                 self._finish_audit(audit, received_at)
-            trace.finish(outcome, self._trace_store)
+                trace.end(queued=True)
+            trace.finish(outcome)
+
+    async def _publish_turn_trace(
+        self,
+        turn: _TurnTrace,
+        trace: PipelineTrace,
+        store: PipelineTraceStore,
+        writes: list[asyncio.Task[None]],
+    ) -> None:
+        if writes:
+            await asyncio.gather(*writes, return_exceptions=True)
+        archives = [item for item in trace.operations if item["stage"] == "archive"]
+        try:
+            if archives:
+                archive = next(step for step in trace.steps if step.stage == "archive")
+                archive.status = (
+                    "error" if any(item["status"] == "error" for item in archives) else "ok"
+                )
+                offsets = [
+                    (datetime.fromisoformat(item["started_at"]) - trace.started_at).total_seconds()
+                    * 1000
+                    for item in archives
+                ]
+                finished = [
+                    start + item["marks"].get("finished", 0)
+                    for start, item in zip(offsets, archives, strict=True)
+                ]
+                archive.offset_ms = max(0, round(min(offsets)))
+                archive.latency_ms = max(0, round(max(finished) - min(offsets)))
+                trace.total_latency_ms = max(trace.total_latency_ms, round(max(finished)))
+                archive.detail = {
+                    "completed_writes": sum(
+                        item["status"] == "ok" and item.get("write_result") != "duplicate"
+                        for item in archives
+                    ),
+                    "duplicate_writes": sum(
+                        item.get("write_result") == "duplicate" for item in archives
+                    ),
+                    "failed_writes": sum(item["status"] == "error" for item in archives),
+                }
+            store.record(trace)
+        finally:
+            turn.log()
 
     def _configured_tools(self) -> list[ToolDefinition]:
         profile = self.profile
@@ -961,16 +1218,25 @@ class BotRuntime:
             tools.append(_DEEP_RECALL)
         return sorted(tools, key=lambda tool: tool.name)
 
+    def _tools_for(self, trigger: NormalizedMessage | None) -> list[ToolDefinition]:
+        tools = self._configured_tools()
+        if trigger is not None and _DEEP_REQUEST.search(trigger.content):
+            return tools
+        return [tool for tool in tools if tool.name != _DEEP_RECALL.name]
+
     def _prepare_context(
         self,
         group_id: int | None,
         history: list[NormalizedMessage],
         memory: WarmMemory,
         tools: Sequence[ToolDefinition],
+        *,
+        now: datetime | None = None,
     ) -> ContextSnapshot:
         return ContextBuilder.prepare(
             self.profile,
             history,
+            now,
             group_id=group_id,
             warm_memory=memory,
             token_budget=self.profile.compaction.input_token_budget
@@ -1046,13 +1312,28 @@ class BotRuntime:
         if forced_reply and all(message.msg_id != trigger.msg_id for message in history):
             history.insert(0, trigger)
         trigger_seq = session.seq
+        trace.start("hot_memory_and_tools")
         memory = self._working_memory(session, history)
-        configured_tools = self._configured_tools()
-        deep_requested = bool(_DEEP_REQUEST.search(trigger.content))
-        tools = [
-            tool for tool in configured_tools if tool.name != _DEEP_RECALL.name or deep_requested
-        ]
-        snapshot = self._prepare_context(group_id, history, memory, configured_tools)
+        tools = self._tools_for(trigger)
+        trace.end(
+            attached_tools=[tool.name for tool in tools],
+            enabled_tools=list(profile.enabled_tools),
+            warm=True,
+            memory_enabled=profile.memory.enabled,
+            compaction_enabled=profile.compaction.enabled,
+            summaries_count=len(memory.summaries),
+            impressions_count=len(memory.impressions),
+            notes_count=len(memory.scratchpad),
+            inspiration_count=len(memory.inspirations),
+            workspace_files_count=len(memory.workspace_files),
+            threads_count=len(memory.threads),
+            impression_users=[item.nickname for item in memory.impressions[:8]],
+            note_previews=[item.summary_text[:80] for item in memory.scratchpad[:5]],
+        )
+        trace.start("shared_context")
+        context_time = datetime.now(UTC)
+        snapshot = self._prepare_context(group_id, history, memory, tools, now=context_time)
+        trace.end(history_messages=len(history), attached_tools=[tool.name for tool in tools])
         decision = None
         receipts: list[GateReactionReceipt] = []
         if not forced_reply and profile.gate.enabled:
@@ -1062,20 +1343,25 @@ class BotRuntime:
                 is_reply_to_bot=trigger.is_reply_to_bot,
             )
             decision = await self._evaluate_gate(
-                session, trigger, history, gate_context, tools, trace
+                session, trigger, history, gate_context, snapshot, tools, trace
             )
             if self._context_superseded(session, generation):
                 return "CONTEXT_RESET"
             self._gate_decisions[group_id] = decision
             audit.gate_output.update(decision.model_dump(mode="json"))
             if decision.react_intents:
-                targets = _reaction_targets(history, list(memory.threads), trigger)
-                receipts = await self._apply_gate_reactions(
-                    session, decision, targets, generation, trace
+                receipts, reactions = await self._apply_gate_reactions(
+                    session, decision, snapshot.reaction_targets, generation, trace
                 )
                 audit.gate_output["reactions"] = [r.model_dump(mode="json") for r in receipts]
                 if self._context_superseded(session, generation):
                     return "CONTEXT_RESET"
+                if reactions:
+                    self._queue_epoch(session)
+                    history.extend(reactions)
+                    snapshot = self._prepare_context(
+                        group_id, history, memory, tools, now=context_time
+                    )
             if not decision.speak:
                 audit.context_snapshot = [message.model_dump() for message in gate_context]
                 if sent := next(
@@ -1098,41 +1384,36 @@ class BotRuntime:
             trace.start("L1b_model_gate")
             trace.end("skipped", skip_reason=reason)
 
-        trace.start("hot_memory_and_tools")
-        trace.end(
-            attached_tools=[tool.name for tool in tools],
-            enabled_tools=list(profile.enabled_tools),
-            warm=True,
-            memory_enabled=profile.memory.enabled,
-            compaction_enabled=profile.compaction.enabled,
-            summaries_count=len(memory.summaries),
-            impressions_count=len(memory.impressions),
-            notes_count=len(memory.scratchpad),
-            inspiration_count=len(memory.inspirations),
-            workspace_files_count=len(memory.workspace_files),
-            threads_count=len(memory.threads),
-            impression_users=[item.nickname for item in memory.impressions[:8]],
-            note_previews=[item.summary_text[:80] for item in memory.scratchpad[:5]],
-        )
         trace.start("L2_context_build")
-        build_context = partial(
-            snapshot.build_messages,
-            profile,
-            stage="main",
-            gate_decision=decision,
-            reactions=receipts,
-            force_reply=forced_reply,
-        )
 
-        def inspect_request(request: list[ChatMessage]) -> dict[str, Any] | None:
+        def build_context(
+            *,
+            tool_facts: Sequence[ToolExecutionResult] = (),
+            include_tools: bool = True,
+            forced_reply_retry: bool = False,
+        ) -> list[ChatMessage]:
+            context = snapshot if include_tools else snapshot.without_tools()
+            return context.build_messages(
+                profile,
+                stage="main",
+                gate_decision=decision,
+                force_reply=forced_reply,
+                enable_react=not forced_reply and session.m2_enabled,
+                tool_facts=tool_facts,
+                forced_reply_retry=forced_reply_retry,
+            )
+
+        def inspect_request(
+            request: list[ChatMessage], *, include_tools: bool = True
+        ) -> dict[str, Any] | None:
             if trace.trace is None:
                 return None
             inspected = ContextBuilder.inspect_context(
                 profile,
-                snapshot=snapshot,
+                snapshot=snapshot if include_tools else snapshot.without_tools(),
                 stage="main",
                 gate_decision=decision,
-                attached_tools=tools,
+                attached_tools=tools if include_tools else (),
                 request_messages=request,
             )
             trace.trace.request_context = inspected
@@ -1163,26 +1444,31 @@ class BotRuntime:
             history,
             chat_messages,
             tools,
-            lambda facts: build_context(tool_facts=facts),
+            lambda facts, include_tools: build_context(
+                tool_facts=facts, include_tools=include_tools
+            ),
             lambda: not self._context_superseded(session, generation),
         )
+        strict = profile.prompt_style == "strict"
         retried = bool(
             forced_reply
-            and _missing_reply(result.content)
+            and _missing_reply(result.content, strict=strict)
             and not self._context_superseded(session, generation)
         )
         if retried:
-            chat_messages = build_context(forced_reply_retry=True)
-            if inspected := inspect_request(chat_messages):
+            chat_messages = build_context(forced_reply_retry=True, include_tools=False)
+            if inspected := inspect_request(chat_messages, include_tools=False):
                 trace.set_step_detail(
                     "L2_context_build",
                     turns=len(chat_messages),
                     estimated_usage=inspected["total_tokens"],
+                    tool_usage=inspected["tool_tokens"],
                 )
             result = await self._llm.chat_completion(
                 profile.chat_model_key, chat_messages, session_id=session.llm_session_id
             )
-        fallback = bool(forced_reply and _missing_reply(result.content))
+        empty_after_retry = forced_reply and _missing_reply(result.content, strict=strict)
+        fallback = profile.empty_reply_fallback.strip() if empty_after_retry else ""
         trace.end(
             model=result.model,
             model_slot=profile.chat_model_key,
@@ -1192,7 +1478,7 @@ class BotRuntime:
             output_chars=len(result.content),
             raw_output_preview=result.content[:600],
             forced_reply_retried=retried,
-            forced_reply_fallback=fallback,
+            forced_reply_fallback=bool(fallback),
             tool_calls=[call.name for call in result.tool_calls],
             tool_results=[fact.model_dump(mode="json") for fact in facts],
         )
@@ -1202,10 +1488,20 @@ class BotRuntime:
             return "FSM_SLEEPING"
         trace.start("postprocess")
         processed = process_llm_output(
-            "我在。" if fallback else result.content,
-            [] if forced_reply else [message.content for message in history if message.is_bot],
+            (fallback or SILENT_ACTION) if empty_after_retry else result.content,
+            []
+            if forced_reply
+            else [
+                message.content
+                for message in history
+                if message.is_bot and message.event_kind == "message"
+            ],
+            similarity_threshold=profile.reply_similarity_threshold,
+            max_bubbles=profile.reply_max_bubbles,
+            note_max_chars=profile.memory.note_max_chars,
+            think_max_chars=profile.memory.associative_hint_max_chars,
             enable_react=not forced_reply and session.m2_enabled,
-            strict=profile.prompt_style == "strict",
+            strict=strict,
             split_lines=True,
         )
         reply_text, media = await self._resolve_media(processed.content)
@@ -1225,10 +1521,10 @@ class BotRuntime:
             vetoed=processed.vetoed,
             forced_reply=forced_reply,
             forced_reply_retried=retried,
-            forced_reply_fallback=fallback,
+            forced_reply_fallback=bool(fallback),
             repeated=processed.repeated_dropped,
             max_similarity=processed.max_similarity,
-            similarity_threshold=0.70,
+            similarity_threshold=profile.reply_similarity_threshold,
             target_msg_id=processed.action.target_msg_id,
             emoji_id=processed.action.emoji_id,
             reply_preview=reply_text[:400],
@@ -1241,9 +1537,10 @@ class BotRuntime:
             )
             return "THINK" if action_type is ActionType.THINK else "NOTE"
         if action_type is ActionType.REACT:
-            targets = _reaction_targets(history, list(memory.threads), trigger)
             trace.start("dispatch")
-            action = await self._react(session, processed.action, targets, audit)
+            action = await self._react(
+                session, processed.action, snapshot.reaction_targets, generation, audit
+            )
             trace.end(
                 "ok" if action == "MAIN_REACT" else "error",
                 action=action,
@@ -1256,7 +1553,7 @@ class BotRuntime:
             action = "VETOED" if processed.vetoed else "DROPPED_REPEAT"
             trace.start("L3_stale_check")
             trace.end("skipped", skip_reason=action.lower())
-            if processed.vetoed and group_id in profile.debug_groups:
+            if processed.vetoed and not empty_after_retry and group_id in profile.debug_groups:
                 trace.start("dispatch")
                 await self._send_status(
                     group_id,
@@ -1278,6 +1575,13 @@ class BotRuntime:
             stale.direct_max_delta,
             stale.reply_max_delta,
         )
+        reply_ref = processed.action.target_msg_id
+        requested_reply = snapshot.reply_targets.get(reply_ref or "")
+        use_explicit_reply = bool(requested_reply and dispatch.action is not StaleAction.DROP_STALE)
+        if use_explicit_reply:
+            dispatch = dispatch.model_copy(
+                update={"action": StaleAction.SEND_WITH_REPLY, "reply_to_msg_id": requested_reply}
+            )
         action = dispatch.action
         audit.stale_action = action
         audit.target_msg_id = dispatch.reply_to_msg_id
@@ -1290,6 +1594,7 @@ class BotRuntime:
             reply_max_delta=stale.reply_max_delta,
             action=action,
             reply_to_msg_id=dispatch.reply_to_msg_id,
+            explicit_reply_reference=reply_ref if use_explicit_reply else None,
         )
         if action is StaleAction.DROP_STALE:
             return action
@@ -1332,6 +1637,7 @@ class BotRuntime:
         trigger: NormalizedMessage,
         history: list[NormalizedMessage],
         context: list[ChatMessage],
+        snapshot: ContextSnapshot,
         tools: list[ToolDefinition],
         trace: _TurnTrace,
     ) -> GateDecision:
@@ -1343,9 +1649,22 @@ class BotRuntime:
                 history,
                 latest_msg=trigger,
                 prepared_context=context,
+                message_refs=snapshot.reaction_targets,
                 session_id=session.llm_session_id,
                 tools=tools,
             )
+            if trace.trace is not None:
+                for operation in reversed(trace.trace.operations):
+                    if operation["kind"] == "llm" and operation["stage"] == "L1b_model_gate":
+                        inspected = ContextBuilder.inspect_context(
+                            self.profile,
+                            snapshot=snapshot,
+                            stage="gate",
+                            attached_tools=tools,
+                            request_messages=context,
+                        )
+                        operation["request_context"] = inspected
+                        break
         elif isinstance(gate, GateHook):
             decision = await gate.evaluate(self.profile, history, latest_msg=trigger)
         elif gate is not None:
@@ -1362,7 +1681,11 @@ class BotRuntime:
             react_intents=[intent.model_dump() for intent in decision.react_intents],
             reason=decision.reason,
             error_type=decision.error_type,
-            model_slot=self.profile.gate_model_key or self.profile.chat_model_key,
+            error_detail=decision.error_detail,
+            timeout_seconds=self.profile.gate.timeout_seconds,
+            response_headers_retries=self.profile.gate.response_headers_retries,
+            first_text_timeout_seconds=self.profile.gate.first_text_timeout_seconds,
+            model_slot=self.profile.gate_model_key,
             is_reply_to_bot=trigger.is_reply_to_bot,
         )
         return decision
@@ -1371,20 +1694,27 @@ class BotRuntime:
         self,
         session: GroupSession,
         decision: GateDecision,
-        targets: set[str],
+        message_refs: dict[str, str],
         generation: int,
         trace: _TurnTrace,
-    ) -> list[GateReactionReceipt]:
+    ) -> tuple[list[GateReactionReceipt], list[NormalizedMessage]]:
         trace.start("L1c_reaction")
         hook = self._gate_hook
         receipts: list[GateReactionReceipt] = []
+        reactions: list[NormalizedMessage] = []
+        if isinstance(hook, ModelGate) and not self.profile.reaction_model_key:
+            trace.end("skipped", reason="reaction_model_unconfigured")
+            return receipts, reactions
+        targets = set(message_refs.values())
+        catalog = self.emoji_catalog.candidates() if isinstance(hook, ModelGate) else ()
         if isinstance(hook, ModelGate):
             choices = await hook.select_reactions(
                 self.profile,
                 decision.react_intents,
                 targets,
-                self.emoji_catalog.candidates(),
+                catalog,
                 session_id=f"{session.llm_session_id}:reaction",
+                message_refs=message_refs,
             )
             for round_number, choice in enumerate(choices, start=1):
                 if (
@@ -1415,6 +1745,10 @@ class BotRuntime:
                     )
                 else:
                     success = True
+                    if reaction := self._record_reaction(
+                        session, generation, choice.target_msg_id, choice.preview
+                    ):
+                        reactions.append(reaction)
                 await self.emoji_catalog.record_result(
                     choice.emoji_id, choice.emoji_type, success=success
                 )
@@ -1427,7 +1761,7 @@ class BotRuntime:
                         emoji_id=choice.emoji_id,
                         emoji_type=choice.emoji_type,
                         preview=choice.preview,
-                        summary=f"{prefix} m{choice.target_msg_id}：{choice.preview}",
+                        summary=f"{prefix}：{choice.preview}",
                         latency_ms=int((monotonic() - started) * 1000),
                     )
                 )
@@ -1438,8 +1772,19 @@ class BotRuntime:
         trace.end(
             "ok" if any(receipt.status == "sent" for receipt in receipts) else "filtered",
             reactions=[receipt.model_dump(mode="json") for receipt in receipts],
+            model_slot=self.profile.reaction_model_key
+            if isinstance(hook, ModelGate) and catalog
+            else None,
+            timeout_seconds=self.profile.reaction_timeout_seconds,
+            candidate_emojis=[
+                {
+                    **entry.model_dump(include={"emoji_id", "emoji_type", "name", "mood"}),
+                    "source": self.emoji_catalog.candidate_source(entry),
+                }
+                for entry in catalog
+            ],
         )
-        return receipts
+        return receipts, reactions
 
     async def _complete_with_tools(
         self,
@@ -1447,7 +1792,7 @@ class BotRuntime:
         history: Sequence[NormalizedMessage],
         chat_messages: list[ChatMessage],
         tools: list[ToolDefinition],
-        build_followup: Callable[[Sequence[ToolExecutionResult]], list[ChatMessage]],
+        build_followup: Callable[[Sequence[ToolExecutionResult], bool], list[ChatMessage]],
         context_is_current: Callable[[], bool],
     ) -> tuple[LLMResult, list[ToolExecutionResult]]:
         sandbox = self._tool_sandbox
@@ -1466,23 +1811,34 @@ class BotRuntime:
                 break
             native = [call for call in calls if call.name != _DEEP_RECALL.name]
             if sandbox is not None and native:
-                facts.extend(await sandbox.execute(profile, native, round_index=round_index))
+                timing = start_operation("tool", "沙箱工具")
+                if timing:
+                    timing.data["tools"] = [call.name for call in native]
+                try:
+                    facts.extend(await sandbox.execute(profile, native, round_index=round_index))
+                except BaseException as exc:
+                    if timing:
+                        timing.finish("error", error_type=type(exc).__name__)
+                    raise
+                if timing:
+                    timing.finish()
             if (
                 deep := next((call for call in calls if call.name == _DEEP_RECALL.name), None)
             ) and not recalled:
-                facts.append(await self._deep_recall(session, deep, history))
+                timing = start_operation("tool", _DEEP_RECALL.name)
+                fact = await self._deep_recall(session, deep, history)
+                facts.append(fact)
+                if timing:
+                    timing.finish("ok" if fact.ok else "error", error_type=fact.error_type)
                 recalled = True
             if not context_is_current():
                 break
+            attach_tools = sandbox is not None and round_index + 1 < sandbox.max_rounds
             result = await self._llm.chat_completion(
                 profile.chat_model_key,
-                build_followup(facts),
+                build_followup(facts, attach_tools),
                 session_id=session_id,
-                **(
-                    overrides
-                    if sandbox is not None and round_index + 1 < sandbox.max_rounds
-                    else {}
-                ),
+                **(overrides if attach_tools else {}),
             )
         if result.tool_calls and not result.content.strip():
             result = result.model_copy(update={"content": SILENT_ACTION})
@@ -1537,6 +1893,7 @@ class BotRuntime:
         bubbles = (
             split_reply_bubbles(
                 content,
+                max_bubbles=self.profile.reply_max_bubbles,
                 strict=self.profile.prompt_style == "strict",
                 split_lines=True,
             )
@@ -1718,32 +2075,53 @@ class BotRuntime:
         ), history
 
     async def _react(
-        self, session: GroupSession, action: BotAction, targets: set[str], audit: AuditRecord
+        self,
+        session: GroupSession,
+        action: BotAction,
+        message_refs: dict[str, str],
+        generation: int,
+        audit: AuditRecord,
     ) -> str:
-        audit.target_msg_id = action.target_msg_id
+        target = message_refs.get(action.target_msg_id or "")
+        audit.target_msg_id = target
         audit.emoji_id = action.emoji_id
-        if (
-            action.target_msg_id is None
-            or action.target_msg_id not in targets
-            or not action.emoji_id
-        ):
+        if target is None or not action.emoji_id:
             return "MAIN_REACT_INVALID"
         try:
-            await self._sender.set_msg_emoji_like(
-                self.profile.self_id, action.target_msg_id, action.emoji_id
-            )
+            await self._sender.set_msg_emoji_like(self.profile.self_id, target, action.emoji_id)
         except OneBotSendError as exc:
             _log.warning(
                 "group_reaction_failed",
                 bot_id=self.profile.bot_id,
                 group_id=session.group_id,
                 source="main",
-                target_msg_id=action.target_msg_id,
+                target_msg_id=target,
                 emoji_id=action.emoji_id,
                 error_type=type(exc).__name__,
             )
             return "MAIN_REACT_FAILED"
+        preview = next(
+            (
+                item.name
+                for item in self.emoji_catalog.candidates()
+                if item.emoji_id == action.emoji_id
+            ),
+            f"表情 {action.emoji_id}",
+        )
+        if self._record_reaction(session, generation, target, preview):
+            self._queue_epoch(session)
         return "MAIN_REACT"
+
+    def _record_reaction(
+        self, session: GroupSession, generation: int, target: str, preview: str
+    ) -> NormalizedMessage | None:
+        if self._context_superseded(session, generation):
+            return None
+        message = session.record_bot_message(
+            f"reaction:{uuid4().hex}", preview, datetime.now(UTC), target, event_kind="reaction"
+        )
+        self._schedule_write(message)
+        return message
 
     def _finish_audit(self, audit: AuditRecord, received_at: float) -> None:
         audit.latency_ms = int((monotonic() - received_at) * 1000)
@@ -1915,7 +2293,15 @@ class SlowBrainScheduler:
                 ],
                 session_id=f"{profile.bot_id}:{event.group_id}:proactive_share",
             )
-        processed = process_llm_output(result.content, [], enable_react=False)
+        processed = process_llm_output(
+            result.content,
+            [],
+            similarity_threshold=profile.reply_similarity_threshold,
+            max_bubbles=profile.reply_max_bubbles,
+            note_max_chars=profile.memory.note_max_chars,
+            think_max_chars=profile.memory.associative_hint_max_chars,
+            enable_react=False,
+        )
         if not processed.content:
             return False
         caption = _MEDIA_ACTION.sub("", processed.content).strip()[:400]
@@ -1947,16 +2333,3 @@ class SlowBrainScheduler:
         await runtime._mark_inspiration(event.item, InspirationStatus.SHARED)
         _log.info("proactive_share_sent", bot_id=profile.bot_id, group_id=event.group_id)
         return True
-
-
-def _reaction_targets(
-    history: Sequence[NormalizedMessage],
-    threads: Sequence[ThreadSummary],
-    trigger: NormalizedMessage,
-) -> set[str]:
-    targets = {trigger.msg_id, trigger.last_msg_id}
-    for message in history:
-        targets.update((message.msg_id, message.last_msg_id))
-    for thread in threads:
-        targets.update((thread.root_msg_id, thread.latest_msg_id))
-    return targets

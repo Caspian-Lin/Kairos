@@ -1,10 +1,11 @@
-import { useState } from "react";
-import type { RequestContext } from "../types";
+import { useId, useState } from "react";
+import type { KeyboardEvent } from "react";
+import type { ContextTurn, RequestContext } from "../types";
 import { prettyJson } from "../utils";
 
 interface ContextInspectorProps {
   context: RequestContext;
-  title?: string;
+  label: string;
 }
 
 const ZONE_NAMES = {
@@ -17,73 +18,92 @@ const ZONE_NAMES = {
 
 type TabKey = "system" | "turns" | "tools";
 
-export function ContextInspector({ context, title = "主模型完整请求 Context" }: ContextInspectorProps) {
-  const [tab, setTab] = useState<TabKey>("system");
-  const sections = context.system_sections ?? [];
-  const zones = context.zones ?? [];
-  const turns = context.turns ?? [];
-  const tools = context.attached_tools ?? [];
+function TurnList({ turns }: { turns: ContextTurn[] }) {
+  return (
+    <div className="context-turns">
+      {turns.map((turn, index) => (
+        <div key={index} className={`turn-card ${turn.role}`}>
+          <div className="turn-card-head">
+            <span className={`badge ${turn.role === "assistant" ? "accent" : ""}`}>{turn.role}</span>
+            {turn.stage_tail && <span>阶段尾注</span>}
+            <span className="mono">
+              {typeof turn.tokens === "number" ? `${turn.tokens} tok` : ""}
+              {turn.image_count ? ` · ${turn.image_count} 张图片` : ""}
+            </span>
+          </div>
+          <pre>{turn.content}</pre>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export function ContextInspector({ context, label }: ContextInspectorProps) {
+  const id = useId();
+  const [selected, setTab] = useState<TabKey>("system");
+  const sections = Array.isArray(context.system_sections)
+    ? context.system_sections.filter((section) => section?.content?.trim()) : [];
+  const zones = Array.isArray(context.zones) ? context.zones.filter((zone) => zone?.content?.trim()) : [];
+  const turns = Array.isArray(context.turns)
+    ? context.turns.filter((turn) => typeof turn?.content === "string") : [];
+  const hasStageTail = turns.some((turn) => turn.stage_tail);
+  const tools = Array.isArray(context.attached_tools) ? context.attached_tools : [];
+  const tabs: { key: TabKey; label: string }[] = [];
+  if (zones.length || sections.length) {
+    tabs.push({ key: "system", label: zones.length ? "KV 上下文分区" : `系统提示分段 (${sections.length})` });
+  }
+  tabs.push({ key: "turns", label: `对话轮次 (${turns.length})` });
+  if (tools.length) tabs.push({ key: "tools", label: `挂载工具 (${tools.length})` });
+  const tab = tabs.some((item) => item.key === selected) ? selected : "turns";
   const total = context.total_tokens;
   const budget = context.budget_tokens;
-  const ratio = total && budget ? Math.min(100, (total / budget) * 100) : 0;
+  const nearBudget = budget != null && total != null && budget > 0 && total / budget > 0.85;
+
+  function handleTabKey(event: KeyboardEvent<HTMLDivElement>) {
+    const current = tabs.findIndex((item) => item.key === tab);
+    let next: number;
+    switch (event.key) {
+      case "ArrowLeft": next = (current + tabs.length - 1) % tabs.length; break;
+      case "ArrowRight": next = (current + 1) % tabs.length; break;
+      case "Home": next = 0; break;
+      case "End": next = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+    setTab(tabs[next].key);
+  }
 
   return (
-    <div className="panel">
-      <div className="panel-header">
-        <div className="panel-title">{title}</div>
-        <div className="chips-row">
-          <span className="badge mono">
-            估算 {total !== undefined ? total.toLocaleString() : "—"} tok
-            {budget ? ` / ${budget.toLocaleString()}` : ""}
+    <section className="panel context-inspector" aria-label={label}>
+      <div className="ctx-toolbar">
+        <div className="ctx-tabs" role="tablist" aria-label="上下文视图" onKeyDown={handleTabKey}>
+          {tabs.map(({ key, label: tabLabel }) => (
+            <button
+              key={key}
+              id={`${id}-${key}`}
+              type="button"
+              role="tab"
+              className="ctx-tab"
+              aria-selected={tab === key}
+              aria-controls={`${id}-body`}
+              tabIndex={tab === key ? 0 : -1}
+              onClick={() => setTab(key)}
+            >
+              {tabLabel}
+            </button>
+          ))}
+        </div>
+        <div className="ctx-estimate tabular">
+          <span data-near-budget={nearBudget} title={nearBudget ? "用量已超过预算的 85%" : undefined}>
+            估算 {total !== undefined ? total.toLocaleString() : "—"}
+            {budget ? ` / ${budget.toLocaleString()}` : ""} tok
           </span>
-          {context.tool_tokens ? (
-            <span className="badge info-blue mono">工具 {context.tool_tokens} tok</span>
-          ) : null}
+          {context.tool_tokens ? <span>工具 {context.tool_tokens.toLocaleString()} tok</span> : null}
         </div>
       </div>
 
-      {budget ? (
-        <div style={{ padding: "0.6rem 1rem 0.25rem" }}>
-          <div className="progress-track">
-            <div
-              className={`progress-fill ${ratio > 85 ? "warn" : ""}`}
-              style={{ width: `${ratio}%` }}
-            />
-          </div>
-        </div>
-      ) : null}
-
-      <div className="ctx-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          className="ctx-tab"
-          aria-selected={tab === "system"}
-          onClick={() => setTab("system")}
-        >
-          {zones.length ? "KV 上下文分区" : `系统提示分段 (${sections.length})`}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="ctx-tab"
-          aria-selected={tab === "turns"}
-          onClick={() => setTab("turns")}
-        >
-          对话轮次 ({turns.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          className="ctx-tab"
-          aria-selected={tab === "tools"}
-          onClick={() => setTab("tools")}
-        >
-          挂载工具 ({tools.length})
-        </button>
-      </div>
-
-      <div className="ctx-body">
+      <div className="ctx-body" id={`${id}-body`} role="tabpanel" aria-labelledby={`${id}-${tab}`} tabIndex={0}>
         {tab === "system" && zones.length > 0 && (
           <>
             {context.gate_reason && <div className="note context-gate-reason">
@@ -94,7 +114,11 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
               {zones.map(zone => (
                 <details key={zone.zone} className="section-box context-zone" data-zone={zone.zone} open>
                   <summary>{ZONE_NAMES[zone.zone]}{typeof zone.tokens === "number" && ` · ${zone.tokens} tok`}</summary>
-                  <pre className="code-block">{zone.content || "（空）"}</pre>
+                  {zone.zone === "C"
+                    ? <TurnList turns={turns.filter((turn, index) =>
+                        !turn.stage_tail && (hasStageTail || index < turns.length - 1)
+                      )} />
+                    : <pre className="code-block">{zone.content}</pre>}
                 </details>
               ))}
             </div>
@@ -170,38 +194,13 @@ export function ContextInspector({ context, title = "主模型完整请求 Conte
             {turns.length === 0 ? (
               <div className="empty-state">无对话轮次。</div>
             ) : (
-              turns.map((turn, idx) => (
-                <div
-                  key={idx}
-                  className={`turn-card ${turn.role === "assistant" ? "assistant" : ""}`}
-                >
-                  <div className="turn-card-head">
-                    <span className={`badge ${turn.role === "assistant" ? "accent" : ""}`}>
-                      {turn.role}
-                    </span>
-                    <span className="mono">
-                      #{idx + 1}
-                      {typeof turn.tokens === "number" ? ` · ${turn.tokens} tok` : ""}
-                      {turn.image_count ? ` · ${turn.image_count} 张候选图片` : ""}
-                    </span>
-                  </div>
-                  <pre>{turn.content}</pre>
-                </div>
-              ))
+              <TurnList turns={turns} />
             )}
           </>
         )}
 
-        {tab === "tools" && (
-          <>
-            {tools.length === 0 ? (
-              <div className="empty-state">本轮未向主模型挂载工具 Schema。</div>
-            ) : (
-              <pre className="code-block">{prettyJson(tools)}</pre>
-            )}
-          </>
-        )}
+        {tab === "tools" && <pre className="code-block">{prettyJson(tools)}</pre>}
       </div>
-    </div>
+    </section>
   );
 }

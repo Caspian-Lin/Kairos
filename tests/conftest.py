@@ -1,7 +1,9 @@
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+import yaml
 
 
 class FakeStore:
@@ -28,38 +30,20 @@ class FakeSender:
 def config_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Write an isolated configuration with test credentials."""
     global_path = tmp_path / "global.yaml"
+    template = Path(__file__).resolve().parents[1] / "config" / "global.example.yaml"
+    config = yaml.safe_load(template.read_text(encoding="utf-8"))
+    bot = config["bot"]
+    bot["allowed_groups"] = []
+    chat = config["llm_models"]["chat"]
+    chat["thinking_level"] = "minimal"
+    config["llm_models"]["gate"] = {**chat, "temperature": 0.1, "max_tokens": 160, "max_retries": 0}
+    for preset in ("anya", "strict"):
+        # Separate the YAML aliases so changing one preset in a test leaves the other alone.
+        bot[preset] = deepcopy(bot[preset])
+        bot[preset]["l1b"]["model"] = "gate"
+        bot[preset]["l1c"]["model"] = "gate"
     global_path.write_text(
-        """\
-postgres:
-  dsn: "${KAIROS_PG_DSN}"
-onebot_ws:
-  access_token: "${KAIROS_ONEBOT_ACCESS_TOKEN}"
-llm_models:
-  chat:
-    provider: google_ai_studio
-    api_format: gemini_generate_content
-    model: gemini-3.5-flash-lite
-    api_key: "${GEMINI_API_KEY}"
-    thinking_level: minimal
-  gate:
-    provider: google_ai_studio
-    api_format: gemini_generate_content
-    model: gemini-3.5-flash-lite
-    api_key: "${GEMINI_API_KEY}"
-    thinking_level: minimal
-    temperature: 0.1
-    max_tokens: 160
-    max_retries: 0
-bot:
-  preset: anya
-  self_id: 10000000000000001
-  allowed_groups: []
-  anya:
-    trigger_names: [Anya, 安雅]
-    gate_model_key: gate
-    gate:
-      decision_prompt: 话题感兴趣或需要回应时放行，适合简短反馈时贴表情，其余保持沉默。
-""",
+        yaml.safe_dump(config, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
 

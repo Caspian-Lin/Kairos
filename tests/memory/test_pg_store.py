@@ -1,3 +1,5 @@
+from runtime_config_fixture import runtime_config
+
 """Storage contracts for mocked asyncpg and a migrated test database."""
 
 import asyncio
@@ -139,7 +141,7 @@ async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgS
         await store.save_memory_edge(
             MemoryTreeEdge(bot_id=bot_id, parent_id=root_a, child_id=local.id)
         )
-    settings = MemoryConfig(m1_max_items=3, m1_max_notes=2)
+    settings = runtime_config(MemoryConfig, m1_max_items=3, m1_max_notes=2)
     scoped = _message(bot_id=bot_id, group_id=201, created_at=now).model_copy(
         update={"sender_alias": "U2:本群昵称", "content": "显卡"}
     )
@@ -209,7 +211,7 @@ async def test_m4_atomic_extraction_retains_concurrent_note_and_receipt_order(
     m4_store: tuple[PgStore, str],
 ) -> None:
     store, bot_id = m4_store
-    config = MemoryConfig()
+    config = runtime_config(MemoryConfig)
     first = _message("one", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
     second = _message("two", bot_id=bot_id, created_at=_NOW)
     await store.save_message(first)
@@ -281,7 +283,9 @@ async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
     echo = fact.model_copy(
         update={"origin": "m2_recalled", "source_node_id": hot.id, "summary_text": "回忆回声"}
     )
-    first, second = await store.append_scratchpad(bot_id, 200, [fact, echo], MemoryConfig())
+    first, second = await store.append_scratchpad(
+        bot_id, 200, [fact, echo], runtime_config(MemoryConfig)
+    )
     assert first.id is not None and second.id is not None
     promoted = MemoryTreeNode(
         bot_id=bot_id,
@@ -438,10 +442,12 @@ async def test_save_message_uses_parameterized_idempotent_insert(
 ) -> None:
     store, pool = store_and_pool
     message = _message()
-    await store.save_message(message)
+    pool.fetchrow.side_effect = [{"id": 123}, None]
+    assert await store.save_message(message) == 123
+    assert await store.save_message(message) is False
 
-    query, *params = pool.execute.await_args.args
-    assert "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)" in query
+    query, *params = pool.fetchrow.await_args.args
+    assert "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)" in query
     assert "ON CONFLICT (bot_id, group_id, msg_id) DO NOTHING" in query
     assert message.content not in query
     assert params == [
@@ -454,6 +460,7 @@ async def test_save_message_uses_parameterized_idempotent_insert(
         message.reply_to_msg_id,
         message.is_bot,
         message.created_at,
+        message.event_kind,
     ]
 
 
@@ -490,9 +497,10 @@ async def test_save_audit_log_serializes_jsonb_and_preserves_metadata(
     audit = _audit().model_copy(
         update={"action_type": "react", "target_msg_id": "100", "emoji_id": "76"}
     )
-    await store.save_audit_log(audit)
+    pool.fetchval.return_value = 456
+    assert await store.save_audit_log(audit) == 456
 
-    query, bot_id, group_id, context, gate, *params = pool.execute.await_args.args
+    query, bot_id, group_id, context, gate, *params = pool.fetchval.await_args.args
     assert "$3::jsonb" in query and "$4::jsonb" in query
     assert (bot_id, group_id) == (audit.bot_id, audit.group_id)
     assert json.loads(context) == audit.context_snapshot
@@ -652,8 +660,8 @@ async def test_real_postgres_round_trip() -> None:
         try:
             assert await store.health_check() is True
             for msg in (first, second, third, another_group, another_bot):
-                await store.save_message(msg)
-            await store.save_message(first.model_copy(update={"content": "retry"}))
+                assert await store.save_message(msg)
+            assert await store.save_message(first.model_copy(update={"content": "retry"})) is False
 
             assert await store.load_recent_messages(bot_id, first.group_id) == [
                 first,
@@ -669,14 +677,15 @@ async def test_real_postgres_round_trip() -> None:
             ]
             assert await store.load_recent_messages(other_bot_id, first.group_id) == [another_bot]
 
-            await store.save_audit_log(audit)
+            audit_id = await store.save_audit_log(audit)
             row = await observer.fetchrow(
-                "SELECT context_snapshot, gate_output, stale_action, final_reply "
+                "SELECT id, context_snapshot, gate_output, stale_action, final_reply "
                 "FROM decision_audit_logs WHERE bot_id = $1 AND group_id = $2",
                 audit.bot_id,
                 audit.group_id,
             )
             assert row is not None
+            assert row["id"] == audit_id
             assert json.loads(row["context_snapshot"]) == audit.context_snapshot
             assert json.loads(row["gate_output"]) == audit.gate_output
             assert row["stale_action"] == audit.stale_action
@@ -1009,7 +1018,9 @@ async def test_real_postgres_reset_uses_receipt_order_even_when_source_times_dis
         pytest.skip("KAIROS_TEST_PG_DSN is unset")
 
     bot_id = f"m3_reset_{uuid4().hex}"
-    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    profile = runtime_config(
+        BotProfile, bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt=""
+    )
     first = _message("first", bot_id=bot_id, created_at=_NOW + timedelta(seconds=3))
     old_reply = _message(
         "old_reply", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=750_000)
@@ -1071,7 +1082,9 @@ async def test_real_postgres_reset_resolves_latest_unique_receipt_after_duplicat
         pytest.skip("KAIROS_TEST_PG_DSN is unset")
 
     bot_id = f"m3_retry_{uuid4().hex}"
-    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    profile = runtime_config(
+        BotProfile, bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt=""
+    )
     first = _message("a", bot_id=bot_id, created_at=_NOW + timedelta(seconds=2))
     second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(microseconds=500_000))
     repeated = first.model_copy(update={"content": "retry"})
@@ -1120,7 +1133,9 @@ async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_re
         pytest.skip("KAIROS_TEST_PG_DSN is unset")
 
     bot_id = f"m3_auto_reset_{uuid4().hex}"
-    profile = BotProfile(bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt="")
+    profile = runtime_config(
+        BotProfile, bot_id=bot_id, self_id=10, nickname="Bot", persona_prompt=""
+    )
     first = _message("a", bot_id=bot_id)
     second = _message("b", bot_id=bot_id, created_at=_NOW + timedelta(seconds=1))
     repeated = first.model_copy(update={"content": "retry"})

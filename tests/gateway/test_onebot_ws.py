@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 from kairos.config import OneBotWSConfig
 from kairos.gateway.onebot_ws import BotOfflineError, OneBotSendError, OneBotWSGateway
 from kairos.models import EmojiLikeNoticeEvent, MessageSegment, RawGroupEvent
+from kairos.telemetry.operations import capture_operations, set_operation_stage
 
 _PNG_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
@@ -249,6 +250,7 @@ async def test_disconnect_and_reconnect_fail_only_old_pending_echoes(reconnect: 
 
 
 async def test_timeout_and_cancellation_clean_pending_echoes() -> None:
+    operations = []
     async with (
         _gateway(send_timeout_seconds=0.1) as (gateway, client, url),
         client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
@@ -259,17 +261,24 @@ async def test_timeout_and_cancellation_clean_pending_echoes() -> None:
             with pytest.raises(OneBotSendError, match="Timed out"):
                 await gateway.send_group_msg(101, 300, "timeout")
 
-        timed_out = tasks.create_task(send_without_receipt())
-        await asyncio.wait_for(timed_out, timeout=1)
-        await peer.receive_json(timeout=1)
-        assert not gateway.pending_echoes
+        with capture_operations(operations):
+            set_operation_stage("dispatch")
+            timed_out = tasks.create_task(send_without_receipt())
+            await asyncio.wait_for(timed_out, timeout=1)
+            await peer.receive_json(timeout=1)
+            assert not gateway.pending_echoes
 
-        cancelled = tasks.create_task(gateway.send_group_msg(101, 300, "cancelled"))
-        await peer.receive_json(timeout=1)
-        cancelled.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await cancelled
-        assert not gateway.pending_echoes
+            cancelled = tasks.create_task(gateway.send_group_msg(101, 300, "cancelled"))
+            await peer.receive_json(timeout=1)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert not gateway.pending_echoes
+
+    timeout, cancelled_op = operations
+    assert timeout["stage"] == "dispatch" and timeout["status"] == "error"
+    assert timeout["error_type"] == "TimeoutError" and "ack" not in timeout["marks"]
+    assert cancelled_op["status"] == "cancelled"
 
 
 @pytest.mark.parametrize(
@@ -291,7 +300,8 @@ async def test_timeout_and_cancellation_clean_pending_echoes() -> None:
 async def test_failed_or_invalid_receipts_clean_pending_echoes(
     response: dict[str, Any], error: str, reason: str | None
 ) -> None:
-    with capture_logs() as logs:
+    operations = []
+    with capture_logs() as logs, capture_operations(operations):
         async with (
             _gateway(access_token="fixture-token") as (gateway, client, url),
             client.ws_connect(
@@ -309,6 +319,12 @@ async def test_failed_or_invalid_receipts_clean_pending_echoes(
             await peer.send_json({**response, "echo": action["echo"]})
             await asyncio.wait_for(send, timeout=1)
             assert not gateway.pending_echoes
+
+    [operation] = operations
+    assert operation["status"] == "error" and "ack" in operation["marks"]
+    assert "msg_id" not in operation
+    if response["status"] == "ok":
+        assert operation["error_type"] == "invalid_receipt"
 
     if reason is not None:
         (rejection,) = (log for log in logs if log["event"] == "onebot_send_rejected")
@@ -358,17 +374,25 @@ async def test_workspace_image_sends_segments_and_accepts_receipt(
     folder.mkdir(parents=True)
     image = folder / "画作.PNG"
     image.write_bytes(base64.b64decode(_PNG_BASE64))
+    operations = []
 
     async with (
         _gateway() as (gateway, client, url),
         client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
         asyncio.TaskGroup() as tasks,
     ):
-        sent = tasks.create_task(
-            gateway.send_group_image(
-                101, 300, image, workspace_root=workspace, caption=caption, reply_to_msg_id=reply_to
+        with capture_operations(operations):
+            set_operation_stage("dispatch")
+            sent = tasks.create_task(
+                gateway.send_group_image(
+                    101,
+                    300,
+                    image,
+                    workspace_root=workspace,
+                    caption=caption,
+                    reply_to_msg_id=reply_to,
+                )
             )
-        )
         request = await peer.receive_json(timeout=1)
         segments = [{"type": "image", "data": {"file": f"base64://{_PNG_BASE64}"}}]
         if reply_to:
@@ -380,6 +404,17 @@ async def test_workspace_image_sends_segments_and_accepts_receipt(
         await peer.send_json(_receipt(request, 705))
         assert await asyncio.wait_for(sent, timeout=1) == "705"
         assert not gateway.pending_echoes
+
+    [operation] = operations
+    assert operation["status"] == "ok" and operation["msg_id"] == "705"
+    assert operation["group_message"] == {
+        "group_id": "300",
+        "segments": [segment["type"] for segment in segments],
+        "preview": caption,
+        "reply_to_msg_id": reply_to,
+    }
+    assert {"request_dispatched", "request_sent", "ack", "finished"} == operation["marks"].keys()
+    assert _PNG_BASE64 not in repr(operation)
 
 
 async def test_workspace_image_rejects_outside_paths_and_symlinks(tmp_path: Path) -> None:

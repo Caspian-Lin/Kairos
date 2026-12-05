@@ -18,7 +18,7 @@ from kairos.config import AdminUIConfig, ConfigError, ConfigSyntaxError
 from kairos.gateway.onebot_ws import OneBotWSGateway, _valid_image_header
 from kairos.memory.provider import memory_path_costs
 from kairos.models import MemoryNodeStatus, MemoryScope, PipelineTrace
-from kairos.protocols import AdaptiveMemoryStore, WorkspaceSandboxProtocol
+from kairos.protocols import AdaptiveMemoryStore, GroupHistoryStore, WorkspaceSandboxProtocol
 from kairos.sandbox.workspace import is_workspace_image
 from kairos.telemetry.log_buffer import LogRingBuffer, redact_payload
 from kairos.telemetry.trace_store import PipelineTraceStore
@@ -119,6 +119,8 @@ class AdminServer:
                 web.get("/api/bots/{bot_id}/config", self._read_config),
                 web.post("/api/bots/{bot_id}/context-preview", self._preview),
                 web.get("/api/bots/{bot_id}/groups/{group_id}/context", self._group_preview),
+                web.get("/api/bots/{bot_id}/history/groups", self._history_groups),
+                web.get("/api/bots/{bot_id}/groups/{group_id}/history", self._group_history),
                 web.get("/api/bots/{bot_id}/memory/tree", self._memory_tree),
                 web.get("/api/bots/{bot_id}/memory/search", self._memory_search),
                 web.get("/api/bots/{bot_id}/memory/scratchpad", self._memory_scratchpad),
@@ -219,13 +221,14 @@ class AdminServer:
             raise web.HTTPNotFound()
         return web.FileResponse(candidate)
 
-    async def _status(self, _request: web.Request) -> web.Response:
+    async def _status(self, request: web.Request) -> web.Response:
         online = self.gateway.connected_self_ids
+        include_workspace = request.query.get("workspace") != "0"
         bots = []
         for runtime in self.manager.runtimes.values():
             profile = runtime.profile
             workspace_usage = None
-            if runtime.workspace is not None:
+            if include_workspace and runtime.workspace is not None:
                 try:
                     workspace_usage = await asyncio.to_thread(runtime.workspace.usage)
                 except (OSError, ValueError):
@@ -406,25 +409,34 @@ class AdminServer:
             "preset": profile.preset,
             "nickname": profile.nickname,
             "prompt_style": profile.prompt_style,
+            "system_rules": profile.system_rules.model_dump(),
             "persona_prompt": profile.persona_prompt,
-            "instruction_reminder": profile.instruction_reminder,
+            "system_reminders": profile.system_reminders.model_dump(include={"l1c", "l2"}),
             "trigger_names": profile.trigger_names,
-            "trigger_mode": profile.trigger_mode or "mention_only",
+            "trigger_mode": profile.trigger_mode,
             "allowed_group_ids": [str(group_id) for group_id in profile.allowed_groups],
             "gate": {
                 "enabled": profile.gate.enabled,
-                "persona_card": profile.gate.persona_card,
                 "decision_prompt": profile.gate.decision_prompt,
-                "recent_messages_limit": profile.gate.recent_messages_limit,
                 "timeout_seconds": profile.gate.timeout_seconds,
+                "response_headers_retries": profile.gate.response_headers_retries,
+                "first_text_timeout_seconds": profile.gate.first_text_timeout_seconds,
                 "fail_open": profile.gate.fail_open,
                 "pass_reason_to_main": profile.gate.pass_reason_to_main,
+            },
+            "reaction": {
+                "recent_messages_limit": profile.gate.recent_messages_limit,
+                "timeout_seconds": profile.reaction_timeout_seconds,
             },
             "model_roles": {
                 "chat": profile.chat_model_key,
                 "gate": profile.gate_model_key,
                 "reaction": profile.reaction_model_key,
-                "worker": profile.worker_model_key,
+                "l4a": profile.worker_model_key,
+                "l4b": profile.attribution_model_key,
+                "l4c": profile.association_model_key,
+                "l4d": profile.dreaming_model_key,
+                "activity": profile.activity_model_key,
             },
             "model_slots": [
                 {
@@ -471,7 +483,13 @@ class AdminServer:
             else next(iter(runtime.sessions.values()), None)
         )
         if session is not None and not inspected.get("gate_reason"):
-            traces = self.traces.list_recent(limit=1, bot_id=bot_id, group_id=session.group_id)
+            traces = self.traces.list_recent(
+                limit=1,
+                bot_id=bot_id,
+                group_id=session.group_id,
+                event_type="message",
+                include_context=False,
+            )
             for trace in traces:
                 if session.context_reset_at and trace.started_at < session.context_reset_at:
                     continue
@@ -489,6 +507,63 @@ class AdminServer:
                 if isinstance(visible, dict) and isinstance(original.get("tokens"), int):
                     visible["tokens"] = original["tokens"]
         return web.json_response(safe)
+
+    def _history_store(self) -> GroupHistoryStore:
+        store = self.manager._store
+        if not isinstance(store, GroupHistoryStore):
+            raise web.HTTPServiceUnavailable(text="当前无法读取 PostgreSQL 群历史")
+        return store
+
+    async def _history_groups(self, request: web.Request) -> web.Response:
+        bot_id = request.match_info["bot_id"]
+        try:
+            runtime = self.manager.get_runtime(bot_id)
+        except KeyError:
+            raise web.HTTPNotFound() from None
+        groups = await self._history_store().list_history_groups(
+            bot_id, runtime.profile.allowed_groups
+        )
+        return web.json_response({"group_ids": [str(group) for group in groups]})
+
+    async def _group_history(self, request: web.Request) -> web.Response:
+        bot_id = request.match_info["bot_id"]
+        group_id = _parse_group_id(request.match_info["group_id"])
+        try:
+            runtime = self.manager.get_runtime(bot_id)
+        except KeyError:
+            raise web.HTTPNotFound() from None
+        if not runtime._allows_group(group_id):
+            raise web.HTTPNotFound(text="该群未获授权")
+        before = (
+            _parse_group_id(request.query["before"], label="分页游标")
+            if "before" in request.query
+            else None
+        )
+        limit = _limit(request, 50, 100)
+        rows = await self._history_store().load_group_history(
+            bot_id, group_id, before=before, limit=limit + 1
+        )
+        secrets = tuple(self._secrets())
+        messages = [
+            {
+                "id": str(row_id),
+                "msg_id": message.msg_id,
+                "reply_to_msg_id": message.reply_to_msg_id,
+                "sender_qq": str(message.sender_qq),
+                "sender_alias": redact_payload(message.sender_alias, secrets=secrets),
+                "content": redact_payload(message.content, secrets=secrets),
+                "created_at": message.created_at.isoformat(),
+                "is_bot": message.is_bot,
+                "event_kind": message.event_kind,
+            }
+            for row_id, message in rows[:limit]
+        ]
+        return web.json_response(
+            {
+                "messages": messages,
+                "next_before": str(rows[limit - 1][0]) if len(rows) > limit else None,
+            }
+        )
 
     def _memory_access(self, request: web.Request) -> tuple[AdaptiveMemoryStore, str, set[int]]:
         bot_id = request.match_info["bot_id"]
@@ -664,9 +739,14 @@ class AdminServer:
         )
 
     async def _traces(self, request: web.Request) -> web.Response:
-        bot_id, group_id, outcome = _trace_filters(request)
+        bot_id, group_id, outcome, event_type = _trace_filters(request)
         records = self.traces.list_recent(
-            limit=_limit(request, 50, 100), bot_id=bot_id, group_id=group_id, outcome=outcome
+            limit=_limit(request, 50, 100),
+            bot_id=bot_id,
+            group_id=group_id,
+            outcome=outcome,
+            event_type=event_type,
+            include_context=False,
         )
         # The list and stream carry previews. Clients fetch one full request at a time.
         return web.json_response([_trace_payload(trace) for trace in records])
@@ -678,13 +758,14 @@ class AdminServer:
         return web.json_response(_trace_payload(trace, include_context=True))
 
     async def _trace_stream(self, request: web.Request) -> web.StreamResponse:
-        bot_id, group_id, outcome = _trace_filters(request)
+        bot_id, group_id, outcome, event_type = _trace_filters(request)
 
         def matches(trace: Any) -> bool:
             return (
                 (bot_id is None or bot_id == trace.bot_id)
                 and (group_id is None or group_id == trace.group_id)
                 and (outcome is None or outcome == trace.outcome)
+                and (event_type is None or event_type == trace.event_type)
             )
 
         async with self.traces.subscribe() as queue:
@@ -781,17 +862,17 @@ def _dreaming_log(
     return dict(record, changes=changes)
 
 
-def _parse_group_id(value: object) -> int:
+def _parse_group_id(value: object, *, label: str = "群号") -> int:
     if (
         not isinstance(value, str)
         or not value.isascii()
         or not value.isdecimal()
         or len(value) > 19
     ):
-        raise web.HTTPBadRequest(text="群号无效")
+        raise web.HTTPBadRequest(text=f"{label}无效")
     group_id = int(value)
     if not 0 < group_id < 2**63:
-        raise web.HTTPBadRequest(text="群号无效")
+        raise web.HTTPBadRequest(text=f"{label}无效")
     return group_id
 
 
@@ -806,13 +887,18 @@ def _log_filters(request: web.Request) -> dict[str, str | None]:
     return {key: request.query.get(key) or None for key in ("level", "bot_id", "query")}
 
 
-def _trace_filters(request: web.Request) -> tuple[str | None, int | None, str | None]:
+def _trace_filters(request: web.Request) -> tuple[str | None, int | None, str | None, str | None]:
     text = request.query.get("group_id")
     try:
         group = int(text) if text else None
     except ValueError:
         raise web.HTTPBadRequest(text="群号无效") from None
-    return request.query.get("bot_id") or None, group, request.query.get("outcome") or None
+    return (
+        request.query.get("bot_id") or None,
+        group,
+        request.query.get("outcome") or None,
+        request.query.get("event_type") or None,
+    )
 
 
 async def _object_body(request: web.Request) -> dict[str, Any]:
@@ -857,5 +943,7 @@ async def _stream[Event](
 
 
 def _trace_payload(trace: PipelineTrace, *, include_context: bool = False) -> dict[str, Any]:
-    fields = trace.model_dump(mode="json", exclude=None if include_context else {"request_context"})
+    fields = trace.model_dump(
+        mode="json", exclude=None if include_context else {"request_context", "operations"}
+    )
     return {**fields, "group_id_text": str(trace.group_id)}

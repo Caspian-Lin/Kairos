@@ -1,10 +1,12 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
   Eye,
   FolderOpen,
   Network,
   GitBranch,
+  History,
+  PanelLeftClose,
+  PanelLeftOpen,
   ScrollText,
   Server,
   SlidersHorizontal,
@@ -15,6 +17,7 @@ import { ContextPreviewView } from "./views/ContextPreviewView";
 import { ControlView } from "./views/ControlView";
 import { MemoryView } from "./views/MemoryView";
 import { LogsView } from "./views/LogsView";
+import { HistoryView } from "./views/HistoryView";
 import { TracesView } from "./views/TracesView";
 import { WorkspaceView } from "./views/WorkspaceView";
 
@@ -30,6 +33,9 @@ export function App() {
   const [globalError, setGlobalError] = useState("");
   const [view, setView] = useState<ViewKey>("traces");
   const [configVisited, setConfigVisited] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [traceFocused, setTraceFocused] = useState(false);
+  const focused = view === "traces" && traceFocused;
 
   const [selectedBot, setSelectedBot] = useState("");
   const [traceBotFilter, setTraceBotFilter] = useState("");
@@ -91,6 +97,7 @@ export function App() {
     { key: "logs", label: "实时日志", icon: <ScrollText size={15} /> },
     { key: "config", label: "Bot 配置", icon: <SlidersHorizontal size={15} /> },
     { key: "context", label: "Context 预览", icon: <Eye size={15} /> },
+    { key: "history", label: "群消息历史", icon: <History size={15} /> },
     { key: "memory", label: "记忆图谱", icon: <Network size={15} /> },
     { key: "workspace", label: "沙箱工作区", icon: <FolderOpen size={15} /> },
     { key: "control", label: "运行控制", icon: <Server size={15} /> },
@@ -105,50 +112,50 @@ export function App() {
 
   return (
     <>
-      <header className="topbar">
+      {!focused && <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            K
-          </span>
-          <span>Kairos 管理台</span>
-          <span className="brand-sub">消息流水线与运行配置</span>
+          <button
+            className="ghost sidebar-toggle"
+            type="button"
+            aria-label={sidebarCollapsed ? "展开主侧栏" : "收起主侧栏"}
+            aria-expanded={!sidebarCollapsed}
+            aria-controls="admin-sidebar"
+            title={sidebarCollapsed ? "展开主侧栏" : "收起主侧栏"}
+            onClick={() => setSidebarCollapsed((collapsed) => !collapsed)}
+          >
+            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+          </button>
+          <span>Kairos</span>
         </div>
-        <div className="topbar-right">
-          <span className="conn-pill" data-state={connState} role="status">
-            <span className="conn-dot" />
-            {connLabel}
-          </span>
-        </div>
-      </header>
+        <span className="conn-status" data-state={connState} role="status">
+          <span className="conn-dot" />
+          {connLabel}
+        </span>
+      </header>}
 
-      <div className="shell">
-        <nav className="sidebar" aria-label="管理功能">
+      <div className="shell" data-sidebar-collapsed={sidebarCollapsed} data-focused={focused}>
+        {!focused && <nav id="admin-sidebar" className="sidebar" aria-label="管理功能">
           {navItems.map((item) => (
             <button
               key={item.key}
               type="button"
               className="nav-btn"
+              aria-label={item.label}
               aria-pressed={view === item.key}
+              title={sidebarCollapsed ? item.label : undefined}
               onClick={() => {
                 setGlobalError("");
                 setView(item.key);
               }}
             >
               {item.icon}
-              <span>{item.label}</span>
-              {item.count !== undefined && <span className="nav-count mono">{item.count}</span>}
+              <span className="nav-label">{item.label}</span>
+              {item.count !== undefined && <span className="nav-count tabular">{item.count}</span>}
             </button>
           ))}
-          <div className="sidebar-foot">
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <Activity size={13} />
-              <span>仅绑定 127.0.0.1</span>
-            </div>
-            <div>静态构建 · 生产部署可关闭</div>
-          </div>
-        </nav>
+        </nav>}
 
-        <main className="main-area">
+        <main className="main-area" data-view={view}>
           {connState === "auth" && (
             <form className="auth-bar" onSubmit={handleAuthSubmit}>
               <label className="field">
@@ -183,6 +190,8 @@ export function App() {
               authNonce={authNonce}
               initialBotFilter={traceBotFilter}
               initialTraceId={traceFocus}
+              focused={focused}
+              onFocusChange={setTraceFocused}
               onError={handleError}
               onCountChange={setTraceCount}
             />
@@ -228,6 +237,11 @@ export function App() {
           {!localLoginPending && view === "memory" && (
             <MemoryView api={api} authNonce={authNonce} selectedBot={selectedBot}
               onSelectBot={setSelectedBot} onError={handleError} />
+          )}
+
+          {!localLoginPending && view === "history" && (
+            <HistoryView api={api} authNonce={authNonce} selectedBot={selectedBot}
+              onSelectBot={setSelectedBot} />
           )}
 
           {!localLoginPending && view === "workspace" && (

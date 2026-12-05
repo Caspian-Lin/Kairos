@@ -7,6 +7,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 import structlog
@@ -40,6 +41,9 @@ class CoalesceStatus:
     inbound_rate_per_min: int
     rpm_utilization: float
     gate_deferred: bool
+    quiet_wait_seconds: float
+    max_wait_seconds: float
+    pending: bool
 
 
 @dataclass(slots=True)
@@ -49,6 +53,7 @@ class _CoalesceBatch:
     deadline: float
     priority: int
     meaningful: int
+    tier: CoalesceTier = CoalesceTier.CALM
 
 
 class DynamicCoalescer:
@@ -116,18 +121,26 @@ class DynamicCoalescer:
         elif cooled(CoalesceTier.ACTIVE):
             self._rate_tier = CoalesceTier.CALM
 
-    def status(self, *, now: float | None = None, slot_utilization: float = 0.0) -> CoalesceStatus:
+    def status(
+        self, *, now: float | None = None, slot_utilization: float = 0.0, scheduled: bool = False
+    ) -> CoalesceStatus:
         self._refresh_rate(monotonic() if now is None else now)
         tier = self._rate_tier
-        if self._batch is not None and self._batch.priority:
+        if scheduled and self._batch is not None:
+            tier = self._batch.tier
+        elif self._batch is not None and self._batch.priority:
             tier = CoalesceTier.FAST
         elif slot_utilization >= self._config.rpm_soft_ratio:
             tier = CoalesceTier.ACTIVE if tier == CoalesceTier.CALM else CoalesceTier.BURST
+        quiet, maximum, _ = self._settings[tier]
         return CoalesceStatus(
-            tier,
-            len(self._arrivals),
-            slot_utilization,
-            slot_utilization >= self._config.rpm_hard_ratio,
+            tier=tier,
+            inbound_rate_per_min=len(self._arrivals),
+            rpm_utilization=slot_utilization,
+            gate_deferred=slot_utilization >= self._config.rpm_hard_ratio,
+            quiet_wait_seconds=quiet,
+            max_wait_seconds=maximum,
+            pending=self._batch is not None,
         )
 
     def add_message(
@@ -152,11 +165,14 @@ class DynamicCoalescer:
         status = self.status(now=now, slot_utilization=slot_utilization)
         if not meaningful and not replace:
             return batch.deadline, False
-        quiet, maximum, max_batch = self._settings[status.tier]
+        batch.tier = status.tier
+        _, _, max_batch = self._settings[batch.tier]
         if (max_batch is not None and batch.meaningful >= max_batch) or batch.deadline <= now:
             batch.deadline = now
         else:
-            batch.deadline = min(batch.quiet_at + quiet, batch.first_at + maximum)
+            batch.deadline = min(
+                batch.quiet_at + status.quiet_wait_seconds, batch.first_at + status.max_wait_seconds
+            )
         return batch.deadline, replace
 
     def finish_batch(self) -> None:
@@ -226,6 +242,7 @@ class GroupSession:
         self._pending: _PendingTrigger | None = None
         self._timer: TimerHandle | None = None
         self._trigger_task: Task[None] | None = None
+        self.running_window: CoalesceStatus | None = None
         self._closed = False
 
     def warmup(
@@ -293,9 +310,9 @@ class GroupSession:
             replay_ids = {message.msg_id for message in replay}
             for message in scoped:
                 if message.msg_id not in replay_ids:
-                    if message.is_bot:
+                    if message.is_bot and message.event_kind == "message":
                         self.bot_msg_ids.append(message.msg_id)
-                    else:
+                    elif not message.is_bot:
                         self.alias_table.restore_alias(message.sender_qq, message.sender_alias)
         for message in replay:
             if not message.is_bot:
@@ -423,6 +440,8 @@ class GroupSession:
         content: str,
         created_at: datetime,
         reply_to_msg_id: str | None = None,
+        *,
+        event_kind: Literal["message", "reaction"] = "message",
     ) -> NormalizedMessage:
         message = NormalizedMessage(
             bot_id=self.profile.bot_id,
@@ -439,9 +458,11 @@ class GroupSession:
             is_peer_bot=False,
             created_at=created_at,
             latest_at=created_at,
+            event_kind=event_kind,
         )
         self._append_message(message)
-        self.last_bot_reply_at = monotonic()
+        if event_kind == "message":
+            self.last_bot_reply_at = monotonic()
         return message
 
     def evaluate_l1a_gate(
@@ -515,11 +536,13 @@ class GroupSession:
 
     def _append_message(self, incoming: NormalizedMessage) -> None:
         self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
-        if self.thread_tracker is not None:
-            self.thread_tracker.observe(incoming)
         self.buffer.append(incoming)
         if self._arrivals_during_reset is not None:
             self._arrivals_during_reset += 1
+        if incoming.event_kind == "reaction":
+            return
+        if self.thread_tracker is not None:
+            self.thread_tracker.observe(incoming)
         if incoming.is_bot:
             self.bot_msg_ids.append(incoming.msg_id)
         self.seq += 1
@@ -539,6 +562,7 @@ class GroupSession:
         if pending is None:
             return
         self._pending = None
+        self.running_window = self.coalescer.status(scheduled=True)
         self.coalescer.finish_batch()
         task = create_task(self._run_trigger(pending))
         self._trigger_task = task
@@ -549,6 +573,7 @@ class GroupSession:
 
     def _trigger_done(self, task: Task[None]) -> None:
         self._trigger_task = None
+        self.running_window = None
         if not task.cancelled() and (error := task.exception()) is not None:
             _log.error(
                 "group_trigger_failed",

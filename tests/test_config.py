@@ -1,10 +1,10 @@
+import re
 from pathlib import Path
 
 import pytest
 import yaml
 
 from kairos.config import (
-    CompactionConfig,
     ConfigSyntaxError,
     GateConfig,
     GlobalConfig,
@@ -14,7 +14,7 @@ from kairos.config import (
 from kairos.models import GateAction, GateDecision, GateReactIntent
 
 
-def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) -> None:
+def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> None:
     config = load_global_config(config_tree)
     profile = load_bot_profile(config)
 
@@ -31,7 +31,6 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
     assert profile.profile_type == "social_companion"
     assert profile.prompt_style == "companion"
     assert {name.casefold() for name in profile.trigger_names} == {"anya", "安雅"}
-    assert profile.instruction_reminder == ""
     assert profile.enabled_tools == []
     model = config.llm_models[profile.chat_model_key]
     assert profile.llm == config.llm_models
@@ -44,7 +43,7 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
     assert profile.bot_id == "1"
     assert profile.self_id == 10000000000000001
     assert profile.allowed_groups == []
-    assert profile.debounce.normal_seconds == 1.8
+    assert profile.coalesce.calm_quiet_seconds == 2.0
     assert profile.rate_limit.peer_bot_max_turns == 2
     assert profile.stale_check.reply_max_delta == 5
     assert profile.ring_buffer_size == 40
@@ -52,23 +51,20 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
     assert profile.worker_model_key is None
     assert profile.gate.model_dump(exclude={"decision_prompt"}) == {
         "enabled": True,
-        "persona_card": "",
         "recent_messages_limit": 12,
         "timeout_seconds": 6.0,
+        "first_text_timeout_seconds": 10.0,
+        "response_headers_retries": 2,
         "fail_open": False,
-        "temperature": 0.3,
         "pass_reason_to_main": True,
-        "memory_snapshot_enabled": True,
     }
     assert profile.compaction.model_dump() == {
         "enabled": False,
         "input_token_budget": 65536,
-        "trigger_tokens": 65536,
+        "trigger_tokens": 49152,
         "target_summary_tokens": 16384,
         "max_retries": 3,
-        "trigger_ratio": 0.75,
         "keep_recent_messages": 16,
-        "summary_max_tokens": 300,
         "max_persisted_summaries": 3,
         "epoch_soft_messages": 30,
         "epoch_trigger_messages": 65,
@@ -81,11 +77,15 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "note_extract_interval_messages": 12,
         "m1_max_items": 12,
         "m1_max_notes": 3,
+        "note_max_chars": 40,
+        "snapshot_enabled": True,
         "m1_note_ttl_hours": 4.0,
         "memory_snapshot_max_tokens": 600,
         "normal_budget": 10.0,
         "deep_budget": 30.0,
         "associative_auto_enabled": False,
+        "associative_hint_max_chars": 256,
+        "attribution_poll_seconds": 5.0,
         "associative_cooldown_seconds": 60.0,
         "associative_timeout_seconds": 6.0,
         "dreaming_mode": "dry_run",
@@ -114,7 +114,6 @@ def test_global_config_loads_shared_account_and_default_anya(config_tree: Path) 
         "refresh_interval_hours": 6,
         "inject_limit": 20,
         "fail_cooldown_days": 7,
-        "debug_probe_enabled": False,
     }
 
 
@@ -145,37 +144,28 @@ def test_missing_environment_variable(config_tree: Path, monkeypatch: pytest.Mon
         load_global_config(config_tree)
 
 
-def test_compatible_model_slot_can_be_shared_by_chat_gate_and_worker(config_tree: Path) -> None:
+def test_compatible_model_slot_can_be_assigned_to_multiple_stages(config_tree: Path) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    settings["llm_models"] = {
-        "chat_model": {
-            "base_url": "https://proxy.invalid/v1",
-            "api_key": "fixture-key",
-            "model": "chat",
-        }
+    settings["llm_models"]["chat_model"] = {
+        "base_url": "https://proxy.invalid/v1",
+        "api_key": "fixture-key",
+        "model": "chat",
     }
-    behavior = {"chat_model_key": "chat_model"}
-    settings["bot"]["anya"] = behavior
+    behavior = settings["bot"]["anya"]
+    stages = ("l1b", "l1c", "l2", "l4a", "l4b", "l4c", "l4d", "activity")
+    for stage in stages:
+        behavior[stage]["model"] = "chat_model"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
     config = load_global_config(config_tree)
     profile = load_bot_profile(config)
     model = config.llm_models[profile.chat_model_key]
     assert profile.llm["chat_model"] == model
     assert model.request_format == "openai_chat_completions"
     assert model.request_temperature == 0.8
-    assert (
-        profile.gate.enabled
-        and profile.gate_model_key == profile.reaction_model_key == "chat_model"
-    )
-    assert not (profile.compaction.enabled or profile.memory.enabled)
-
-    behavior.update(
-        gate={"enabled": True}, gate_model_key="chat_model", worker_model_key="chat_model"
-    )
-    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
-    profile = load_bot_profile(load_global_config(config_tree))
     assert profile.gate.enabled
-    assert profile.gate_model_key == profile.worker_model_key == "chat_model"
+    assert profile.model_slots() == dict.fromkeys(stages, "chat_model")
+    assert not (profile.compaction.enabled or profile.memory.enabled)
 
 
 def test_invalid_bot_ids_name_their_env_variables(
@@ -235,16 +225,15 @@ def test_invalid_yaml_reports_line_and_column(
     assert (error.value.line, error.value.column) == location
 
 
-@pytest.mark.parametrize(
-    "field", ("chat_model_key", "gate_model_key", "reaction_model_key", "worker_model_key")
-)
-def test_unknown_model_slot(config_tree: Path, field: str) -> None:
+@pytest.mark.parametrize("stage", ("l1b", "l1c", "l2", "l4a", "l4b", "l4c", "l4d", "activity"))
+def test_unknown_model_slot(config_tree: Path, stage: str) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    settings["bot"]["anya"] = {field: "unknown_model"}
+    settings["bot"]["anya"][stage]["model"] = "unknown_model"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     with pytest.raises(
-        ValueError, match=rf"bot\.anya\.{field} references missing llm_models slot 'unknown_model'"
+        ValueError,
+        match=rf"bot\.anya\.{stage}\.model references missing llm_models slot 'unknown_model'",
     ):
         load_bot_profile(load_global_config(config_tree))
 
@@ -252,25 +241,74 @@ def test_unknown_model_slot(config_tree: Path, field: str) -> None:
 @pytest.mark.parametrize("preset", ("anya", "strict"))
 def test_preset_preserves_yaml_subsystem_settings(config_tree: Path, preset: str) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    behavior = {
-        "gate": {"enabled": False, "persona_card": "爱聊烹饪", "decision_prompt": "只聊做饭"},
-        "schedule": {"enabled": True},
-        "memory": {"enabled": True},
-        "activity": {"enabled": True},
-        "image_gen": {"enabled": True},
-        "enabled_tools": ["current_time"],
-    }
-    settings["bot"].update(preset=preset, **{preset: behavior})
+    settings["bot"]["preset"] = preset
+    behavior = settings["bot"][preset]
+    behavior["l1b"].update(enabled=False, reminder="聊做饭就接话", first_text_timeout_seconds=12)
+    behavior["l1c"].update(reminder="选友好的表情", timeout_seconds=2.5)
+    behavior["l2"].update(reminder="只回答做法", enabled_tools=["current_time"])
+    for section in ("schedule", "m1", "activity", "image_gen"):
+        behavior[section]["enabled"] = True
+    behavior["image_gen"].update(base_url="https://images.invalid/v1", model="image-test")
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     profile = load_bot_profile(load_global_config(config_tree))
     assert not profile.gate.enabled
     assert profile.gate_model_key == profile.reaction_model_key == "gate"
-    assert profile.gate.persona_card == "爱聊烹饪"
-    assert profile.gate.decision_prompt == "只聊做饭"
+    assert profile.gate.decision_prompt == "聊做饭就接话"
+    assert profile.gate.first_text_timeout_seconds == 12
+    assert profile.reaction_timeout_seconds == 2.5
+    assert profile.system_reminders.model_dump() == {"l1c": "选友好的表情", "l2": "只回答做法"}
     assert profile.schedule.enabled and profile.memory.enabled
     assert profile.activity.enabled and profile.image_gen.enabled
     assert profile.enabled_tools == ["current_time"]
+
+
+@pytest.mark.parametrize("omitted", (True, False), ids=("omitted", "empty"))
+def test_absent_text_and_optional_model_slots_stay_empty(config_tree: Path, omitted: bool) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    behavior = settings["bot"]["anya"]
+    behavior["l1b"]["enabled"] = False
+    fields = {
+        "": ("nickname", "persona_prompt"),
+        "l1a": ("poke_reply",),
+        "l1b": ("model", "reminder", "system_rules"),
+        "l1c": ("model", "reminder", "system_rules"),
+        "l2": ("reminder", "system_rules"),
+        "l4a": ("model", "system_rules"),
+        "l4b": ("model", "system_rules"),
+        "l4c": ("model", "system_rules"),
+        "l4d": ("model", "system_rules"),
+        "activity": ("model",),
+    }
+    for stage, keys in fields.items():
+        target = behavior[stage] if stage else behavior
+        for field in keys:
+            if omitted:
+                target.pop(field)
+            else:
+                target[field] = ""
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    profile = load_bot_profile(load_global_config(config_tree))
+    assert profile.nickname == profile.persona_prompt == profile.poke_reply == ""
+    assert not any(profile.system_rules.model_dump().values())
+    assert profile.gate.decision_prompt == ""
+    assert profile.system_reminders.model_dump() == {"l1c": "", "l2": ""}
+    assert {stage: slot for stage, slot in profile.model_slots().items() if slot} == {"l2": "chat"}
+
+
+@pytest.mark.parametrize("model", (None, ""))
+def test_enabled_gate_requires_a_model_slot(config_tree: Path, model: str | None) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    gate = settings["bot"]["anya"]["l1b"]
+    if model is None:
+        del gate["model"]
+    else:
+        gate["model"] = model
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="enabled L1-b requires an explicit model slot"):
+        load_global_config(config_tree)
 
 
 def test_retired_energy_settings_are_absent_from_the_gate_contract() -> None:
@@ -299,45 +337,73 @@ def test_legacy_gate_reaction_survives_round_trip(target: str | None, emoji: str
 
 
 @pytest.mark.parametrize(
-    ("section", "field", "value"),
+    ("path", "value"),
     (
-        ("gate", "persona_card", "a" * 201),
-        ("gate", "recent_messages_limit", 0),
-        ("gate", "timeout_seconds", 0),
-        ("gate", "temperature", 2.1),
-        ("coalesce", "calm_max_batch", 0),
-        ("coalesce", "burst_quiet_seconds", -1),
-        ("coalesce", "rpm_hard_ratio", 1.1),
-        ("emoji_catalog", "inject_limit", 26),
-        ("emoji_catalog", "refresh_interval_hours", 0),
-        ("emoji_catalog", "fail_cooldown_days", 0),
-        ("compaction", "input_token_budget", 511),
-        ("compaction", "trigger_tokens", 511),
-        ("compaction", "target_summary_tokens", 127),
-        ("compaction", "max_retries", 0),
-        ("compaction", "max_retries", 6),
-        ("compaction", "trigger_ratio", 0),
-        ("compaction", "trigger_ratio", 1.1),
-        ("compaction", "keep_recent_messages", 0),
-        ("compaction", "summary_max_tokens", 0),
-        ("compaction", "max_persisted_summaries", 0),
-        ("compaction", "epoch_soft_messages", 0),
-        ("memory", "warm_trigger_messages", 0),
-        ("memory", "max_notes_recalled", -1),
-        ("memory", "max_impressions_recalled", -1),
-        ("memory", "note_extract_interval_messages", 0),
-        ("memory", "m1_max_items", 13),
-        ("memory", "m1_max_notes", 4),
-        ("memory", "memory_snapshot_max_tokens", 601),
-        ("memory", "dreaming_hour_local", 24),
-        ("memory", "dreaming_mode", "on"),
+        ("l0.calm_max_batch", 0),
+        ("l0.burst_quiet_seconds", -1),
+        ("l0.rpm_hard_ratio", 1.1),
+        ("l1a.peer_bot_max_turns", -1),
+        ("l1b.timeout_seconds", 0),
+        ("l1b.first_text_timeout_seconds", 0),
+        ("l1b.response_headers_retries", -1),
+        ("l1c.recent_messages_limit", 0),
+        ("l1c.catalog.inject_limit", 0),
+        ("l1c.catalog.refresh_interval_hours", 0),
+        ("l1c.catalog.fail_cooldown_days", 0),
+        ("l2.max_reply_bubbles", 0),
+        ("l2.repeat_similarity_threshold", 1.1),
+        ("l3.reply_max_delta", -1),
+        ("l4a.input_token_budget", 0),
+        ("l4a.trigger_tokens", 0),
+        ("l4a.target_summary_tokens", 0),
+        ("l4a.max_retries", 0),
+        ("l4a.keep_recent_messages", 0),
+        ("l4a.max_persisted_summaries", 0),
+        ("l4a.epoch_soft_messages", 0),
+        ("l4a.note_extract_interval_messages", 0),
+        ("l4b.poll_seconds", 0),
+        ("l4c.hint_max_chars", 0),
+        ("l4d.hour_local", 24),
+        ("l4d.mode", "on"),
+        ("m0.ring_buffer_size", 0),
+        ("m1.max_items", 0),
+        ("m1.max_notes", -1),
+        ("m1.note_max_chars", 0),
+        ("m1.snapshot_max_tokens", 0),
+        ("m2.warm_trigger_messages", 0),
+        ("m2.max_notes_recalled", -1),
+        ("m2.max_impressions_recalled", -1),
     ),
 )
-def test_config_rejects_invalid_ranges(
-    config_tree: Path, section: str, field: str, value: str | float
+def test_config_rejects_invalid_ranges(config_tree: Path, path: str, value: str | float) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    target = settings["bot"]["anya"]
+    *sections, field = path.split(".")
+    for section in sections:
+        target = target[section]
+    target[field] = value
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=rf"bot\.anya\.{re.escape(path)}"):
+        load_global_config(config_tree)
+
+
+@pytest.mark.parametrize(
+    ("section", "field"),
+    (
+        ("l0", "fast_max_seconds"),
+        ("l1b", "first_text_timeout_seconds"),
+        ("l3", "reply_max_delta"),
+        ("m0", "ring_buffer_size"),
+        ("m1", "max_items"),
+        ("m1", "note_max_chars"),
+    ),
+)
+def test_numeric_stage_settings_must_be_present(
+    config_tree: Path, section: str, field: str
 ) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    settings["bot"]["anya"] = {section: {field: value}}
+    del settings["bot"]["anya"][section][field]
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     with pytest.raises(ValueError, match=rf"bot\.anya\.{section}\.{field}"):
@@ -345,37 +411,100 @@ def test_config_rejects_invalid_ranges(
 
 
 @pytest.mark.parametrize(
+    ("section", "field", "value"),
+    (
+        ("", "gate", {}),
+        ("", "coalesce", {}),
+        ("", "compaction", {}),
+        ("", "memory", {}),
+        ("", "rate_limit", {}),
+        ("", "stale_check", {}),
+        ("", "debounce", {}),
+        ("", "system_reminders", {}),
+        ("", "system_rules", "原共享规则"),
+        ("", "instruction_reminder", "旧提示"),
+        ("", "chat_model_key", "chat"),
+        ("", "gate_model_key", "gate"),
+        ("", "reaction_model_key", "gate"),
+        ("", "worker_model_key", "chat"),
+        ("l1b", "persona_card", "额外人设"),
+        ("l1b", "decision_prompt", "重复提示"),
+        ("l4a", "trigger_ratio", 0.75),
+        ("l4a", "summary_max_tokens", 300),
+    ),
+)
+def test_legacy_fields_are_rejected(
+    config_tree: Path, section: str, field: str, value: object
+) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    behavior = settings["bot"]["anya"]
+    target = behavior[section] if section else behavior
+    target[field] = value
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    path = "bot.anya." + (f"{section}." if section else "") + field
+    with pytest.raises(ValueError, match=re.escape(path)):
+        load_global_config(config_tree)
+
+
+@pytest.mark.parametrize(
     ("section", "invalid", "message"),
     (
-        ("coalesce", {"calm_rate_max": 25}, "calm_rate_max must be less"),
-        ("coalesce", {"rpm_soft_ratio": 0.95}, "rpm_soft_ratio must be less"),
-        ("coalesce", {"fast_quiet_seconds": 2.0}, "fast_quiet_seconds must be less"),
-        ("compaction", {"epoch_trigger_messages": 30}, "epoch_soft_messages must be less"),
-        ("memory", {"m1_max_items": 2}, "m1_max_notes must be less"),
-        ("memory", {"normal_budget": 31}, "normal_budget must be less"),
+        ("l0", {"calm_rate_max": 25}, "calm_rate_max must be less"),
+        ("l0", {"rpm_soft_ratio": 0.95}, "rpm_soft_ratio must be less"),
+        ("l0", {"fast_quiet_seconds": 2.0}, "fast_quiet_seconds must be less"),
+        ("l3", {"direct_max_delta": 6}, "direct_max_delta must be less"),
+        ("l4a", {"epoch_trigger_messages": 30}, "epoch_soft_messages must be less"),
+        ("l4a", {"target_summary_tokens": 49152}, "target_summary_tokens must be less"),
+        ("m1", {"max_items": 2}, "max_notes must be less"),
+        ("m2", {"normal_budget": 31}, "normal_budget must be less"),
     ),
 )
 def test_config_rejects_inconsistent_limits(
     config_tree: Path, section: str, invalid: dict, message: str
 ) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    settings["bot"]["anya"] = {section: invalid}
+    settings["bot"]["anya"][section].update(invalid)
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
     with pytest.raises(ValueError, match=message):
         load_global_config(config_tree)
 
 
-def test_switches_preset_on_same_account_and_accepts_empty_sections(config_tree: Path) -> None:
+def test_stage_limits_follow_yaml_instead_of_old_caps(config_tree: Path) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    behavior = settings["bot"]["anya"]
+    behavior["l1c"]["catalog"]["inject_limit"] = 35
+    behavior["l2"]["max_reply_bubbles"] = 7
+    behavior["l4a"]["max_retries"] = 8
+    behavior["l4c"]["timeout_seconds"] = 15.0
+    behavior["m1"].update(max_items=28, max_notes=8, note_max_chars=80, snapshot_max_tokens=1200)
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+
+    profile = load_bot_profile(load_global_config(config_tree))
+    assert profile.emoji_catalog.inject_limit == 35
+    assert profile.reply_max_bubbles == 7
+    assert profile.compaction.max_retries == 8
+    assert profile.memory.associative_timeout_seconds == 15.0
+    assert profile.memory.m1_max_items == 28
+    assert profile.memory.m1_max_notes == 8
+    assert profile.memory.note_max_chars == 80
+    assert profile.memory.memory_snapshot_max_tokens == 1200
+
+
+def test_switches_preset_on_same_account_without_inheriting_persona(config_tree: Path) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
     bot = settings["bot"]
     bot["allowed_groups"] = [10000000000000002]
-    bot["anya"] = {"persona_prompt": "Anya 自定义人设"}
+    bot["anya"]["persona_prompt"] = "Anya 自定义人设"
+    bot["strict"]["persona_prompt"] = "Strict 自定义人设"
+    bot["anya"]["l1b"]["system_rules"] = "群聊门控规则"
+    bot["anya"]["l2"]["system_rules"] = "群聊回复规则"
+    bot["strict"]["l2"]["system_rules"] = "验收回复规则"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
     companion = load_bot_profile(load_global_config(config_tree))
 
-    sections = ("gate", "compaction", "memory", "debounce", "rate_limit", "stale_check")
-    bot.update(preset="strict", strict=dict.fromkeys(sections))
+    bot["preset"] = "strict"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
     strict = load_bot_profile(load_global_config(config_tree))
     assert companion.preset == "anya" and companion.persona_prompt == "Anya 自定义人设"
@@ -384,20 +513,20 @@ def test_switches_preset_on_same_account_and_accepts_empty_sections(config_tree:
     assert strict.llm == companion.llm
     assert strict.preset == "strict" and strict.bot_id == "2"
     assert strict.prompt_style == "strict" and strict.profile_type == "utility_assistant"
-    assert strict.instruction_reminder and strict.persona_prompt != companion.persona_prompt
-    for section in sections:
-        assert getattr(strict, section) == getattr(companion, section)
+    assert strict.persona_prompt == "Strict 自定义人设"
+    assert companion.system_rules.l1b == "群聊门控规则"
+    assert (companion.system_rules.l2, strict.system_rules.l2) == ("群聊回复规则", "验收回复规则")
+    assert strict.system_reminders.l2 != companion.system_reminders.l2
 
 
-def test_legacy_compaction_fields_can_be_loaded() -> None:
-    settings = CompactionConfig(input_token_budget=1024, trigger_ratio=0.5, summary_max_tokens=60)
-    assert settings.input_token_budget == 1024 and settings.trigger_ratio == 0.5
-    assert settings.summary_max_tokens == 60 and settings.max_retries == 3
+def test_missing_selected_preset_does_not_use_another_preset(config_tree: Path) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    settings["bot"]["preset"] = "strict"
+    del settings["bot"]["strict"]
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
-
-def test_compaction_rejects_invalid_target() -> None:
-    with pytest.raises(ValueError, match="target_summary_tokens must be less"):
-        CompactionConfig(trigger_tokens=1024, target_summary_tokens=1024)
+    with pytest.raises(ValueError, match=r"bot\.strict is missing"):
+        load_bot_profile(load_global_config(config_tree))
 
 
 def test_admin_config_resolves_token_without_showing_it(
@@ -417,13 +546,11 @@ def test_admin_config_resolves_token_without_showing_it(
     assert "test-private-token" not in repr(admin)
 
 
-def test_m3_blocks_default_to_disabled_and_image_key_is_private(
+def test_yaml_disables_optional_stages_and_image_key_is_private(
     config_tree: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    behavior = dict.fromkeys(("schedule", "workspace", "activity", "image_gen"))
-    settings["bot"]["anya"] = behavior
-    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    behavior = settings["bot"]["anya"]
     profile = load_bot_profile(load_global_config(config_tree))
     assert not any(
         block.enabled
@@ -432,7 +559,7 @@ def test_m3_blocks_default_to_disabled_and_image_key_is_private(
     assert profile.schedule.sleep_hours == (1, 8)
     assert profile.activity.quiet_window_minutes == (15, 45)
     monkeypatch.setenv("KAIROS_TEST_IMAGE_KEY", "private-image-key")
-    behavior["image_gen"] = {"api_key": "${KAIROS_TEST_IMAGE_KEY}"}
+    behavior["image_gen"]["api_key"] = "${KAIROS_TEST_IMAGE_KEY}"
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
     profile = load_bot_profile(load_global_config(config_tree))
     assert profile.image_gen.api_key == "private-image-key"
@@ -458,7 +585,7 @@ def test_m3_config_rejects_invalid_values(
     config_tree: Path, section: str, field: str, value: object, error: str
 ) -> None:
     settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
-    settings["bot"]["anya"] = {section: {field: value}}
+    settings["bot"]["anya"][section][field] = value
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
     with pytest.raises(ValueError, match=error):
         load_global_config(config_tree)

@@ -23,6 +23,7 @@ MAX_CHAT_IMAGES = 4
 class MessageImage:
     msg_id: str
     url: str = field(repr=False)
+    reference: str | None = None
 
 
 class MessageSegment(BaseModel):
@@ -63,6 +64,7 @@ class NormalizedMessage(BaseModel):
     is_peer_bot: bool
     created_at: datetime
     latest_at: datetime
+    event_kind: Literal["message", "reaction"] = "message"
     images: tuple[MessageImage, ...] = Field(default=(), exclude=True, repr=False)
 
     @property
@@ -129,7 +131,7 @@ class BotAction(BaseModel):
     target_msg_id: str | None = None
     emoji_id: str | None = None
     think_hint: str | None = None
-    note_text: str | None = Field(default=None, max_length=40)
+    note_text: str | None = None
 
 
 class GateAction(StrEnum):
@@ -155,6 +157,7 @@ class GateDecision(BaseModel):
     latency_ms: int = 0
     need_tools: list[str] = Field(default_factory=list)
     error_type: str | None = None
+    error_detail: str | None = None
 
     @model_validator(mode="after")
     def derive_action(self) -> Self:
@@ -170,6 +173,8 @@ class GateDecision(BaseModel):
     @model_serializer(mode="wrap")
     def serialize_legacy_reaction(self, serialize: SerializerFunctionWrapHandler) -> dict[str, Any]:
         payload = serialize(self)
+        if self.error_detail is None:
+            payload.pop("error_detail", None)
         if self.action is GateAction.REACT and self.model_fields_set.isdisjoint(
             {"speak", "react_intents"}
         ):
@@ -230,7 +235,11 @@ class PipelineStep(BaseModel):
     stage: str
     status: Literal["ok", "skipped", "filtered", "error"]
     latency_ms: int = 0
+    offset_ms: int | None = None
     detail: dict[str, Any] = Field(default_factory=dict)
+
+
+type PipelineEventType = Literal["message", "epoch", "reset", "l4a", "l4b", "l4c", "l4d", "note"]
 
 
 class PipelineTrace(BaseModel):
@@ -241,10 +250,12 @@ class PipelineTrace(BaseModel):
     sender_alias: str
     input_preview: str
     started_at: datetime
+    event_type: PipelineEventType = "message"
     total_latency_ms: int = 0
     outcome: str = ""
     steps: list[PipelineStep] = Field(default_factory=list)
     request_context: dict[str, Any] | None = None
+    operations: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class ThreadSummary(BaseModel):

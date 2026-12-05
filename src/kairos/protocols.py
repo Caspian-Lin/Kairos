@@ -3,7 +3,7 @@
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from kairos.config import BotProfile, ImageGenConfig, MemoryConfig
 from kairos.models import (
@@ -139,15 +139,26 @@ class InspirationStore(Protocol):
 
 
 class MessageStore(Protocol):
-    async def save_message(self, msg: NormalizedMessage) -> None: ...
+    async def save_message(self, msg: NormalizedMessage) -> int | Literal[False] | None: ...
 
     async def load_recent_messages(
         self, bot_id: str, group_id: int, limit: int = 40
     ) -> list[NormalizedMessage]: ...
 
-    async def save_audit_log(self, record: AuditRecord) -> None: ...
+    async def save_audit_log(self, record: AuditRecord) -> int | None: ...
 
     async def health_check(self) -> bool: ...
+
+
+@runtime_checkable
+class GroupHistoryStore(Protocol):
+    async def list_history_groups(
+        self, bot_id: str, allowed_groups: Sequence[int], limit: int | None = None
+    ) -> list[int]: ...
+
+    async def load_group_history(
+        self, bot_id: str, group_id: int, *, before: int | None, limit: int
+    ) -> list[tuple[int, NormalizedMessage]]: ...
 
 
 @runtime_checkable

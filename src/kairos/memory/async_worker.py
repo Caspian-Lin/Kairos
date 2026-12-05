@@ -16,6 +16,7 @@ import structlog
 
 from kairos.config import BotProfile, MemoryConfig
 from kairos.harness.compactor import clip_to_tokens
+from kairos.harness.prompt_sections import format_system_rules
 from kairos.memory.pg_store import MemoryPromotion, PgStore
 from kairos.memory.provider import (
     current_speaker_names,
@@ -47,6 +48,7 @@ from kairos.protocols import (
     MemoryStore,
     SummaryStore,
 )
+from kairos.telemetry.trace_store import PipelineEvent, PipelineTraceStore
 
 _log = structlog.get_logger()
 type _GroupKey = tuple[str, int]
@@ -150,6 +152,7 @@ class AsyncMemoryWorker:
         inspiration_store: InspirationStore | None = None,
         adaptive_store: PgStore | None = None,
         adaptive_providers: Mapping[str, AdaptiveMemoryProvider] | None = None,
+        trace_store: PipelineTraceStore | None = None,
         on_context_reset: Callable[[str, int, Sequence[NormalizedMessage]], ContextSummary | None]
         | None = None,
     ) -> None:
@@ -158,6 +161,7 @@ class AsyncMemoryWorker:
         self._summary_store = summary_store
         self._compactor = compactor
         self._llm = llm
+        self._trace_store = trace_store
         self._cache = HotContextCache(max_groups)
         self._max_groups = max_groups
         self._groups: OrderedDict[_GroupKey, _GroupWork] = OrderedDict()
@@ -648,14 +652,17 @@ class AsyncMemoryWorker:
             f"{message.sender_qq} {message.sender_alias}: {message.content[:240]}"
             for message in recent
         )
+        instruction = (
+            "从群聊提取短期印象与最多两条事件。只输出 JSON。"
+            '格式为 {"impressions":[{"user_qq":123,"impression_summary":"简短印象"}],'
+            '"notes":[{"summary_text":"简短事件","entity_qqs":[123],"keywords":["关键词"]}]}。'
+            "无内容时输出空数组。"
+        )
         prompt = [
             ChatMessage(
                 role="system",
-                content=(
-                    "从群聊提取有根据的短期印象与最多两条事件，忽略随口闲聊。只输出 JSON。"
-                    '格式为 {"impressions":[{"user_qq":123,"impression_summary":"简短印象"}],'
-                    '"notes":[{"summary_text":"简短事件","entity_qqs":[123],"keywords":["关键词"]}]}。'
-                    "无内容时输出空数组。"
+                content="\n\n".join(
+                    filter(None, (format_system_rules(profile.system_rules.l4a), instruction))
                 ),
             ),
             ChatMessage(role="user", content=dialogue),
@@ -790,21 +797,27 @@ class AsyncMemoryWorker:
     def schedule_note(
         self, profile: BotProfile, group_id: int, text: str
     ) -> asyncio.Task[None] | None:
+        note = text.strip()[: profile.memory.note_max_chars].rstrip()
+        if not note or not profile.memory.m1_max_notes:
+            return None
+
         async def save(store: PgStore) -> None:
             item = MemoryScratchpadItem(
                 bot_id=profile.bot_id,
                 scope_group_id=group_id,
                 origin="l2_note",
-                summary_text=text.strip()[:40],
+                summary_text=note,
             )
-            async with self._scratchpad_lock(profile.bot_id, group_id):
-                updated = await store.append_scratchpad(
-                    profile.bot_id, group_id, [item], profile.memory
-                )
-                self._put_scratchpad(profile.bot_id, group_id, updated)
+            event = PipelineEvent(
+                self._trace_store, profile.bot_id, group_id, "note", "L2 便签写入 M1"
+            )
+            with event.run(), event.step("note_commit"):
+                async with self._scratchpad_lock(profile.bot_id, group_id):
+                    updated = await store.append_scratchpad(
+                        profile.bot_id, group_id, [item], profile.memory
+                    )
+                    self._put_scratchpad(profile.bot_id, group_id, updated)
 
-        if not text.strip() or not profile.memory.m1_max_notes:
-            return None
         return self._schedule_adaptive("l2_note", profile, group_id, save)
 
     def schedule_extraction(
@@ -835,43 +848,64 @@ class AsyncMemoryWorker:
         lock = self._extraction_locks[
             hash((profile.bot_id, group_id)) % len(self._extraction_locks)
         ]
-        async with lock:
-            batch, watermark = await store.prepare_extraction(profile.bot_id, group_id, evicted)
-            if not batch or watermark is None:
-                return
-            working = await store.load_scratchpad(profile.bot_id, group_id)
-            payload = await self._worker_json(
-                profile,
-                f"{group_id}:l4a",
-                "根据离开当前纪元的消息与完整 M1 工作台更新事实。保留有用的约定、数字、纠正和 Bot 承诺。"
-                "忽略闲聊，不把本纪元活跃消息混进来。仅输出 JSON，"
-                '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
-                '"source_msg_ids":["消息 ID"],"entity_qqs":[QQ],"cue_terms":["关键词"],'
-                '"corrected_source_node_id":null}]}。只有明确纠正时填写旧节点 ID。',
-                {
-                    "working_memory": [item.model_dump(mode="json") for item in working],
-                    "evicted_messages": _dialogue(batch),
-                },
-                max_tokens=1200,
-            )
-            if payload is None or not isinstance(payload.get("facts"), list):
-                return
-            retain = payload.get("retain_ids")
-            retain_ids = set(_integer_list(retain, 12)) if isinstance(retain, list) else None
-            items = [item for item in working if retain_ids is None or item.id in retain_ids]
-            items.extend(
-                _extracted_facts(profile.bot_id, group_id, batch, working, payload["facts"])
-            )
-            async with self._scratchpad_lock(profile.bot_id, group_id):
-                updated = await store.replace_scratchpad(
-                    profile.bot_id,
-                    group_id,
-                    items,
-                    profile.memory,
-                    watermark=watermark,
-                    replace_ids=[item.id for item in working if item.id is not None],
+        event = PipelineEvent(
+            self._trace_store,
+            profile.bot_id,
+            group_id,
+            "l4a",
+            "L4-a 提取事实，更新 M1",
+            source_msg_id=evicted[-1].last_msg_id if evicted else "",
+        )
+        with event.run():
+            async with lock:
+                with event.step("memory_load", requested_messages=len(evicted)) as loaded:
+                    batch, watermark = await store.prepare_extraction(
+                        profile.bot_id, group_id, evicted
+                    )
+                    loaded.detail["messages"] = len(batch)
+                if not batch or watermark is None:
+                    loaded.status = "filtered"
+                    event.outcome = "BACKGROUND_SKIPPED"
+                    return
+                working = await store.load_scratchpad(profile.bot_id, group_id)
+                with event.step("memory_model", working_items=len(working)) as inference:
+                    payload = await self._worker_json(
+                        profile,
+                        f"{group_id}:l4a",
+                        "根据离开当前纪元的消息与完整 M1 工作台更新事实。"
+                        "不要把本纪元活跃消息混进来。仅输出 JSON，"
+                        '格式为 {"retain_ids":[应保留的 M1 条目 ID],"facts":[{"summary_text":"事实",'
+                        '"source_msg_ids":["消息 ID"],"entity_qqs":[QQ],"cue_terms":["关键词"],'
+                        '"corrected_source_node_id":null}]}。只有明确纠正时填写旧节点 ID。',
+                        {
+                            "working_memory": [item.model_dump(mode="json") for item in working],
+                            "evicted_messages": _dialogue(batch),
+                        },
+                        system_rules=profile.system_rules.l4a,
+                        model_key=profile.worker_model_key,
+                        max_tokens=1200,
+                    )
+                if payload is None or not isinstance(payload.get("facts"), list):
+                    inference.status = "filtered"
+                    event.outcome = "BACKGROUND_SKIPPED"
+                    return
+                retain = payload.get("retain_ids")
+                retain_ids = set(_integer_list(retain, 12)) if isinstance(retain, list) else None
+                items = [item for item in working if retain_ids is None or item.id in retain_ids]
+                items.extend(
+                    _extracted_facts(profile.bot_id, group_id, batch, working, payload["facts"])
                 )
-                self._put_scratchpad(profile.bot_id, group_id, updated)
+                with event.step("memory_commit", facts=len(payload["facts"])):
+                    async with self._scratchpad_lock(profile.bot_id, group_id):
+                        updated = await store.replace_scratchpad(
+                            profile.bot_id,
+                            group_id,
+                            items,
+                            profile.memory,
+                            watermark=watermark,
+                            replace_ids=[item.id for item in working if item.id is not None],
+                        )
+                        self._put_scratchpad(profile.bot_id, group_id, updated)
 
     def schedule_association(
         self,
@@ -880,54 +914,81 @@ class AsyncMemoryWorker:
         hint: str,
         recent: Sequence[NormalizedMessage],
     ) -> asyncio.Task[None] | None:
-        if not hint.strip() or profile.bot_id not in self._adaptive_providers:
+        hint = hint.strip()[: profile.memory.associative_hint_max_chars].rstrip()
+        model_key = profile.association_model_key
+        if not hint or not model_key or profile.bot_id not in self._adaptive_providers:
             return None
         messages = tuple(
             msg for msg in recent[-12:] if (msg.bot_id, msg.group_id) == (profile.bot_id, group_id)
         )
 
         async def associate(store: PgStore) -> None:
-            async with asyncio.timeout(profile.memory.associative_timeout_seconds):
-                names = current_speaker_names(messages)
-                nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
-                directory = clip_to_tokens(
-                    "\n".join(
-                        node.title
-                        for node in nodes
-                        if node.node_type == "topic" and node.status != "superseded"
-                    ),
-                    300,
-                )
-                result = await self._worker_json(
-                    profile,
-                    f"{group_id}:l4c",
-                    '根据联想线索、对话和记忆目录生成最多三个相关检索词。仅输出 {"queries":["检索词"]}。',
-                    {
-                        "hint": hint.strip()[:200],
-                        "recent": _dialogue(messages),
-                        "topics": directory,
-                    },
-                    max_tokens=240,
-                )
-                queries = _strings(result.get("queries"), 3, 100) if result else []
-                if not queries:
-                    return
-                async with self._scratchpad_lock(profile.bot_id, group_id):
-                    hits = await self._adaptive_providers[profile.bot_id].recall_memory_tree(
-                        profile.bot_id,
-                        group_id,
-                        list(names),
-                        messages,
-                        query=" ".join(queries),
-                    )
-                    if hits:
-                        updated = await store.append_scratchpad(
-                            profile.bot_id,
-                            group_id,
-                            recall_items(profile.bot_id, group_id, hits[:3], associative=True),
-                            profile.memory,
+            event = PipelineEvent(
+                self._trace_store,
+                profile.bot_id,
+                group_id,
+                "l4c",
+                "L4-c 后台联想",
+                source_msg_id=messages[-1].last_msg_id if messages else "",
+            )
+            with event.run():
+                async with asyncio.timeout(profile.memory.associative_timeout_seconds):
+                    with event.step("memory_load", messages=len(messages)):
+                        names = current_speaker_names(messages)
+                        nodes, _ = await store.load_memory_tree(profile.bot_id, "group", group_id)
+                        directory = clip_to_tokens(
+                            "\n".join(
+                                node.title
+                                for node in nodes
+                                if node.node_type == "topic" and node.status != "superseded"
+                            ),
+                            300,
                         )
-                        self._put_scratchpad(profile.bot_id, group_id, updated)
+                    with event.step("memory_model") as inference:
+                        result = await self._worker_json(
+                            profile,
+                            f"{group_id}:l4c",
+                            '生成最多三个检索词。仅输出 {"queries":["检索词"]}。',
+                            {
+                                "hint": hint,
+                                "recent": _dialogue(messages),
+                                "topics": directory,
+                            },
+                            system_rules=profile.system_rules.l4c,
+                            model_key=model_key,
+                            max_tokens=240,
+                        )
+                        queries = _strings(result.get("queries"), 3, 100) if result else []
+                        if not queries:
+                            inference.status = "filtered"
+                            event.outcome = "BACKGROUND_SKIPPED"
+                            return
+                    async with self._scratchpad_lock(profile.bot_id, group_id):
+                        with event.step("memory_search") as search:
+                            hits = await self._adaptive_providers[
+                                profile.bot_id
+                            ].recall_memory_tree(
+                                profile.bot_id,
+                                group_id,
+                                list(names),
+                                messages,
+                                query=" ".join(queries),
+                            )
+                        search.detail["hits"] = len(hits)
+                        if not hits:
+                            search.status = "filtered"
+                            event.outcome = "BACKGROUND_SKIPPED"
+                        if hits:
+                            with event.step("memory_commit"):
+                                updated = await store.append_scratchpad(
+                                    profile.bot_id,
+                                    group_id,
+                                    recall_items(
+                                        profile.bot_id, group_id, hits[:3], associative=True
+                                    ),
+                                    profile.memory,
+                                )
+                                self._put_scratchpad(profile.bot_id, group_id, updated)
 
         return self._schedule_adaptive("l4c_association", profile, group_id, associate)
 
@@ -983,7 +1044,7 @@ class AsyncMemoryWorker:
         self._memory_configs[profile.bot_id] = profile.memory
         if (
             self._llm is None
-            or profile.worker_model_key is None
+            or not profile.attribution_model_key
             or profile.bot_id in self._attribution_tasks
         ):
             return
@@ -1010,25 +1071,34 @@ class AsyncMemoryWorker:
             and item.origin in {"m2_recalled", "l4c_assoc"}
             and item.source_node_id is not None
         }
-        if not node_ids or not reply_msg_id:
+        if not node_ids or not reply_msg_id or not profile.attribution_model_key:
             return None
 
         async def record(store: PgStore) -> None:
-            await store.save_memory_attributions(
-                [
-                    MemoryAttributionRecord(
-                        bot_id=profile.bot_id,
-                        group_id=group_id,
-                        source_node_id=node_id,
-                        reply_msg_id=reply_msg_id,
-                        reply_text=reply_text[:800],
-                    )
-                    for node_id in sorted(node_ids)
-                ]
+            event = PipelineEvent(
+                self._trace_store,
+                profile.bot_id,
+                group_id,
+                "l4b",
+                "L4-b 登记待评估的回复",
+                source_msg_id=reply_msg_id,
             )
+            with event.run(), event.step("memory_register", records=len(node_ids)):
+                await store.save_memory_attributions(
+                    [
+                        MemoryAttributionRecord(
+                            bot_id=profile.bot_id,
+                            group_id=group_id,
+                            source_node_id=node_id,
+                            reply_msg_id=reply_msg_id,
+                            reply_text=reply_text[:800],
+                        )
+                        for node_id in sorted(node_ids)
+                    ]
+                )
             self.start_adaptive_jobs(profile)
-            if (event := self._attribution_events.get(profile.bot_id)) is not None:
-                event.set()
+            if (wake := self._attribution_events.get(profile.bot_id)) is not None:
+                wake.set()
 
         return self._schedule_adaptive("l4b_register", profile, group_id, record)
 
@@ -1039,7 +1109,9 @@ class AsyncMemoryWorker:
                 "l4b_attribution", self.evaluate_attributions(profile), (profile.bot_id, 0)
             )
             try:
-                await asyncio.wait_for(event.wait(), timeout=5)
+                await asyncio.wait_for(
+                    event.wait(), timeout=profile.memory.attribution_poll_seconds
+                )
             except TimeoutError:
                 continue
 
@@ -1047,7 +1119,8 @@ class AsyncMemoryWorker:
         self, profile: BotProfile, *, at: datetime | None = None
     ) -> None:
         store = self._adaptive_store
-        if store is None or not self._adaptive_allowed(profile):
+        model_key = profile.attribution_model_key
+        if store is None or not model_key or not self._adaptive_allowed(profile):
             return
         pending = await store.load_ready_attributions(
             profile.bot_id, at or datetime.now(UTC), profile.allowed_groups
@@ -1058,57 +1131,74 @@ class AsyncMemoryWorker:
         for item in pending:
             grouped.setdefault(item.group_id, []).append(item)
         for group_id, records in grouped.items():
-            evidence: dict[str, list[dict[str, Any]]] = {}
-            cases = []
-            for record in records:
-                if record.reply_msg_id not in evidence:
-                    evidence[record.reply_msg_id] = _dialogue(
-                        await store.load_attribution_replies(record)
-                    )
-                cases.append(
-                    {
-                        "id": record.id,
-                        "memory": await store.load_attribution_source(record),
-                        "reply": record.reply_text,
-                        "reactions": evidence[record.reply_msg_id],
-                    }
-                )
-            decision = await self._worker_json(
-                profile,
-                f"{group_id}:l4b",
-                "按真实回复和后续对话判断每条记忆是否确实有帮助、未被用到或被事实纠正。只输出 "
-                '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。'
-                "没有后续消息时根据回复评估。没有明确反证时不要判 contradicted。",
-                cases,
-                max_tokens=900,
+            event = PipelineEvent(
+                self._trace_store,
+                profile.bot_id,
+                group_id,
+                "l4b",
+                "L4-b 延迟效用评估",
+                source_msg_id=records[0].reply_msg_id if len(records) == 1 else "",
             )
-            if not decision:
-                continue
-            by_id = {item.id: item for item in records}
-            for row in _rows(decision.get("verdicts"), len(records)):
-                attribution_id = _integer(row.get("id"))
-                attributed = by_id.get(attribution_id)
-                raw_verdict = row.get("verdict")
-                if not isinstance(raw_verdict, str):
-                    continue
-                try:
-                    verdict = MemoryAttributionVerdict(raw_verdict)
-                except ValueError:
-                    continue
-                if (
-                    attribution_id is None
-                    or attributed is None
-                    or verdict == MemoryAttributionVerdict.PENDING
-                ):
-                    continue
-                saved = await store.decide_memory_attribution(
-                    profile.bot_id,
-                    attribution_id,
-                    verdict,
-                    str(row.get("reason", ""))[:240],
-                )
-                if saved and verdict == MemoryAttributionVerdict.CONTRADICTED:
-                    self._cache.forget_memory_source(profile.bot_id, attributed.source_node_id)
+            with event.run():
+                with event.step("memory_load", records=len(records)):
+                    evidence: dict[str, list[dict[str, Any]]] = {}
+                    cases = []
+                    for record in records:
+                        if record.reply_msg_id not in evidence:
+                            evidence[record.reply_msg_id] = _dialogue(
+                                await store.load_attribution_replies(record)
+                            )
+                        cases.append(
+                            {
+                                "id": record.id,
+                                "memory": await store.load_attribution_source(record),
+                                "reply": record.reply_text,
+                                "reactions": evidence[record.reply_msg_id],
+                            }
+                        )
+                with event.step("memory_model") as inference:
+                    decision = await self._worker_json(
+                        profile,
+                        f"{group_id}:l4b",
+                        "评估每条记忆在这次回复中的作用。只输出 "
+                        '{"verdicts":[{"id":1,"verdict":"used_positive|ignored|contradicted","reason":"依据"}]}。',
+                        cases,
+                        system_rules=profile.system_rules.l4b,
+                        model_key=model_key,
+                        max_tokens=900,
+                    )
+                    if not decision:
+                        inference.status = "filtered"
+                        event.outcome = "BACKGROUND_SKIPPED"
+                        continue
+                with event.step("memory_commit"):
+                    by_id = {item.id: item for item in records}
+                    for row in _rows(decision.get("verdicts"), len(records)):
+                        attribution_id = _integer(row.get("id"))
+                        attributed = by_id.get(attribution_id)
+                        raw_verdict = row.get("verdict")
+                        if not isinstance(raw_verdict, str):
+                            continue
+                        try:
+                            verdict = MemoryAttributionVerdict(raw_verdict)
+                        except ValueError:
+                            continue
+                        if (
+                            attribution_id is None
+                            or attributed is None
+                            or verdict == MemoryAttributionVerdict.PENDING
+                        ):
+                            continue
+                        saved = await store.decide_memory_attribution(
+                            profile.bot_id,
+                            attribution_id,
+                            verdict,
+                            str(row.get("reason", ""))[:240],
+                        )
+                        if saved and verdict == MemoryAttributionVerdict.CONTRADICTED:
+                            self._cache.forget_memory_source(
+                                profile.bot_id, attributed.source_node_id
+                            )
 
     async def _worker_json(
         self,
@@ -1117,14 +1207,21 @@ class AsyncMemoryWorker:
         instruction: str,
         data: object,
         *,
+        system_rules: str,
+        model_key: str | None,
         max_tokens: int,
     ) -> dict[str, Any] | None:
-        if self._llm is None or profile.worker_model_key is None:
+        if self._llm is None or not model_key:
             return None
         response = await self._llm.chat_completion(
-            profile.worker_model_key,
+            model_key,
             [
-                ChatMessage(role="system", content=instruction),
+                ChatMessage(
+                    role="system",
+                    content="\n\n".join(
+                        filter(None, (format_system_rules(system_rules), instruction))
+                    ),
+                ),
                 ChatMessage(
                     role="user", content=json.dumps(data, ensure_ascii=False, allow_nan=False)
                 ),
@@ -1144,7 +1241,12 @@ class AsyncMemoryWorker:
     ) -> DreamingAuditRecord | None:
         store = self._adaptive_store
         mode = profile.memory.dreaming_mode
-        if mode == "off" or store is None or not self._adaptive_allowed(profile):
+        if (
+            mode == "off"
+            or store is None
+            or not profile.dreaming_model_key
+            or not self._adaptive_allowed(profile)
+        ):
             return None
         timezone = ZoneInfo(profile.schedule.timezone)
         now = at or datetime.now(UTC)
@@ -1154,60 +1256,75 @@ class AsyncMemoryWorker:
             logged = await store.load_dreaming_logs(profile.bot_id, local_date=day, limit=5)
             if any(row.mode == mode for row in logged):
                 return None
-            groups = set(
-                await store.list_live_memory_groups(profile.bot_id, profile.allowed_groups)
+            event = PipelineEvent(
+                self._trace_store,
+                profile.bot_id,
+                0,
+                "l4d",
+                f"L4-d {profile.memory.dreaming_hour_local:02d}:00 做梦整理",
             )
-            groups.update(contexts or {})
-            promotions: list[MemoryPromotion] = []
-            changes: list[dict[str, Any]] = []
-            for group_id in sorted(groups):
-                if profile.allowed_groups and group_id not in profile.allowed_groups:
-                    continue
-                watermark = await store.load_extraction_watermark(profile.bot_id, group_id)
-                if watermark is None or watermark.updated_at.astimezone(timezone).date() < day:
-                    persisted = await store.load_unextracted_messages(
-                        profile.bot_id,
-                        group_id,
-                        profile.compaction.epoch_trigger_messages,
+            with event.run():
+                with event.step("dreaming_scan", mode=mode):
+                    groups = set(
+                        await store.list_live_memory_groups(profile.bot_id, profile.allowed_groups)
                     )
-                    tail = (contexts or {}).get(group_id) or persisted
-                    if tail and (now - tail[-1].latest_at).total_seconds() >= 90:
-                        await self.extract_epoch(profile, group_id, tail)
-                scratchpad = await store.load_scratchpad(profile.bot_id, group_id)
-                eligible = [
-                    item
-                    for item in scratchpad
-                    if item.id is not None
-                    and item.consolidated_at is None
-                    and (item.corrected or item.origin in {"l4a_fact", "l2_note"})
-                ]
-                recalled = sum(
-                    item.origin == "m2_recalled" and not item.corrected for item in scratchpad
-                )
-                if recalled:
-                    changes.append(
-                        {"action": "skip_recalled", "group_id": group_id, "count": recalled}
+                    groups.update(contexts or {})
+                    promotions: list[MemoryPromotion] = []
+                    changes: list[dict[str, Any]] = []
+                with event.step("dreaming_plan", groups=len(groups)):
+                    for group_id in sorted(groups):
+                        if profile.allowed_groups and group_id not in profile.allowed_groups:
+                            continue
+                        watermark = await store.load_extraction_watermark(profile.bot_id, group_id)
+                        if (
+                            watermark is None
+                            or watermark.updated_at.astimezone(timezone).date() < day
+                        ):
+                            persisted = await store.load_unextracted_messages(
+                                profile.bot_id,
+                                group_id,
+                                profile.compaction.epoch_trigger_messages,
+                            )
+                            tail = (contexts or {}).get(group_id) or persisted
+                            if tail and (now - tail[-1].latest_at).total_seconds() >= 90:
+                                await self.extract_epoch(profile, group_id, tail)
+                        scratchpad = await store.load_scratchpad(profile.bot_id, group_id)
+                        eligible = [
+                            item
+                            for item in scratchpad
+                            if item.id is not None
+                            and item.consolidated_at is None
+                            and (item.corrected or item.origin in {"l4a_fact", "l2_note"})
+                        ]
+                        recalled = sum(
+                            item.origin == "m2_recalled" and not item.corrected
+                            for item in scratchpad
+                        )
+                        if recalled:
+                            changes.append(
+                                {"action": "skip_recalled", "group_id": group_id, "count": recalled}
+                            )
+                        if eligible:
+                            promotions.extend(
+                                await self._plan_promotions(store, profile, group_id, eligible, now)
+                            )
+                with event.step("dreaming_commit", proposals=len(promotions), mode=mode):
+                    record = await store.apply_dreaming(
+                        DreamingAuditRecord(
+                            bot_id=profile.bot_id,
+                            local_date=day,
+                            mode=mode,
+                            created_at=now,
+                            changes=changes,
+                        ),
+                        promotions,
                     )
-                if eligible:
-                    promotions.extend(
-                        await self._plan_promotions(store, profile, group_id, eligible, now)
-                    )
-            record = await store.apply_dreaming(
-                DreamingAuditRecord(
-                    bot_id=profile.bot_id,
-                    local_date=day,
-                    mode=mode,
-                    created_at=now,
-                    changes=changes,
-                ),
-                promotions,
-            )
-            if record is not None and mode == "active":
-                for change in record.changes:
-                    if (node_id := _integer(change.get("superseded_node_id"))) is not None:
-                        self._cache.forget_memory_source(profile.bot_id, node_id)
-                await store.prune_expired_scratchpad(profile.bot_id)
-            return record
+                    if record is not None and mode == "active":
+                        for change in record.changes:
+                            if (node_id := _integer(change.get("superseded_node_id"))) is not None:
+                                self._cache.forget_memory_source(profile.bot_id, node_id)
+                        await store.prune_expired_scratchpad(profile.bot_id)
+                    return record
 
     async def _plan_promotions(
         self,
@@ -1231,13 +1348,15 @@ class AsyncMemoryWorker:
         result = await self._worker_json(
             profile,
             f"{group_id}:l4d",
-            "把有证据的短期事实按主题合并到长期记忆，忽略已过期约定和重复回忆。"
+            "将选出的短期事实写入长期记忆。"
             "群内事件、群名、群名片、其他人的资料、联系方式和敏感信息必须留在群树。"
             "只有本人以第一人称明确表达的稳定低敏兴趣喜好可以建议 user，附原文中的偏好短词。"
             '仅输出 {"promotions":[{"item_id":12,"scope_type":"group","owner_user_qq":null,'
             '"privacy":"group","preference":"","topic":"主题","summary_text":"语义合并后的事实",'
-            '"cue_terms":["关键词"],"related_node_id":null}]}。同一事实才可选择已有节点 ID。',
+            '"cue_terms":["关键词"],"related_node_id":null}]}。',
             {"facts": [item.model_dump(mode="json") for item in eligible], "group_tree": directory},
+            system_rules=profile.system_rules.l4d,
+            model_key=profile.dreaming_model_key,
             max_tokens=1600,
         )
         if result is None:

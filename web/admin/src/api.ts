@@ -9,6 +9,7 @@ import type {
   MemoryUser,
   ConfigYaml,
   ContextOperationResult,
+  HistoryPage,
   LogEntry,
   PipelineTrace,
   RequestContext,
@@ -77,7 +78,7 @@ export class YamlEditError extends Error {
 }
 
 export interface ApiClient {
-  getStatus: (signal?: AbortSignal) => Promise<StatusPayload>;
+  getStatus: (signal?: AbortSignal, live?: boolean) => Promise<StatusPayload>;
   getLogs: (params: URLSearchParams, signal?: AbortSignal) => Promise<LogEntry[]>;
   streamLogs: (
     params: URLSearchParams,
@@ -94,6 +95,9 @@ export interface ApiClient {
   getConfigYaml: (signal?: AbortSignal) => Promise<ConfigYaml>;
   saveConfigYaml: (source: string, revision: string) => Promise<{ revision: string }>;
   getBotConfig: (botId: string, signal?: AbortSignal) => Promise<ActiveBotConfig>;
+  getHistoryGroups: (botId: string, signal?: AbortSignal) => Promise<{ group_ids: string[] }>;
+  getGroupHistory: (botId: string, groupId: string, before: string | null,
+    signal?: AbortSignal) => Promise<HistoryPage>;
   previewContext: (
     botId: string,
     payload: { group_id_text: string },
@@ -121,6 +125,7 @@ export function createApiClient(
     path: string,
     init: RequestInit = {},
     acceptedErrors: readonly number[] = [],
+    notifyOnline = true,
   ): Promise<Response> {
     const headers: Record<string, string> = {};
     const token = getToken();
@@ -143,12 +148,12 @@ export function createApiClient(
       const text = await response.text();
       throw new Error(text || `请求失败（HTTP ${response.status}）`);
     }
-    if (token === getToken()) onAuthChange("online");
+    if (notifyOnline && token === getToken()) onAuthChange("online");
     return response;
   }
 
-  async function getJson<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await request(path, init);
+  async function getJson<T>(path: string, init?: RequestInit, notifyOnline = true): Promise<T> {
+    const res = await request(path, init, [], notifyOnline);
     return (await res.json()) as T;
   }
 
@@ -187,7 +192,14 @@ export function createApiClient(
   }
 
   return {
-    getStatus: (signal) => getJson<StatusPayload>("/api/status", { signal }),
+    getStatus: (signal, live = false) =>
+      getJson<StatusPayload>(live ? "/api/status?workspace=0" : "/api/status", { signal }, !live),
+    getHistoryGroups: (botId, signal) =>
+      getJson<{ group_ids: string[] }>(`/api/bots/${encodeURIComponent(botId)}/history/groups`, { signal }),
+    getGroupHistory: (botId, groupId, before, signal) => getJson<HistoryPage>(
+      `/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(groupId)}/history` +
+      (before ? `?before=${encodeURIComponent(before)}` : ""), { signal }
+    ),
     getLogs: (params, signal) =>
       getJson<LogEntry[]>(`/api/logs?${params.toString()}`, { signal }),
     streamLogs: (params, signal, onEvent) =>

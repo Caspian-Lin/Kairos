@@ -5,7 +5,7 @@ import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 
@@ -38,15 +38,16 @@ from kairos.models import (
 _INSERT_MESSAGE = """
     INSERT INTO group_messages (
         bot_id, group_id, msg_id, sender_qq, sender_alias, content,
-        reply_to_msg_id, is_bot, created_at
+        reply_to_msg_id, is_bot, created_at, event_kind
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     ON CONFLICT (bot_id, group_id, msg_id) DO NOTHING
+    RETURNING id
 """
 
 _SELECT_RECENT_MESSAGES = """
     SELECT bot_id, group_id, msg_id, sender_qq, sender_alias, content,
-           reply_to_msg_id, is_bot, created_at
+           reply_to_msg_id, is_bot, created_at, event_kind
     FROM group_messages
     WHERE bot_id = $1 AND group_id = $2
     ORDER BY created_at DESC, id DESC
@@ -59,7 +60,7 @@ _SELECT_RECENT_MESSAGES_AFTER_RESET = """
         WHERE bot_id = $1 AND group_id = $2 AND msg_id = $4
     )
     SELECT bot_id, group_id, msg_id, sender_qq, sender_alias, content,
-           reply_to_msg_id, is_bot, created_at
+           reply_to_msg_id, is_bot, created_at, event_kind
     FROM group_messages
     WHERE bot_id = $1 AND group_id = $2
       AND ($5::timestamptz IS NULL OR COALESCE(id > (SELECT id FROM anchor), created_at > $5))
@@ -83,6 +84,7 @@ _INSERT_AUDIT_LOG = """
         stale_action, latency_ms, human_label, created_at, action_type, target_msg_id, emoji_id
     )
     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+    RETURNING id
 """
 
 _INSERT_SUMMARY = """
@@ -380,8 +382,8 @@ class PgStore:
             raise RuntimeError("PgStore has no open connection pool.")
         return pool
 
-    async def save_message(self, msg: NormalizedMessage) -> None:
-        await self._connected_pool().execute(
+    async def save_message(self, msg: NormalizedMessage) -> int | Literal[False]:
+        row = await self._connected_pool().fetchrow(
             _INSERT_MESSAGE,
             msg.bot_id,
             msg.group_id,
@@ -392,7 +394,9 @@ class PgStore:
             msg.reply_to_msg_id,
             msg.is_bot,
             msg.created_at,
+            msg.event_kind,
         )
+        return int(row["id"]) if row is not None else False
 
     async def load_recent_messages(
         self, bot_id: str, group_id: int, limit: int = 40
@@ -400,6 +404,39 @@ class PgStore:
         """Restore individual arrivals in chronological order for session warmup."""
         rows = await self._connected_pool().fetch(_SELECT_RECENT_MESSAGES, bot_id, group_id, limit)
         return _restored_messages(rows)
+
+    async def list_history_groups(
+        self, bot_id: str, allowed_groups: Sequence[int], limit: int | None = None
+    ) -> list[int]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT DISTINCT group_id FROM group_messages
+            WHERE bot_id = $1 AND ($2::bigint[] IS NULL OR group_id = ANY($2))
+            ORDER BY group_id LIMIT $3
+            """,
+            bot_id,
+            list(allowed_groups) if allowed_groups else None,
+            limit,
+        )
+        return [row["group_id"] for row in rows]
+
+    async def load_group_history(
+        self, bot_id: str, group_id: int, *, before: int | None, limit: int
+    ) -> list[tuple[int, NormalizedMessage]]:
+        rows = await self._connected_pool().fetch(
+            """
+            SELECT id, bot_id, group_id, msg_id, sender_qq, sender_alias, content,
+                   reply_to_msg_id, is_bot, created_at, event_kind
+            FROM group_messages
+            WHERE bot_id = $1 AND group_id = $2 AND ($3::bigint IS NULL OR id < $3)
+            ORDER BY id DESC LIMIT $4
+            """,
+            bot_id,
+            group_id,
+            before,
+            limit,
+        )
+        return [(row["id"], _normalized_message(row)) for row in rows]
 
     async def resolve_reset_watermark(self, watermark: ContextSummary) -> ContextSummary:
         """Anchor on the last saved receipt after the caller has paused this group's writes."""
@@ -442,8 +479,8 @@ class PgStore:
         )
         return _restored_messages(rows)
 
-    async def save_audit_log(self, record: AuditRecord) -> None:
-        await self._connected_pool().execute(
+    async def save_audit_log(self, record: AuditRecord) -> int:
+        row_id = await self._connected_pool().fetchval(
             _INSERT_AUDIT_LOG,
             record.bot_id,
             record.group_id,
@@ -459,6 +496,7 @@ class PgStore:
             record.target_msg_id,
             record.emoji_id,
         )
+        return int(row_id)
 
     async def save_summary(self, summary: ContextSummary) -> None:
         await self._connected_pool().execute(
@@ -720,7 +758,7 @@ class PgStore:
                 text = clip_to_tokens(item.summary_text.strip(), config.memory_snapshot_max_tokens)
                 expiry = item.expires_at
                 if item.origin == "l2_note":
-                    text = text[:40]
+                    text = text[: config.note_max_chars]
                     maximum = item.created_at + timedelta(hours=config.m1_note_ttl_hours)
                     expiry = min(expiry, maximum) if expiry is not None else maximum
                 elif item.origin == "l4c_assoc":
@@ -1306,25 +1344,27 @@ class PgStore:
 
 
 def _restored_messages(rows: Sequence[asyncpg.Record]) -> list[NormalizedMessage]:
-    return [
-        NormalizedMessage(
-            bot_id=row["bot_id"],
-            group_id=row["group_id"],
-            msg_id=row["msg_id"],
-            last_msg_id=row["msg_id"],
-            sender_qq=row["sender_qq"],
-            sender_alias=row["sender_alias"],
-            content=row["content"],
-            reply_to_msg_id=row["reply_to_msg_id"],
-            is_bot=row["is_bot"],
-            is_at_bot=False,
-            is_reply_to_bot=False,
-            is_peer_bot=False,
-            created_at=row["created_at"],
-            latest_at=row["created_at"],
-        )
-        for row in reversed(rows)
-    ]
+    return [_normalized_message(row) for row in reversed(rows)]
+
+
+def _normalized_message(row: asyncpg.Record) -> NormalizedMessage:
+    return NormalizedMessage(
+        bot_id=row["bot_id"],
+        group_id=row["group_id"],
+        msg_id=row["msg_id"],
+        last_msg_id=row["msg_id"],
+        sender_qq=row["sender_qq"],
+        sender_alias=row["sender_alias"],
+        content=row["content"],
+        reply_to_msg_id=row["reply_to_msg_id"],
+        is_bot=row["is_bot"],
+        is_at_bot=False,
+        is_reply_to_bot=False,
+        is_peer_bot=False,
+        created_at=row["created_at"],
+        latest_at=row["created_at"],
+        event_kind=row["event_kind"],
+    )
 
 
 def _json_row(row: asyncpg.Record, field: str) -> dict[str, Any]:

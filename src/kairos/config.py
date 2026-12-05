@@ -79,6 +79,7 @@ class LLMModelConfig(_ConfigModel):
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
     thinking_level: LLMThinkingLevel | None = None
+    stream: bool | None = None
 
     @property
     def request_format(self) -> LLMAPIFormat:
@@ -156,29 +157,23 @@ class AdminUIConfig(_ConfigModel):
         return self
 
 
-class DebounceConfig(_ConfigModel):
-    normal_seconds: float = Field(default=1.8, ge=0)
-    max_wait_seconds: float = Field(default=4.5, ge=0)
-    mention_seconds: float = Field(default=0.5, ge=0)
-
-
 class CoalesceConfig(_ConfigModel):
-    calm_rate_max: int = Field(default=8, gt=0)
-    active_rate_max: int = Field(default=25, gt=0)
-    calm_quiet_seconds: float = Field(default=2.0, ge=0)
-    calm_max_seconds: float = Field(default=5.0, gt=0)
-    calm_max_batch: int = Field(default=4, gt=0)
-    active_quiet_seconds: float = Field(default=4.0, ge=0)
-    active_max_seconds: float = Field(default=12.0, gt=0)
-    active_max_batch: int = Field(default=8, gt=0)
-    burst_quiet_seconds: float = Field(default=8.0, ge=0)
-    burst_max_seconds: float = Field(default=25.0, gt=0)
-    burst_max_batch: int = Field(default=15, gt=0)
-    fast_quiet_seconds: float = Field(default=0.5, ge=0)
-    fast_max_seconds: float = Field(default=1.5, gt=0)
-    hysteresis_down_seconds: float = Field(default=60.0, ge=0)
-    rpm_soft_ratio: float = Field(default=0.70, gt=0, lt=1)
-    rpm_hard_ratio: float = Field(default=0.90, gt=0, le=1)
+    calm_rate_max: int = Field(gt=0)
+    active_rate_max: int = Field(gt=0)
+    calm_quiet_seconds: float = Field(ge=0)
+    calm_max_seconds: float = Field(gt=0)
+    calm_max_batch: int = Field(gt=0)
+    active_quiet_seconds: float = Field(ge=0)
+    active_max_seconds: float = Field(gt=0)
+    active_max_batch: int = Field(gt=0)
+    burst_quiet_seconds: float = Field(ge=0)
+    burst_max_seconds: float = Field(gt=0)
+    burst_max_batch: int = Field(gt=0)
+    fast_quiet_seconds: float = Field(ge=0)
+    fast_max_seconds: float = Field(gt=0)
+    hysteresis_down_seconds: float = Field(ge=0)
+    rpm_soft_ratio: float = Field(gt=0, lt=1)
+    rpm_hard_ratio: float = Field(gt=0, le=1)
 
     @model_validator(mode="after")
     def validate_tiers(self) -> Self:
@@ -200,21 +195,19 @@ class CoalesceConfig(_ConfigModel):
 
 
 class EmojiCatalogConfig(_ConfigModel):
-    qface_index_path: str = Field(default="data/emoji/qface_index_v2.json", min_length=1)
-    refresh_interval_hours: int = Field(default=6, gt=0)
-    inject_limit: int = Field(default=20, ge=15, le=25)
-    fail_cooldown_days: int = Field(default=7, gt=0)
-    debug_probe_enabled: bool = False
+    qface_index_path: str = Field(min_length=1)
+    refresh_interval_hours: int = Field(gt=0)
+    inject_limit: int = Field(gt=0)
+    fail_cooldown_days: int = Field(gt=0)
 
 
 class RateLimitConfig(_ConfigModel):
-    cooldown_seconds: float = Field(default=3.0, ge=0)
-    peer_bot_max_turns: int = Field(default=2, ge=0)
+    peer_bot_max_turns: int = Field(ge=0)
 
 
 class StaleCheckConfig(_ConfigModel):
-    direct_max_delta: int = Field(default=1, ge=0)
-    reply_max_delta: int = Field(default=5, ge=0)
+    direct_max_delta: int = Field(ge=0)
+    reply_max_delta: int = Field(ge=0)
 
     @model_validator(mode="after")
     def validate_delta_limits(self) -> Self:
@@ -223,46 +216,35 @@ class StaleCheckConfig(_ConfigModel):
         return self
 
 
-_DEFAULT_GATE_DECISION_PROMPT = (
-    "话题无关且无需接话时保持沉默。\n"
-    "适合用表情表达简短反馈时，可以给出贴表情意图。\n"
-    "话题让我感兴趣，或对方明确回应了我之前的话且需要接话时，发出回复。"
-)
-
-
 class GateConfig(_ConfigModel):
+    """Runtime settings for the gate call and reaction history."""
+
     enabled: bool = False
-    persona_card: str = Field(default="", max_length=200)
-    decision_prompt: str = Field(
-        default=_DEFAULT_GATE_DECISION_PROMPT, min_length=1, max_length=4000
-    )
-    recent_messages_limit: int = Field(default=12, gt=0)
-    timeout_seconds: float = Field(default=6.0, gt=0)
+    decision_prompt: str = ""
+    recent_messages_limit: int = Field(gt=0)
+    timeout_seconds: float = Field(gt=0)
+    first_text_timeout_seconds: float = Field(gt=0)
+    response_headers_retries: int = Field(ge=0)
     fail_open: bool = False
-    temperature: float = Field(default=0.3, ge=0, le=2)
-    pass_reason_to_main: bool = True
-    memory_snapshot_enabled: bool = True
+    pass_reason_to_main: bool = False
 
 
 class CompactionConfig(_ConfigModel):
     enabled: bool = False
-    input_token_budget: int = Field(default=65536, ge=512)
-    trigger_tokens: int = Field(default=65536, ge=512)
-    target_summary_tokens: int = Field(default=16384, ge=128)
-    max_retries: int = Field(default=3, ge=1, le=5)
-    trigger_ratio: float = Field(default=0.75, gt=0, le=1.0)
-    keep_recent_messages: int = Field(default=16, gt=0)
-    summary_max_tokens: int = Field(default=300, gt=0)
-    max_persisted_summaries: int = Field(default=3, gt=0)
-    epoch_soft_messages: int = Field(default=30, gt=0)
-    epoch_trigger_messages: int = Field(default=65, gt=0)
+    input_token_budget: int = Field(gt=0)
+    trigger_tokens: int = Field(gt=0)
+    target_summary_tokens: int = Field(gt=0)
+    max_retries: int = Field(gt=0)
+    keep_recent_messages: int = Field(gt=0)
+    max_persisted_summaries: int = Field(gt=0)
+    epoch_soft_messages: int = Field(gt=0)
+    epoch_trigger_messages: int = Field(gt=0)
 
     @model_validator(mode="after")
     def validate_compaction_target(self) -> Self:
-        if {
-            "target_summary_tokens",
-            "trigger_tokens",
-        } <= self.model_fields_set and self.target_summary_tokens >= self.trigger_tokens:
+        if self.trigger_tokens > self.input_token_budget:
+            raise ValueError("trigger_tokens must be less than or equal to input_token_budget")
+        if self.target_summary_tokens >= self.trigger_tokens:
             raise ValueError("target_summary_tokens must be less than trigger_tokens")
         if self.epoch_soft_messages >= self.epoch_trigger_messages:
             raise ValueError("epoch_soft_messages must be less than epoch_trigger_messages")
@@ -275,21 +257,25 @@ type NonNegativeMinutes = Annotated[int, Field(ge=0)]
 
 class MemoryConfig(_ConfigModel):
     enabled: bool = False
-    warm_trigger_messages: int = Field(default=6, gt=0)
-    max_notes_recalled: int = Field(default=5, ge=0)
-    max_impressions_recalled: int = Field(default=10, ge=0)
-    note_extract_interval_messages: int = Field(default=12, gt=0)
-    m1_max_items: int = Field(default=12, ge=1, le=12)
-    m1_max_notes: int = Field(default=3, ge=0, le=3)
-    m1_note_ttl_hours: float = Field(default=4.0, gt=0)
-    memory_snapshot_max_tokens: int = Field(default=600, ge=1, le=600)
-    normal_budget: float = Field(default=10.0, gt=0)
-    deep_budget: float = Field(default=30.0, gt=0)
+    warm_trigger_messages: int = Field(gt=0)
+    max_notes_recalled: int = Field(ge=0)
+    max_impressions_recalled: int = Field(ge=0)
+    note_extract_interval_messages: int = Field(gt=0)
+    m1_max_items: int = Field(gt=0)
+    m1_max_notes: int = Field(ge=0)
+    note_max_chars: int = Field(gt=0)
+    snapshot_enabled: bool = False
+    m1_note_ttl_hours: float = Field(gt=0)
+    memory_snapshot_max_tokens: int = Field(gt=0)
+    normal_budget: float = Field(gt=0)
+    deep_budget: float = Field(gt=0)
     associative_auto_enabled: bool = False
-    associative_cooldown_seconds: float = Field(default=60.0, gt=0)
-    associative_timeout_seconds: float = Field(default=6.0, gt=0, le=6)
-    dreaming_mode: Literal["off", "dry_run", "active"] = "dry_run"
-    dreaming_hour_local: ClockHour = 4
+    associative_cooldown_seconds: float = Field(gt=0)
+    attribution_poll_seconds: float = Field(gt=0)
+    associative_hint_max_chars: int = Field(gt=0)
+    associative_timeout_seconds: float = Field(gt=0)
+    dreaming_mode: Literal["off", "dry_run", "active"] = "off"
+    dreaming_hour_local: ClockHour
 
     @model_validator(mode="after")
     def validate_memory_limits(self) -> Self:
@@ -300,12 +286,21 @@ class MemoryConfig(_ConfigModel):
         return self
 
 
+class OnlineGreetingsConfig(_ConfigModel):
+    """Optional status messages by local time. Empty means no message for the period."""
+
+    morning: str = ""
+    midday: str = ""
+    evening: str = ""
+
+
 class ScheduleConfig(_ConfigModel):
     enabled: bool = False
-    timezone: str = "Asia/Shanghai"
-    sleep_hours: tuple[ClockHour, ClockHour] = (1, 8)
-    browsing_interval_minutes: int = Field(default=45, gt=0)
-    wake_on_direct_address: bool = True
+    timezone: str
+    sleep_hours: tuple[ClockHour, ClockHour]
+    browsing_interval_minutes: int = Field(gt=0)
+    wake_on_direct_address: bool = False
+    online_greetings: OnlineGreetingsConfig = Field(default_factory=OnlineGreetingsConfig)
 
     @field_validator("timezone")
     @classmethod
@@ -319,10 +314,10 @@ class ScheduleConfig(_ConfigModel):
 
 class WorkspaceConfig(_ConfigModel):
     enabled: bool = False
-    root_dir: str = Field(default="data/bots", min_length=1)
-    max_file_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
-    max_total_bytes: int = Field(default=128 * 1024 * 1024, gt=0)
-    max_files: int = Field(default=500, gt=0)
+    root_dir: str = Field(min_length=1)
+    max_file_bytes: int = Field(gt=0)
+    max_total_bytes: int = Field(gt=0)
+    max_files: int = Field(gt=0)
 
 
 def _validate_activity_url(value: str) -> str:
@@ -338,11 +333,11 @@ def _validate_activity_url(value: str) -> str:
 class ActivityConfig(_ConfigModel):
     enabled: bool = False
     rss_feeds: list[str] = Field(default_factory=list, repr=False)
-    max_daily_shares_per_group: int = Field(default=2, ge=0)
-    min_share_gap_hours: float = Field(default=4.0, ge=0)
-    quiet_window_minutes: tuple[NonNegativeMinutes, NonNegativeMinutes] = (15, 45)
-    min_interest_score: float = Field(default=8.5, ge=0, le=10)
-    default_ttl_hours: int = Field(default=8, gt=0)
+    max_daily_shares_per_group: int = Field(ge=0)
+    min_share_gap_hours: float = Field(ge=0)
+    quiet_window_minutes: tuple[NonNegativeMinutes, NonNegativeMinutes]
+    min_interest_score: float = Field(ge=0, le=10)
+    default_ttl_hours: int = Field(gt=0)
 
     @field_validator("rss_feeds")
     @classmethod
@@ -358,114 +353,274 @@ class ActivityConfig(_ConfigModel):
 
 class ImageGenConfig(_ConfigModel):
     enabled: bool = False
-    provider: str = Field(default="openai_compatible", min_length=1)
+    provider: Literal["", "openai_compatible"] = ""
     base_url: str | None = Field(default=None, repr=False)
     api_key: str = Field(default="", repr=False, exclude=True)
     model: str = ""
-    cooldown_minutes: int = Field(default=60, ge=0)
-    timeout_seconds: float = Field(default=30.0, gt=0)
+    cooldown_minutes: int = Field(ge=0)
+    timeout_seconds: float = Field(gt=0)
 
     @field_validator("base_url")
     @classmethod
     def validate_base_url(cls, value: str | None) -> str | None:
-        if value is not None:
+        if value:
             _validate_activity_url(value)
             if urlsplit(value).query or urlsplit(value).fragment:
                 raise ValueError("base_url must omit query and fragment")
         return value
 
+    @model_validator(mode="after")
+    def validate_enabled_model(self) -> Self:
+        if self.enabled and not (self.provider and self.base_url and self.model):
+            raise ValueError("enabled image_gen requires provider, base_url and model")
+        return self
 
-class BotBehaviorConfig(_ConfigModel):
-    nickname: str
-    trigger_names: list[str] = Field(default_factory=list)
-    persona_prompt: str
-    instruction_reminder: str = Field(default="", max_length=500)
+
+class SystemRemindersConfig(_ConfigModel):
+    """Runtime prompts projected from the owning stages."""
+
+    l1c: str = ""
+    l2: str = ""
+
+
+class StageSystemRules(_ConfigModel):
+    """Independent system rules for each stage that calls a model."""
+
+    l1b: str = ""
+    l1c: str = ""
+    l2: str = ""
+    l4a: str = ""
+    l4b: str = ""
+    l4c: str = ""
+    l4d: str = ""
+
+
+class BotProfile(_ConfigModel):
+    """Validated runtime settings. The file-facing schema is BotPresetConfig."""
+
+    bot_id: str = Field(min_length=1)
+    self_id: int
+    preset: BotPreset
+    profile_type: Literal["social_companion", "utility_assistant"]
+    prompt_style: Literal["companion", "strict"]
+    nickname: str = ""
+    system_rules: StageSystemRules = Field(default_factory=StageSystemRules)
+    persona_prompt: str = ""
+    system_reminders: SystemRemindersConfig = Field(default_factory=SystemRemindersConfig)
     enabled_tools: list[str] = Field(default_factory=list)
-    chat_model_key: str = "chat"
+    trigger_names: list[str] = Field(default_factory=list)
+    debug_groups: list[int] = Field(default_factory=list)
+    allowed_groups: list[int] = Field(default_factory=list)
+    llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
+    chat_model_key: str
     gate_model_key: str | None = None
     reaction_model_key: str | None = None
     worker_model_key: str | None = None
+    attribution_model_key: str | None = None
+    association_model_key: str | None = None
+    dreaming_model_key: str | None = None
+    activity_model_key: str | None = None
     trigger_mode: Literal["mention_only", "all_with_veto"] | None = Field(default=None, repr=False)
-    debug_groups: list[int] = Field(default_factory=list)
-    debounce: DebounceConfig = Field(default_factory=DebounceConfig)
-    coalesce: CoalesceConfig = Field(default_factory=CoalesceConfig)
-    emoji_catalog: EmojiCatalogConfig = Field(default_factory=EmojiCatalogConfig)
-    rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
-    stale_check: StaleCheckConfig = Field(default_factory=StaleCheckConfig)
-    poke_reply: str = Field(default="QAQ", max_length=80)
-    ring_buffer_size: int = Field(default=40, gt=0)
-    gate: GateConfig = Field(default_factory=GateConfig)
-    compaction: CompactionConfig = Field(default_factory=CompactionConfig)
-    memory: MemoryConfig = Field(default_factory=MemoryConfig)
-    schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
-    workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
-    activity: ActivityConfig = Field(default_factory=ActivityConfig)
-    image_gen: ImageGenConfig = Field(default_factory=ImageGenConfig)
+    poke_reply: str = ""
+    ring_buffer_size: int = Field(gt=0)
+    reaction_timeout_seconds: float = Field(gt=0)
+    reply_max_bubbles: int = Field(gt=0)
+    reply_similarity_threshold: float = Field(ge=0, le=1)
+    empty_reply_fallback: str = ""
+    coalesce: CoalesceConfig
+    emoji_catalog: EmojiCatalogConfig
+    rate_limit: RateLimitConfig
+    stale_check: StaleCheckConfig
+    gate: GateConfig
+    compaction: CompactionConfig
+    memory: MemoryConfig
+    schedule: ScheduleConfig
+    workspace: WorkspaceConfig
+    activity: ActivityConfig
+    image_gen: ImageGenConfig
 
-    @field_validator("trigger_names", mode="after")
+    def model_slots(self) -> dict[str, str | None]:
+        """Explicit model assignments by execution stage."""
+        return {
+            "l2": self.chat_model_key,
+            "l1b": self.gate_model_key,
+            "l1c": self.reaction_model_key,
+            "l4a": self.worker_model_key,
+            "l4b": self.attribution_model_key,
+            "l4c": self.association_model_key,
+            "l4d": self.dreaming_model_key,
+            "activity": self.activity_model_key,
+        }
+
+
+class L1aConfig(_ConfigModel):
+    """Deterministic admission. Trigger names match case-insensitively."""
+
+    trigger_names: list[str] = Field(default_factory=list)
+    ambient_without_gate: bool = False
+    peer_bot_max_turns: int = Field(ge=0)
+    poke_reply: str = ""
+
+    @field_validator("trigger_names")
     @classmethod
     def clean_trigger_names(cls, values: list[str]) -> list[str]:
-        seen: set[str] = set()
-        cleaned: list[str] = []
+        unique: dict[str, str] = {}
         for raw in values:
-            item = raw.strip()
-            folded = item.casefold()
-            if item and folded not in seen:
-                seen.add(folded)
-                cleaned.append(item)
-        return cleaned
-
-    @field_validator(
-        "debounce",
-        "coalesce",
-        "emoji_catalog",
-        "rate_limit",
-        "stale_check",
-        "gate",
-        "compaction",
-        "memory",
-        "schedule",
-        "workspace",
-        "activity",
-        "image_gen",
-        mode="before",
-    )
-    @classmethod
-    def default_empty_block(cls, value: Any) -> Any:
-        return {} if value is None else value
+            if name := raw.strip():
+                unique.setdefault(name.casefold(), name)
+        return list(unique.values())
 
 
-class BotProfile(BotBehaviorConfig):
-    bot_id: str = Field(min_length=1)
-    self_id: int
-    preset: BotPreset = "anya"
-    profile_type: Literal["social_companion", "utility_assistant"] = "social_companion"
-    prompt_style: Literal["companion", "strict"] = "companion"
-    llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
-    allowed_groups: list[int] = Field(default_factory=list)
+class L1bConfig(_ConfigModel):
+    """Model gate. Timeouts are seconds. Retries apply only before response headers."""
+
+    enabled: bool = False
+    model: str = ""
+    system_rules: str = ""
+    reminder: str = ""
+    timeout_seconds: float = Field(gt=0)
+    first_text_timeout_seconds: float = Field(gt=0)
+    response_headers_retries: int = Field(ge=0)
+    fail_open: bool = False
+    pass_reason_to_main: bool = False
+
+    @model_validator(mode="after")
+    def validate_model_slot(self) -> Self:
+        if self.enabled and not self.model:
+            raise ValueError("enabled L1-b requires an explicit model slot")
+        return self
 
 
-class AnyaPreset(BotBehaviorConfig):
-    nickname: str = "Anya"
-    trigger_names: list[str] = Field(default_factory=lambda: ["Anya", "安雅"])
-    persona_prompt: str = (
-        "你是 Anya（安雅），一个慢热随性的数字插画师。像普通群友一样接话，回复简短自然，说完就停。"
-    )
+class L1cConfig(_ConfigModel):
+    """Reaction mapping. An empty model assignment skips the model call."""
+
+    model: str = ""
+    system_rules: str = ""
+    reminder: str = ""
+    timeout_seconds: float = Field(gt=0)
+    recent_messages_limit: int = Field(gt=0)
+    catalog: EmojiCatalogConfig
 
 
-class StrictPreset(BotBehaviorConfig):
-    nickname: str = "验收测试员"
-    trigger_names: list[str] = Field(default_factory=lambda: ["Anya", "安雅"])
-    persona_prompt: str = "仔细执行用户的测试请求，明确指出缺少的输入。"
-    instruction_reminder: str = "严格遵循用户指定的输出格式和约束，核对后再回复。"
+class L2Config(_ConfigModel):
+    """Main model, tools and output handling. Similarity is between zero and one."""
+
+    model: str = Field(min_length=1)
+    system_rules: str = ""
+    reminder: str = ""
+    enabled_tools: list[str] = Field(default_factory=list)
+    debug_groups: list[int] = Field(default_factory=list)
+    max_reply_bubbles: int = Field(gt=0)
+    repeat_similarity_threshold: float = Field(ge=0, le=1)
+    empty_reply_fallback: str = ""
+
+
+class L4aConfig(CompactionConfig):
+    """Epoch compaction and extraction. An empty model disables model extraction."""
+
+    model: str = ""
+    system_rules: str = ""
+    note_extract_interval_messages: int = Field(gt=0)
+
+
+class L4bConfig(_ConfigModel):
+    """Post-reply attribution. Poll interval in seconds."""
+
+    model: str = ""
+    system_rules: str = ""
+    poll_seconds: float = Field(gt=0)
+
+
+class L4cConfig(_ConfigModel):
+    """Background association. Intervals are seconds and hint length is in characters."""
+
+    model: str = ""
+    system_rules: str = ""
+    auto_enabled: bool = False
+    cooldown_seconds: float = Field(gt=0)
+    timeout_seconds: float = Field(gt=0)
+    hint_max_chars: int = Field(gt=0)
+
+
+class L4dConfig(_ConfigModel):
+    """Dreaming applies writes in active mode and previews them in dry_run."""
+
+    model: str = ""
+    system_rules: str = ""
+    mode: Literal["off", "dry_run", "active"] = "off"
+    hour_local: ClockHour
+
+
+class M0Config(_ConfigModel):
+    """Configured size of the live message buffer."""
+
+    ring_buffer_size: int = Field(gt=0)
+
+
+class M1Config(_ConfigModel):
+    """Working memory capacities. A zero note count disables note storage."""
+
+    enabled: bool = False
+    max_items: int = Field(gt=0)
+    max_notes: int = Field(ge=0)
+    note_max_chars: int = Field(gt=0)
+    note_ttl_hours: float = Field(gt=0)
+    snapshot_max_tokens: int = Field(gt=0)
+    snapshot_enabled: bool = False
+
+
+class M2Config(_ConfigModel):
+    """Recall limits and traversal budgets. Zero recall counts omit that source."""
+
+    warm_trigger_messages: int = Field(gt=0)
+    max_notes_recalled: int = Field(ge=0)
+    max_impressions_recalled: int = Field(ge=0)
+    normal_budget: float = Field(gt=0)
+    deep_budget: float = Field(gt=0)
+
+
+class ActivityStageConfig(ActivityConfig):
+    model: str = ""
+
+
+class BotPresetConfig(_ConfigModel):
+    """Every effective preset uses the same stage layout."""
+
+    nickname: str = ""
+    persona_prompt: str = ""
+    l0: CoalesceConfig
+    l1a: L1aConfig
+    l1b: L1bConfig
+    l1c: L1cConfig
+    l2: L2Config
+    l3: StaleCheckConfig
+    l4a: L4aConfig
+    l4b: L4bConfig
+    l4c: L4cConfig
+    l4d: L4dConfig
+    m0: M0Config
+    m1: M1Config
+    m2: M2Config
+    schedule: ScheduleConfig
+    workspace: WorkspaceConfig
+    activity: ActivityStageConfig
+    image_gen: ImageGenConfig
+
+    @model_validator(mode="after")
+    def validate_memory_bounds(self) -> Self:
+        if self.m1.max_notes > self.m1.max_items:
+            raise ValueError("m1.max_notes must be less than or equal to m1.max_items")
+        if self.m2.normal_budget > self.m2.deep_budget:
+            raise ValueError("m2.normal_budget must be less than or equal to m2.deep_budget")
+        return self
 
 
 class BotConfig(_ConfigModel):
-    preset: BotPreset = "anya"
+    preset: BotPreset
     self_id: int = Field(gt=0, lt=2**63)
     allowed_groups: list[Annotated[int, Field(gt=0, lt=2**63)]] = Field(default_factory=list)
-    anya: AnyaPreset = Field(default_factory=AnyaPreset)
-    strict: StrictPreset = Field(default_factory=StrictPreset)
+    anya: BotPresetConfig | None = None
+    strict: BotPresetConfig | None = None
 
 
 class GlobalConfig(_ConfigModel):
@@ -666,43 +821,91 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
             "缺少 bot 配置。请填入 NapCat 登录账号 bot.self_id 和预设 bot.preset。",
         )
     strict = bot.preset == "strict"
-    behavior = bot.strict if strict else bot.anya
     section = f"bot.{bot.preset}"
-    default_gate_slot = "gate" if "gate" in config.llm_models else behavior.chat_model_key
-    gate_slot = (
-        behavior.gate_model_key if behavior.gate_model_key is not None else default_gate_slot
-    )
-    reaction_slot = (
-        behavior.reaction_model_key if behavior.reaction_model_key is not None else gate_slot
-    )
-    for field, key in (
-        ("chat_model_key", behavior.chat_model_key),
-        ("gate_model_key", gate_slot),
-        ("reaction_model_key", reaction_slot),
-        ("worker_model_key", behavior.worker_model_key),
-    ):
-        if key is not None and key not in config.llm_models:
-            raise ConfigError(
-                f"{section}.{field} references missing llm_models slot {key!r}",
-                f"{section}.{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",
-            )
-    gate = behavior.gate
-    if "enabled" not in gate.model_fields_set:
-        gate = gate.model_copy(update={"enabled": True})
-    settings = dict(behavior)
-    settings.update(
-        gate=gate,
-        gate_model_key=gate_slot,
-        reaction_model_key=reaction_slot,
-        trigger_mode=behavior.trigger_mode or ("all_with_veto" if gate.enabled else "mention_only"),
-    )
-    return BotProfile(
-        **settings,
+    behavior = bot.strict if strict else bot.anya
+    if behavior is None:
+        raise ConfigError(f"{section} is missing", f"缺少当前预设的配置 {section}。")
+
+    m1, m2 = behavior.m1, behavior.m2
+    l4a, l4b, l4c, l4d = behavior.l4a, behavior.l4b, behavior.l4c, behavior.l4d
+    profile = BotProfile(
         bot_id="2" if strict else "1",
         self_id=bot.self_id,
         preset=bot.preset,
         profile_type="utility_assistant" if strict else "social_companion",
         prompt_style="strict" if strict else "companion",
+        nickname=behavior.nickname,
+        system_rules=StageSystemRules(
+            l1b=behavior.l1b.system_rules,
+            l1c=behavior.l1c.system_rules,
+            l2=behavior.l2.system_rules,
+            l4a=l4a.system_rules,
+            l4b=l4b.system_rules,
+            l4c=l4c.system_rules,
+            l4d=l4d.system_rules,
+        ),
+        persona_prompt=behavior.persona_prompt,
         llm=config.llm_models,
         allowed_groups=bot.allowed_groups,
+        trigger_names=behavior.l1a.trigger_names,
+        trigger_mode="all_with_veto" if behavior.l1a.ambient_without_gate else "mention_only",
+        rate_limit=RateLimitConfig(peer_bot_max_turns=behavior.l1a.peer_bot_max_turns),
+        poke_reply=behavior.l1a.poke_reply,
+        coalesce=behavior.l0,
+        gate=GateConfig(
+            **behavior.l1b.model_dump(exclude={"model", "reminder", "system_rules"}),
+            decision_prompt=behavior.l1b.reminder,
+            recent_messages_limit=behavior.l1c.recent_messages_limit,
+        ),
+        gate_model_key=behavior.l1b.model or None,
+        reaction_model_key=behavior.l1c.model or None,
+        reaction_timeout_seconds=behavior.l1c.timeout_seconds,
+        emoji_catalog=behavior.l1c.catalog,
+        chat_model_key=behavior.l2.model,
+        enabled_tools=behavior.l2.enabled_tools,
+        debug_groups=behavior.l2.debug_groups,
+        reply_max_bubbles=behavior.l2.max_reply_bubbles,
+        reply_similarity_threshold=behavior.l2.repeat_similarity_threshold,
+        empty_reply_fallback=behavior.l2.empty_reply_fallback,
+        system_reminders=SystemRemindersConfig(l1c=behavior.l1c.reminder, l2=behavior.l2.reminder),
+        stale_check=behavior.l3,
+        worker_model_key=l4a.model or None,
+        attribution_model_key=l4b.model or None,
+        association_model_key=l4c.model or None,
+        dreaming_model_key=l4d.model or None,
+        compaction=CompactionConfig(
+            **l4a.model_dump(exclude={"model", "note_extract_interval_messages", "system_rules"})
+        ),
+        ring_buffer_size=behavior.m0.ring_buffer_size,
+        memory=MemoryConfig(
+            **m2.model_dump(),
+            enabled=m1.enabled,
+            m1_max_items=m1.max_items,
+            m1_max_notes=m1.max_notes,
+            note_max_chars=m1.note_max_chars,
+            m1_note_ttl_hours=m1.note_ttl_hours,
+            memory_snapshot_max_tokens=m1.snapshot_max_tokens,
+            snapshot_enabled=m1.snapshot_enabled,
+            note_extract_interval_messages=l4a.note_extract_interval_messages,
+            attribution_poll_seconds=l4b.poll_seconds,
+            associative_auto_enabled=l4c.auto_enabled,
+            associative_cooldown_seconds=l4c.cooldown_seconds,
+            associative_timeout_seconds=l4c.timeout_seconds,
+            associative_hint_max_chars=l4c.hint_max_chars,
+            dreaming_mode=l4d.mode,
+            dreaming_hour_local=l4d.hour_local,
+        ),
+        schedule=behavior.schedule,
+        workspace=behavior.workspace,
+        activity=ActivityConfig(**behavior.activity.model_dump(exclude={"model"})),
+        activity_model_key=behavior.activity.model or None,
+        image_gen=behavior.image_gen,
     )
+    for stage, key in profile.model_slots().items():
+        if key is not None and key not in config.llm_models:
+            field = f"{section}.{stage}.model"
+            raise ConfigError(
+                f"{field} references missing llm_models slot {key!r}",
+                f"{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",
+            )
+    return profile

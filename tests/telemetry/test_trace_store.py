@@ -69,8 +69,11 @@ async def test_trace_context_and_subscriber_bytes_are_bounded() -> None:
                 "total_tokens": 40,
                 "token": "private",
             }
+            trace.operations = [{"kind": "llm", "output": "x" * (120 * 1024)}] * 3
             store.record(trace)
-        assert queue.qsize() < 128
+        assert queue.qsize() == 80
+        preview = queue.get_nowait()
+        assert preview.request_context is None and preview.operations == []
         snapshots = store.list_recent(limit=1000)
         assert len(snapshots) < 80
         assert snapshots[0].request_context["body"].endswith("[TRUNCATED]")

@@ -2,6 +2,8 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
+from runtime_config_fixture import runtime_config
+
 from kairos.config import MemoryConfig
 from kairos.memory.provider import (
     PgMemoryProvider,
@@ -156,7 +158,9 @@ async def test_adaptive_best_first_uses_budget_and_never_traverses_foreign_scope
     )
     cold = MemoryTreeEdge(bot_id="bot", parent_id=1, child_id=2, edge_cost=12)
     store.load_memory_tree.return_value = ([root, leaf, foreign], [shortcut, cold])
-    provider = PgMemoryProvider(store, None, adaptive_store=store)
+    provider = PgMemoryProvider(
+        store, None, adaptive_store=store, memory_config=runtime_config(MemoryConfig)
+    )
     msg = _message("昨天说的显卡")
     assert not await provider.recall_memory_tree("bot", 200, [], [msg])
     (deep,) = await provider.recall_memory_tree("bot", 200, [], [msg], deep_recall=True)
@@ -178,7 +182,9 @@ async def test_adaptive_impressions_use_requested_groups_name_even_with_mixed_hi
             global_traits_summary="喜欢显卡",
         )
     ]
-    provider = PgMemoryProvider(store, None, adaptive_store=store)
+    provider = PgMemoryProvider(
+        store, None, adaptive_store=store, memory_config=runtime_config(MemoryConfig)
+    )
     msg = _message("显卡")
     foreign = msg.model_copy(update={"group_id": 201, "sender_alias": "外群昵称"})
     memory = await provider.recall("bot", 200, [10], [msg, foreign])
@@ -201,7 +207,7 @@ def test_scratchpad_budget_expiry_and_current_group_rendering() -> None:
     active = note.model_copy(
         update={"origin": "l4a_fact", "source_msg_ids": ["1"], "summary_text": "留在 M0"}
     )
-    config = MemoryConfig()
+    config = runtime_config(MemoryConfig)
     assert big not in bound_scratchpad([note, recalled, big], config)
     rendered = render_scratchpad([note, recalled, expired, active], [_message("显卡")], config)
     assert [item.summary_text for item in rendered] == ["跟进", "U1:小明：喜欢显卡"]

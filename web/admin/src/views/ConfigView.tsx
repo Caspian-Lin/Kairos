@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Eye, RefreshCw, Save } from "lucide-react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { ChevronsDownUp, ChevronsUpDown, Eye, ListOrdered, Maximize, Minimize, RefreshCw, Save, Search } from "lucide-react";
 import { YamlEditError, type ApiClient } from "../api";
 import { YamlEditor, type YamlEditorHandle } from "../components/YamlEditor";
 import { YamlFieldReference } from "../components/YamlFieldReference";
-import type { ActiveBotConfig, ConfigYaml } from "../types";
+import type { ActiveBotConfig, ConfigYaml, ModelPromptStage } from "../types";
 
 interface ConfigViewProps {
   api: ApiClient;
@@ -17,7 +17,22 @@ const MODEL_ROLES = [
   ["chat", "主模型"],
   ["gate", "模型门控"],
   ["reaction", "表情反馈"],
+  ["l4a", "压缩与提取"],
+  ["l4b", "反馈归因"],
+  ["l4c", "联想"],
+  ["l4d", "记忆整理"],
+  ["activity", "活动"],
 ] as const;
+
+const PROMPT_LABELS: Record<ModelPromptStage, string> = {
+  l1b: "L1-b 门控",
+  l1c: "L1-c 表情反馈",
+  l2: "L2 主模型",
+  l4a: "L4-a 压缩与提取",
+  l4b: "L4-b 反馈归因",
+  l4c: "L4-c 联想",
+  l4d: "L4-d 记忆整理",
+};
 
 interface EditorState extends ConfigYaml {
   savedSource: string;
@@ -29,11 +44,18 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
   const [editor, setEditor] = useState<EditorState | null>(null);
   const [reading, setReading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [feedback, setFeedback] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
   const yamlEditor = useRef<YamlEditorHandle>(null);
+  const expandButton = useRef<HTMLButtonElement>(null);
   const dirty = editor !== null && editor.source !== editor.savedSource;
   const diagnostic = editor?.diagnostic;
   const busy = reading || saving;
+  const systemRules = config?.system_rules;
+  const previousRules = typeof systemRules === "string" ? systemRules : "";
+  const stageRules = typeof systemRules === "object"
+    ? (Object.keys(PROMPT_LABELS) as ModelPromptStage[]).filter((stage) => systemRules[stage]?.trim())
+    : [];
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const status = await api.getStatus(signal);
@@ -72,7 +94,15 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
     return () => controller.abort();
   }, [authNonce, onError, readYaml, refresh, visible]);
 
+  useEffect(() => {
+    if (!visible || !expanded) return;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = overflow; };
+  }, [expanded, visible]);
+
   const save = async (event: FormEvent<HTMLFormElement>) => {
+    if (event.defaultPrevented || event.target !== event.currentTarget) return;
     event.preventDefault();
     if (!editor || editor.conflict || busy) return;
 
@@ -107,6 +137,34 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
     if (diagnostic?.line) yamlEditor.current?.jumpTo(diagnostic.line, diagnostic.column ?? 1);
   };
 
+  const handleEditorKeys = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.defaultPrevented) return;
+    if (editor && (event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      yamlEditor.current?.openSearch();
+      return;
+    }
+    if (!expanded) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      setExpanded(false);
+      expandButton.current?.focus({ preventScroll: true });
+    } else if (event.key === "Tab") {
+      const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+        "button:not(:disabled), input:not(:disabled), summary, [contenteditable='true'], [tabindex]"
+      )).filter((element) => element.tabIndex >= 0 && element.getClientRects().length);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (event.shiftKey && event.target === first && last) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && event.target === last && first) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+  };
+
   return (
     <section>
       <div className="view-header">
@@ -119,12 +177,38 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
         </div>
       </div>
 
-      <form className="panel panel-pad config-editor" onSubmit={(event) => void save(event)}>
+      <form
+        className="panel panel-pad config-editor"
+        data-expanded={expanded}
+        role={expanded ? "dialog" : undefined}
+        aria-modal={expanded || undefined}
+        aria-labelledby="config-yaml-label"
+        onKeyDown={handleEditorKeys}
+        onSubmit={(event) => void save(event)}
+      >
         <div className="config-heading">
           <h2 id="config-yaml-label">YAML 配置</h2>
-          <button type="button" onClick={readFromDisk} disabled={busy}>
-            <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
-          </button>
+          <div className="actions-row">
+            <button type="button" onClick={() => yamlEditor.current?.openSearch()} disabled={!editor}>
+              <Search size={14} aria-hidden="true" /> 搜索
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.openGoToLine()} disabled={!editor}>
+              <ListOrdered size={14} aria-hidden="true" /> 跳到行
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.foldTopLevel()} disabled={!editor}>
+              <ChevronsDownUp size={14} aria-hidden="true" /> 折叠顶层
+            </button>
+            <button type="button" onClick={() => yamlEditor.current?.unfoldAll()} disabled={!editor}>
+              <ChevronsUpDown size={14} aria-hidden="true" /> 全部展开
+            </button>
+            <button type="button" onClick={readFromDisk} disabled={busy}>
+              <RefreshCw size={14} aria-hidden="true" /> 从磁盘读取
+            </button>
+            <button ref={expandButton} type="button" onClick={() => setExpanded((value) => !value)}>
+              {expanded ? <Minimize size={14} aria-hidden="true" /> : <Maximize size={14} aria-hidden="true" />}
+              {expanded ? "退出全屏" : "全屏编辑"}
+            </button>
+          </div>
         </div>
         <p id="config-yaml-help" className="config-hint">
           用空格缩进。模型槽在 <code>llm_models</code> 下定义，密钥用 <code>{"${变量名}"}</code> 引用环境变量。
@@ -191,13 +275,26 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
             <p className="config-hint">
               修改 <code>bot.preset</code> 切换 Anya（<code>anya</code>）或严格测试 Bot（<code>strict</code>）。
             </p>
-            <details className="section-box">
-              <summary>预设提示词</summary>
-              <div className="section-box-body">
-                <p className="config-prompt">{config.persona_prompt}</p>
-                {config.instruction_reminder && <p className="config-prompt">{config.instruction_reminder}</p>}
-              </div>
-            </details>
+            {(stageRules.length > 0 || previousRules || config.persona_prompt || config.system_reminders?.l2) && (
+              <details className="section-box">
+                <summary>预设提示词</summary>
+                <div className="section-box-body">
+                  {previousRules && <p className="config-prompt">{previousRules}</p>}
+                  {config.persona_prompt && <p className="config-prompt">{config.persona_prompt}</p>}
+                  {typeof systemRules === "object" && stageRules.length > 0 && (
+                    <dl className="config-facts">
+                      {stageRules.map((stage) => (
+                        <Fragment key={stage}>
+                          <dt>{PROMPT_LABELS[stage]}</dt>
+                          <dd className="config-prompt">{systemRules[stage]}</dd>
+                        </Fragment>
+                      ))}
+                    </dl>
+                  )}
+                  {config.system_reminders?.l2 && <p className="config-prompt">{config.system_reminders.l2}</p>}
+                </div>
+              </details>
+            )}
           </section>
 
           <section className="panel panel-pad config-section" aria-labelledby="config-gate">
@@ -210,15 +307,32 @@ export function ConfigView({ api, authNonce, visible, onOpenPreview, onError }: 
               <dt>必回触发</dt>
               <dd>{config.trigger_names?.length ? `@ Bot 或命中触发词 ${config.trigger_names.join("、")}` : "@ Bot"}</dd>
               <dt>L1-b 模型门控</dt>
-              <dd>普通群消息进入门控</dd>
-              <dt>门控窗口</dt>
-              <dd>最近 {config.gate.recent_messages_limit} 条 · {config.gate.timeout_seconds} 秒超时</dd>
-              <dt>门控失败策略</dt>
+              <dd>{config.gate.enabled ? "普通群消息进入门控" : "已关闭"}</dd>
+              <dt>等待 HTTP 响应头</dt>
+              <dd>{config.gate.timeout_seconds} 秒{config.gate.response_headers_retries != null &&
+                ` · 超时重试 ${config.gate.response_headers_retries} 次`}</dd>
+              {config.gate.first_text_timeout_seconds != null && <>
+                <dt>首段模型文本上限</dt>
+                <dd>{config.gate.first_text_timeout_seconds} 秒 · 超时沉默</dd>
+              </>}
+              <dt>其他门控错误</dt>
               <dd>{config.gate.fail_open ? "放行" : "沉默"}</dd>
               {config.gate.decision_prompt && (
                 <>
                   <dt>门控判断提示词</dt>
                   <dd className="config-prompt">{config.gate.decision_prompt}</dd>
+                </>
+              )}
+              {config.reaction && (
+                <>
+                  <dt>L1-c 表情候选上下文</dt>
+                  <dd>最近 {config.reaction.recent_messages_limit} 条 · 请求时限 {config.reaction.timeout_seconds} 秒</dd>
+                </>
+              )}
+              {config.system_reminders?.l1c && (
+                <>
+                  <dt>表情反馈提示词</dt>
+                  <dd className="config-prompt">{config.system_reminders.l1c}</dd>
                 </>
               )}
             </dl>

@@ -7,10 +7,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from runtime_config_fixture import preset_settings, runtime_config
 
 from kairos.config import BotProfile, EmojiCatalogConfig, GateConfig
 from kairos.harness.emoji_catalog import EmojiCatalogManager, load_emoji_index, parse_emoji_index
 from kairos.harness.gate import ModelGate
+from kairos.llm.router import CompletionDeadlines
 from kairos.models import (
     ChatMessage,
     EmojiCatalogEntry,
@@ -29,13 +31,15 @@ _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
 
 def _profile(*, fail_open: bool = False) -> BotProfile:
-    return BotProfile(
+    return runtime_config(
+        BotProfile,
         bot_id="bot",
         self_id=100,
         nickname="小满",
         persona_prompt="完整人设" * 300,
         gate_model_key="gate",
-        gate=GateConfig(enabled=True, timeout_seconds=0.01, fail_open=fail_open),
+        reaction_model_key="reaction",
+        gate=runtime_config(GateConfig, enabled=True, timeout_seconds=0.01, fail_open=fail_open),
     )
 
 
@@ -69,7 +73,7 @@ def _llm(content: str) -> AsyncMock:
 
 async def test_prepared_gate_keeps_shared_context_and_routes_the_quote_in_one_request() -> None:
     profile = _profile()
-    profile.gate.temperature = 0.45
+    profile.gate.first_text_timeout_seconds = 12.5
     quoted = _message(-123, "对，就是这条", is_reply_to_bot=True)
     other = _message(124, "这是另一则消息")
     prefix = [
@@ -98,7 +102,7 @@ async def test_prepared_gate_keeps_shared_context_and_routes_the_quote_in_one_re
         prepared,
         session_id="shared",
         response_format={"type": "json_object"},
-        temperature=0.45,
+        deadlines=CompletionDeadlines(0.01, 2, 12.5),
     )
     passed = client.chat_completion.await_args.args[1]
     assert all(actual is expected for actual, expected in zip(passed, prepared, strict=True))
@@ -140,6 +144,7 @@ async def test_prepared_gate_rejects_invalid_json_plans(response: str) -> None:
     )
     assert plan.speak and not plan.react_intents
     assert plan.reason == "gate_fallback_open" and plan.error_type == "invalid_json"
+    assert plan.error_detail
 
 
 async def test_reaction_plan_maps_both_approved_targets_in_a_single_call() -> None:
@@ -163,6 +168,7 @@ async def test_reaction_plan_maps_both_approved_targets_in_a_single_call() -> No
         for choice in selected
     ] == [("-123", "128514", "2", "😂 笑哭"), ("124", "76", "1", "👍 赞")]
     client.chat_completion.assert_awaited_once()
+    assert client.chat_completion.await_args.args[0] == "reaction"
     sent = json.loads(client.chat_completion.await_args.args[1][-1].content)
     assert [item["target_msg_id"] for item in sent["react_intents"]] == ["m-123", "m124"]
     assert {item["emoji_id"] for item in sent["candidate_emojis"]} == {"128514", "76"}
@@ -175,6 +181,23 @@ async def test_reaction_plan_maps_both_approved_targets_in_a_single_call() -> No
         _profile(), intents, {"-123", "124", "125"}, catalog
     )
     client.chat_completion.assert_awaited_once()
+
+
+async def test_missing_stage_model_does_not_call_another_slot() -> None:
+    profile = _profile()
+    profile.gate_model_key = profile.reaction_model_key = None
+    client = _llm("{}")
+    gate = ModelGate(client)
+    message = _message(123, "最近的发言")
+    plan = await gate.evaluate(profile, [message], prepared_context=[])
+    assert not plan.speak and plan.reason == "gate_model_unconfigured"
+    assert not await gate.select_reactions(
+        profile,
+        [GateReactIntent(target_msg_id="123", mood="赞")],
+        {"123"},
+        [EmojiCatalogEntry(emoji_id="76", name="赞", verified=True)],
+    )
+    client.chat_completion.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mapped", [False, True])
@@ -198,7 +221,7 @@ async def test_catalog_excludes_removed_faces_and_learns_verified_notices(
     ]
     path = tmp_path / "qface.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
-    config = EmojiCatalogConfig(qface_index_path=str(path))
+    config = runtime_config(EmojiCatalogConfig, qface_index_path=str(path))
     store = AsyncMock(spec=EmojiCatalogStore)
     store.load_emoji_catalog.return_value = [
         EmojiCatalogEntry(emoji_id="76", name="历史点赞", verified=True)
@@ -290,16 +313,37 @@ def test_sync_catalog_merges_local_faces_without_restoring_removed_qface_ids(
     napcat.write_text(
         json.dumps({"sysface": [{"QSid": "402", "QDes": "新增本机表情"}]}), encoding="utf-8"
     )
+    settings = preset_settings()
+    settings["l1c"]["catalog"]["qface_index_path"] = str(output)
+    slots = {
+        stage["model"]
+        for stage in settings.values()
+        if isinstance(stage, dict) and stage.get("model")
+    }
+    config = tmp_path / "config" / "global.yaml"
+    config.parent.mkdir()
+    config.write_text(
+        json.dumps(
+            {
+                "postgres": {"dsn": "postgresql://fixture"},
+                "llm_models": {
+                    slot: {"provider": "openai", "model": "test", "api_key": "test"}
+                    for slot in slots
+                },
+                "bot": {"preset": "anya", "self_id": 1, "anya": settings},
+            }
+        ),
+        encoding="utf-8",
+    )
     subprocess.run(
         [
             sys.executable,
             str(script),
-            "--output",
-            str(output),
             "--offline",
             "--napcat",
             str(napcat),
         ],
+        cwd=tmp_path,
         check=True,
         capture_output=True,
     )
@@ -354,8 +398,6 @@ async def test_gate_parses_actions_and_requests_small_json(
     assert llm.chat_completion.await_args.args[0] == "gate"
     assert llm.chat_completion.await_args.kwargs == {
         "session_id": "bot:1:gate",
-        "temperature": 0.1,
-        "max_tokens": 160,
         "response_format": {"type": "json_object"},
     }
 
@@ -400,9 +442,8 @@ async def test_disabled_gate_returns_pass_without_llm(missing_key: bool) -> None
     llm.chat_completion.assert_not_awaited()
 
 
-async def test_gate_only_sends_recent_messages_short_persona_and_threads() -> None:
+async def test_gate_sends_recent_messages_shared_persona_and_threads() -> None:
     profile = _profile()
-    profile.gate.persona_card = "爱聊拉面"
     profile.gate.recent_messages_limit = 2
     messages = [_message(1, "旧消息"), _message(2, "新话题"), _message(3, "拉面" * 2000)]
     thread = ThreadSummary(
@@ -417,14 +458,9 @@ async def test_gate_only_sends_recent_messages_short_persona_and_threads() -> No
     llm = _llm('{"action":"pass"}')
     await ModelGate(llm).evaluate(profile, messages, [thread])
     system, user = llm.chat_completion.await_args.args[1]
-    assert "爱聊拉面" in system.content and "完整人设" not in system.content
+    assert profile.persona_prompt in system.content
     assert "新话题" in user.content and "m3(2)" in user.content
     assert "旧消息" not in user.content and len(user.content) < 250
-
-    profile.gate.persona_card = ""
-    await ModelGate(llm).evaluate(profile, messages)
-    assert profile.persona_prompt[:150] in llm.chat_completion.await_args.args[1][0].content
-    assert profile.persona_prompt[:151] not in llm.chat_completion.await_args.args[1][0].content
 
 
 async def test_gate_includes_only_a_compact_catalog_and_parses_tool_requests() -> None:
@@ -642,4 +678,4 @@ async def test_reaction_model_rejects_unknown_targets_emoji_and_bad_json_shape(o
         _profile(), [latest], latest_msg=latest, reason="反馈", targets=["123"], reactions=[]
     )
     assert selected is None
-    assert llm.chat_completion.await_args.args[0] == "gate"
+    assert llm.chat_completion.await_args.args[0] == "reaction"
