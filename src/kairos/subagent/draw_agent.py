@@ -3,6 +3,7 @@
 import asyncio
 import json
 from base64 import b64decode
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from hashlib import sha256
 from html import escape
@@ -18,6 +19,7 @@ from kairos.activities.base import read_response
 from kairos.config import DrawSubAgentConfig
 from kairos.models import MessageImage
 from kairos.protocols import LLMClient, WorkspaceSandboxProtocol
+from kairos.runtime.local_service import ManagedLocalService
 from kairos.subagent.loop import PiStyleAgentLoop
 from kairos.subagent.skill_store import SkillStore
 from kairos.subagent.types import (
@@ -92,6 +94,7 @@ class SdCppServerBackend:
         *,
         gpu_slot: asyncio.Semaphore = GPU_DRAW_SLOT,
         max_file_bytes: int = MAX_DRAW_IMAGE_BYTES,
+        service: ManagedLocalService | None = None,
     ) -> None:
         self._endpoint = DrawSubAgentConfig.validate_endpoint(config.endpoint)
         if client.trust_env:
@@ -100,6 +103,7 @@ class SdCppServerBackend:
         self._config = config
         self._gpu_slot = gpu_slot
         self._max_file_bytes = min(MAX_DRAW_IMAGE_BYTES, max_file_bytes)
+        self._service = service
 
     async def _check_loras(self) -> None:
         loras = await read_response(
@@ -115,7 +119,7 @@ class SdCppServerBackend:
         models = json.loads(response)
         rows = models.get("data") if isinstance(models, dict) else None
         if not isinstance(rows, list) or not any(
-            isinstance(row, dict) and row.get("id") == self._config.model for row in rows
+            isinstance(row, dict) and row.get("id") == self._config.server_model for row in rows
         ):
             raise SdCppModelError("Drawing server does not list the configured model")
 
@@ -124,11 +128,18 @@ class SdCppServerBackend:
         _validate_generation(config, prompt, width, height)
         response_limit = 4 * ((self._max_file_bytes + 2) // 3) + 32 * 1024
         operation = start_operation("tool", "sd_cpp_generate")
+        generation_timeout = config.per_generation_timeout_seconds
         try:
-            async with asyncio.timeout(config.per_generation_timeout_seconds):
+            async with (
+                asyncio.timeout(generation_timeout if self._service is None else None) as deadline,
+                AsyncExitStack() as service_use,
+            ):
                 async with self._gpu_slot:
                     if operation is not None:
                         operation.mark("slot_acquired")
+                    if self._service is not None:
+                        await service_use.enter_async_context(self._service.use())
+                        deadline.reschedule(asyncio.get_running_loop().time() + generation_timeout)
                     if config.require_empty_loras:
                         await self._check_loras()
                     await self._check_model()
@@ -140,7 +151,7 @@ class SdCppServerBackend:
                         f"{self._endpoint}/v1/images/generations",
                         response_limit,
                         request_body={
-                            "model": config.model,
+                            "model": config.server_model,
                             "prompt": prompt.strip(),
                             "n": 1,
                             "size": f"{width}x{height}",
@@ -337,7 +348,12 @@ class DrawSubAgent:
                 "用连贯完整的自然语言段落生成一张草稿（勿堆砌逗号标签、勿写分辨率数字、勿用“或”二选一）。单独调用，下一轮查看附图并严格自审。",
                 generation_params,
                 sd_generate,
-                timeout_seconds=config.per_generation_timeout_seconds,
+                # The backend applies the generation deadline after managed startup.
+                timeout_seconds=(
+                    config.timeout_seconds
+                    if config.managed_service.enabled
+                    else config.per_generation_timeout_seconds
+                ),
             ),
             SubAgentToolSpec(
                 "inspect_image",

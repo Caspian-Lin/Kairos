@@ -1,7 +1,7 @@
 import json
 from collections.abc import Sequence
-from contextlib import aclosing
-from unittest.mock import AsyncMock
+from contextlib import aclosing, asynccontextmanager
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -13,6 +13,7 @@ from kairos.memory.embedding import (
     build_embedding_client,
     cosine_similarity,
 )
+from kairos.runtime.local_service import ManagedLocalService
 
 
 @pytest.mark.parametrize(
@@ -35,6 +36,41 @@ async def test_build_embedding_client_accepts_local_endpoint_without_key() -> No
     )
     assert isinstance(client, OpenAICompatibleEmbeddingClient)
     await client.aclose()
+
+
+async def test_embedding_only_leases_service_for_cache_misses_and_fails_open(caplog) -> None:
+    leased = False
+    service = Mock(spec=ManagedLocalService)
+
+    @asynccontextmanager
+    async def use():
+        nonlocal leased
+        leased = True
+        try:
+            yield
+        finally:
+            leased = False
+
+    service.use.side_effect = use
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert leased and json.loads(request.content)["input"] == ["cached"]
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    async with aclosing(
+        OpenAICompatibleEmbeddingClient(
+            EmbeddingConfig(dimensions=2), transport=httpx.MockTransport(respond), service=service
+        )
+    ) as client:
+        assert await client.embed(["cached"]) == [[1.0, 0.0]]
+        assert not leased
+        service.use.side_effect = RuntimeError("startup failed with sensitive arguments")
+        assert await client.embed(["cached"]) == [[1.0, 0.0]]
+        service.use.assert_called_once()
+        assert await client.embed(["uncached"]) is None
+        assert "Embedding request failed (RuntimeError)" in caplog.text
+        assert "sensitive arguments" not in caplog.text
+    service.aclose.assert_awaited_once()
 
 
 async def test_zhipu_request_batches_unique_inputs_and_restores_response_order() -> None:
@@ -229,3 +265,19 @@ async def test_query_prefix_and_max_input_chars_truncation_for_local_servers() -
     assert seen_inputs[0][0] == "甲" * 64
     assert seen_inputs[1][0].startswith("为这个句子生成表示以用于检索相关文章：")
     assert len(seen_inputs[1][0]) == 64
+
+
+@pytest.mark.parametrize(
+    ("base_url", "trust_env"),
+    [
+        ("http://127.0.0.1:18081/v1", False),
+        ("http://localhost:18081/v1", False),
+        ("http://[::1]:18081/v1", False),
+        ("https://embedding.example.com/v1", True),
+    ],
+)
+async def test_local_embedding_bypasses_environment_proxy(base_url: str, trust_env: bool) -> None:
+    async with aclosing(
+        OpenAICompatibleEmbeddingClient(EmbeddingConfig(base_url=base_url))
+    ) as client:
+        assert client._client.trust_env is trust_env

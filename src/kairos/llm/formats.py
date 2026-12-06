@@ -47,6 +47,8 @@ def build_request(
     for index, attachments in (images or {}).items():
         turns[index]["content"] = _image_content(api_format, messages[index].content, attachments)
     max_tokens = overrides.get("max_tokens", config.max_tokens)
+    if config.reasoning_model and config.max_tokens is not None:
+        max_tokens = config.max_tokens if max_tokens is None else max(max_tokens, config.max_tokens)
     temperature = overrides.get("temperature", config.request_temperature)
     sampling = {} if temperature is None else {"temperature": temperature}
     stop = overrides.get("stop")
@@ -137,8 +139,10 @@ def build_request(
         headers = {"x-goog-api-key": config.api_key}
     else:
         headers = {"Authorization": f"Bearer {config.api_key}"}
-    if config.provider == "opencode_go" and session_id is not None:
-        headers.update({"user-agent": "Kairos", "x-opencode-session": session_id})
+    if config.provider == "opencode_go":
+        headers["user-agent"] = "Kairos"
+        if session_id is not None:
+            headers["x-opencode-session"] = session_id
     return CompletionRequest(f"{config.endpoint_base_url.rstrip('/')}/{path}", headers, body)
 
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from base64 import b64encode
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
@@ -15,6 +16,7 @@ from pydantic import ValidationError
 from kairos.config import DrawSubAgentConfig, WorkspaceConfig
 from kairos.models import LLMResult, ToolCall
 from kairos.protocols import LLMClient
+from kairos.runtime.local_service import ManagedLocalService
 from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.subagent.draw_agent import (
     DrawSubAgent,
@@ -286,6 +288,58 @@ def _finalize(path: str) -> ToolCall:
         creative_notes="雨水的反光压低了背景色温",
         review_notes="主体数量和姿态符合要求，轮廓完整，背景有层次。",
     )
+
+
+async def test_managed_draw_cold_start_is_outside_the_generation_deadline(workspaces) -> None:
+    request, workspace = workspaces
+    slot = asyncio.Semaphore(1)
+    leased = False
+    service = Mock(spec=ManagedLocalService)
+
+    @asynccontextmanager
+    async def use():
+        nonlocal leased
+        assert slot.locked()
+        await asyncio.sleep(0.12)
+        leased = True
+        try:
+            yield
+        finally:
+            leased = False
+
+    service.use.side_effect = use
+    png = _png()
+
+    def respond(request):
+        assert leased and slot.locked()
+        if request.url.path == _MODELS:
+            return _models("moss")
+        assert request.url.path == _GENERATE
+        assert json.loads(request.content)["model"] == "moss"
+        return _image_response(png)
+
+    config = DrawSubAgentConfig(
+        model="vision",
+        server_model="moss",
+        require_empty_loras=False,
+        per_generation_timeout_seconds=0.08,
+        managed_service={
+            "enabled": True,
+            "command": ["sd-server"],
+            "health_url": "http://127.0.0.1:17860/v1/models",
+        },
+    )
+    llm = Mock(spec=LLMClient)
+    llm.chat_completion.side_effect = [
+        _turn(_call("sd_generate", prompt="一只猫")),
+        _turn(_finalize("drafts/draft_01.png")),
+    ]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False) as http:
+        backend = SdCppServerBackend(config, http, gpu_slot=slot, service=service)
+        result = await DrawSubAgent(llm, config.model, config, backend, workspace).run(request)
+    assert result.error_type is None
+    assert request.workspace.read_bytes("drafts/draft_01.png") == png
+    assert not leased and not slot.locked()
 
 
 async def test_draw_reviews_actual_drafts_and_publishes_only_the_approved_artwork(

@@ -107,7 +107,16 @@ class MemoryReplayStore(MemoryStore, PgStore):
     async def load_scratchpad(self, bot_id, group_id):
         return list(self.scratch[bot_id, group_id])
 
-    async def append_scratchpad(self, bot_id, group_id, items, config):
+    async def append_scratchpad(self, bot_id, group_id, items, config, *, watermark=None):
+        previous = self.watermarks.get((bot_id, group_id))
+        if (
+            watermark is not None
+            and previous is not None
+            and watermark.covered_until_at <= previous.covered_until_at
+        ):
+            return await self.load_scratchpad(bot_id, group_id)
+        if watermark is not None:
+            self.watermarks[bot_id, group_id] = watermark
         current = self.scratch[bot_id, group_id]
         linked = {item.source_node_id for item in current if item.source_node_id is not None}
         for item in items:
@@ -138,6 +147,10 @@ class MemoryReplayStore(MemoryStore, PgStore):
         )
 
     async def prepare_extraction(self, bot_id, group_id, messages):
+        previous = self.watermarks.get((bot_id, group_id))
+        messages = [
+            msg for msg in messages if previous is None or msg.latest_at > previous.covered_until_at
+        ]
         if not messages:
             return [], None
         tail = messages[-1]
@@ -152,7 +165,17 @@ class MemoryReplayStore(MemoryStore, PgStore):
         return self.watermarks.get((bot_id, group_id))
 
     async def load_unextracted_messages(self, bot_id, group_id, limit):
-        return await self.load_recent_messages(bot_id, group_id, limit)
+        return await self.load_unextracted_messages_page(bot_id, group_id, limit)
+
+    async def load_unextracted_messages_page(self, bot_id, group_id, limit):
+        previous = self.watermarks.get((bot_id, group_id))
+        rows = [
+            row
+            for (owner, group, _), row in self.messages.items()
+            if (owner, group) == (bot_id, group_id)
+            and (previous is None or row.latest_at > previous.covered_until_at)
+        ]
+        return rows[:limit]
 
     async def list_live_memory_groups(self, bot_id, allowed_groups):
         return list(allowed_groups)
@@ -409,10 +432,10 @@ class Models:
                 (
                     key
                     for key, text in (
-                        ("l4a", "离开当前纪元"),
+                        ("l4a", "中立客观的群聊事件与信息记录员"),
                         ("l4c", "联想线索"),
                         ("l4b", "verdicts"),
-                        ("l4d", "把有证据"),
+                        ("l4d", "将所有有信息量的群聊事件"),
                     )
                     if text in first
                 ),

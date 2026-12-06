@@ -3,15 +3,18 @@
 import asyncio
 import heapq
 import re
-from collections import defaultdict
+from array import array
+from collections import OrderedDict, defaultdict
 from collections.abc import Awaitable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from html import escape
+from math import hypot, isfinite, sumprod
 from typing import Any
 
 import structlog
 
 from kairos.config import MemoryConfig
-from kairos.harness.compactor import estimate_tokens
+from kairos.harness.compactor import clip_to_tokens, estimate_tokens
 from kairos.memory.embedding import OpenAICompatibleEmbeddingClient, cosine_similarity
 from kairos.memory.lexical import (
     IndexedNodeInput,
@@ -42,6 +45,12 @@ from kairos.protocols import (
 
 _log = structlog.get_logger()
 _SEMANTIC_FLOOR = 0.56
+_VECTOR_CACHE_SCOPES = 128
+_VECTOR_CACHE_BYTES = 32 * 1024 * 1024
+_VECTOR_SEED_LIMIT = 48
+type _VectorCacheKey = tuple[str, MemoryScope, int, bool]
+type _VectorSignature = tuple[int, datetime | None]
+type _CachedVectors = list[tuple[int, array[float]]]
 
 __all__ = [
     "PgMemoryProvider",
@@ -158,19 +167,33 @@ def memory_path_costs(
 def bound_scratchpad(
     items: Sequence[MemoryScratchpadItem], config: MemoryConfig
 ) -> list[MemoryScratchpadItem]:
+    """Bound durable staging and the disposable workbench cache independently."""
+    now = datetime.now(UTC)
+    items = [item for item in items if _scratchpad_is_live(item, config, now)]
     notes = sorted(
         (item for item in items if item.origin == "l2_note"),
         key=lambda item: (item.created_at, item.id or 0),
         reverse=True,
     )
     retained_notes = {id(item) for item in notes[: config.m1_max_notes]}
-    kept = [item for item in items if item.origin != "l2_note" or id(item) in retained_notes]
+    items = [item for item in items if item.origin != "l2_note" or id(item) in retained_notes]
+    staged = [item for item in items if is_staged_fact(item)]
+    corrections = {id(item) for item in staged if item.corrected}
+    facts = sorted(
+        (item for item in staged if not item.corrected),
+        key=lambda item: (item.created_at, item.id or 0),
+        reverse=True,
+    )
+    room = max(0, config.m1_max_staged_items - len(corrections))
+    staged_ids = corrections | {id(item) for item in facts[:room]}
+    kept = [item for item in items if not is_staged_fact(item)]
     sizes = [estimate_tokens(item.summary_text) for item in kept]
     running_size = sum(sizes)
     while len(kept) > config.m1_max_items or running_size > config.memory_snapshot_max_tokens:
         oldest = min(
             range(len(kept)),
             key=lambda index: (
+                kept[index].consolidated_at is None,
                 kept[index].origin not in {"m2_recalled", "l4c_assoc"},
                 kept[index].last_accessed_at or kept[index].created_at,
                 index,
@@ -178,7 +201,21 @@ def bound_scratchpad(
         )
         kept.pop(oldest)
         running_size -= sizes.pop(oldest)
-    return kept
+    retained_ids = staged_ids | {id(item) for item in kept}
+    return [item for item in items if id(item) in retained_ids]
+
+
+def is_staged_fact(item: MemoryScratchpadItem) -> bool:
+    return item.consolidated_at is None and (item.origin == "l4a_fact" or item.corrected)
+
+
+def _scratchpad_is_live(item: MemoryScratchpadItem, config: MemoryConfig, now: datetime) -> bool:
+    if item.origin == "l2_note":
+        if item.created_at + timedelta(hours=config.m1_note_ttl_hours) <= now:
+            return False
+    elif is_staged_fact(item):
+        return True
+    return item.expires_at is None or item.expires_at > now
 
 
 def current_speaker_names(messages: Sequence[NormalizedMessage]) -> dict[int, str]:
@@ -208,13 +245,33 @@ def render_scratchpad(
     items: Sequence[MemoryScratchpadItem],
     messages: Sequence[NormalizedMessage] | None,
     config: MemoryConfig,
+    *,
+    now: datetime | None = None,
+    token_budget: int | None = None,
 ) -> list[MemoryScratchpadItem]:
     names = current_speaker_names(messages) if messages is not None else None
     active_ids = {msg_id for msg in messages or () for msg_id in (msg.msg_id, msg.last_msg_id)}
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
+    budget = config.memory_snapshot_max_tokens
+    if token_budget is not None:
+        budget = min(budget, token_budget)
+    terms = extract_keywords(messages or ())
+    speakers = set(names or ())
+
+    def rank(item: MemoryScratchpadItem) -> tuple[int, float, datetime]:
+        accessed = item.last_accessed_at or item.created_at
+        if item.origin == "l2_note":
+            return 4, 0.0, item.created_at
+        if item.corrected:
+            return 3, 0.0, accessed
+        if item.origin in {"m2_recalled", "l4c_assoc"}:
+            return (2 if now - accessed <= timedelta(seconds=30) else 0), 0.0, accessed
+        relevance = lexical_relevance(terms, " ".join([item.summary_text, *item.cue_terms]))
+        return 1, relevance + 0.08 * bool(speakers.intersection(item.entity_qqs)), item.created_at
+
     live = []
     for item in items:
-        if item.expires_at is not None and item.expires_at <= now:
+        if not _scratchpad_is_live(item, config, now):
             continue
         if item.origin == "l4a_fact" and active_ids.intersection(item.source_msg_ids):
             continue
@@ -226,9 +283,45 @@ def render_scratchpad(
             name = names.get(item.owner_user_qq)
             if name is None:
                 continue
-            item = item.model_copy(update={"summary_text": f"{name}：{item.summary_text}"})
+            prefix = f"{name}："
+            if not item.summary_text.startswith(prefix):
+                item = item.model_copy(update={"summary_text": prefix + item.summary_text})
         live.append(item)
-    return bound_scratchpad(live, config)
+
+    ranked = sorted(live, key=rank, reverse=True)
+    selected: list[MemoryScratchpadItem] = []
+    seen_nodes: set[int] = set()
+    note_count = 0
+    for item in ranked:
+        if item.source_node_id in seen_nodes:
+            continue
+        if item.origin == "l2_note" and note_count >= config.m1_max_notes:
+            continue
+        size = estimate_tokens(scratchpad_line(item)) + bool(selected)
+        if size > budget:
+            continue
+        selected.append(item)
+        budget -= size
+        if item.source_node_id is not None:
+            seen_nodes.add(item.source_node_id)
+        note_count += item.origin == "l2_note"
+        if len(selected) >= config.m1_max_items:
+            break
+    if not selected:
+        for item in ranked:
+            if item.origin == "l2_note" and not config.m1_max_notes:
+                continue
+            room = budget - estimate_tokens(f"[{item.origin}] ")
+            text = clip_to_tokens(item.summary_text, room)
+            while text and estimate_tokens(escape(text, quote=False)) > room:
+                text = text[:-1]
+            if text:
+                return [item.model_copy(update={"summary_text": text})]
+    return selected
+
+
+def scratchpad_line(item: MemoryScratchpadItem) -> str:
+    return escape(f"[{item.origin}] {item.summary_text}", quote=False)
 
 
 class PgMemoryProvider(AdaptiveMemoryProvider):
@@ -253,9 +346,73 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         self._memory_config = memory_config
         self._embedding_client = embedding_client
         self._last_recall_traces: dict[tuple[str, int], dict[str, Any]] = {}
+        self._vector_cache: OrderedDict[
+            _VectorCacheKey, tuple[_VectorSignature, _CachedVectors, int]
+        ] = OrderedDict()
 
     def last_recall_trace(self, bot_id: str, group_id: int) -> dict[str, Any] | None:
         return self._last_recall_traces.get((bot_id, group_id))
+
+    async def _vector_seeds(
+        self,
+        store: AdaptiveMemoryStore,
+        key: _VectorCacheKey,
+        query: Sequence[float],
+        floor: float,
+    ) -> list[int] | None:
+        if not hasattr(store, "load_memory_tree_vectors"):
+            return None
+        bot_id, scope, scope_id, deep = key
+        norm = hypot(*query)
+        if not norm or not isfinite(norm):
+            return []
+        try:
+            cached = self._vector_cache.get(key)
+            if cached is not None and hasattr(store, "load_memory_tree_vector_signature"):
+                signature = await store.load_memory_tree_vector_signature(
+                    bot_id, scope, scope_id, deep_recall=deep
+                )
+            else:
+                signature = None
+            if cached is not None and cached[0] == signature:
+                vectors = cached[1]
+                if self._vector_cache.get(key) is cached:
+                    self._vector_cache.move_to_end(key)
+            else:
+                signature, rows = await store.load_memory_tree_vectors(
+                    bot_id, scope, scope_id, deep_recall=deep
+                )
+                vectors = []
+                size = 0
+                for node_id, vector in rows:
+                    vector_norm = hypot(*vector)
+                    if vector_norm and isfinite(vector_norm):
+                        normalized = array("f", (value / vector_norm for value in vector))
+                        vectors.append((node_id, normalized))
+                        size += len(normalized) * normalized.itemsize
+                self._vector_cache.pop(key, None)
+                if size <= _VECTOR_CACHE_BYTES:
+                    self._vector_cache[key] = signature, vectors, size
+                    total = sum(entry[2] for entry in self._vector_cache.values())
+                    while (
+                        total > _VECTOR_CACHE_BYTES
+                        or len(self._vector_cache) > _VECTOR_CACHE_SCOPES
+                    ):
+                        _, (_, _, removed) = self._vector_cache.popitem(last=False)
+                        total -= removed
+        except (AttributeError, NotImplementedError):
+            return None
+        except Exception as exc:  # noqa: BLE001 - Keep lexical recall available.
+            _log.warning("memory_vector_load_failed", error_type=type(exc).__name__)
+            return None
+        normalized_query = [value / norm for value in query]
+        matches = (
+            (similarity, node_id)
+            for node_id, vector in vectors
+            if len(vector) == len(normalized_query)
+            and (similarity := sumprod(normalized_query, vector)) >= floor
+        )
+        return [node_id for _, node_id in heapq.nlargest(_VECTOR_SEED_LIMIT, matches)]
 
     async def recall(
         self,
@@ -354,6 +511,16 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 scope == "user" and user_fallback
             ):
                 try:
+                    vector_seeds = (
+                        await self._vector_seeds(
+                            source,
+                            (bot_id, scope, scope_id, deep_recall),
+                            query_embedding,
+                            config.embedding.min_similarity * 0.85,
+                        )
+                        if query_embedding
+                        else None
+                    )
                     return await source.load_memory_tree_candidates(
                         bot_id,
                         scope,
@@ -361,7 +528,8 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                         terms=terms,
                         entity_qqs=users,
                         deep_recall=deep_recall,
-                        has_embedding_query=bool(query_embedding),
+                        has_embedding_query=bool(query_embedding) and vector_seeds is None,
+                        **({"vector_seed_ids": vector_seeds} if vector_seeds else {}),
                     )
                 except (AttributeError, NotImplementedError):
                     # Some store adapters inherit the method without a PostgreSQL pool.

@@ -99,6 +99,7 @@ class LLMModelConfig(_ConfigModel):
     rpm_limit: int | None = Field(default=None, gt=0)
     temperature: float | None = None
     max_tokens: int | None = Field(default=None, gt=0)
+    reasoning_model: bool = False
     thinking_level: LLMThinkingLevel | None = None
     stream: bool | None = None
 
@@ -276,6 +277,39 @@ type ClockHour = Annotated[int, Field(ge=0, le=23)]
 type NonNegativeMinutes = Annotated[int, Field(ge=0)]
 
 
+class ManagedLocalServiceConfig(_ConfigModel):
+    enabled: bool = False
+    command: list[str] = Field(default_factory=list)
+    cwd: str = ""
+    health_url: str = ""
+    startup_timeout_seconds: float = Field(default=30.0, gt=0)
+    idle_shutdown_seconds: float = Field(default=1800.0, ge=0)
+    shutdown_grace_seconds: float = Field(default=3.0, gt=0)
+
+    @model_validator(mode="after")
+    def validate_service(self) -> Self:
+        if self.enabled and (not self.command or not self.command[0].strip()):
+            raise ValueError("enabled managed_service requires a command")
+        if not self.health_url and not self.enabled:
+            return self
+        error = "managed_service health_url must be a loopback HTTP URL without credentials, query or fragment"
+        if any(char.isspace() or ord(char) <= 32 or char in "\\?#\x7f" for char in self.health_url):
+            raise ValueError(error)
+        try:
+            url = urlsplit(self.health_url)
+            if (
+                url.scheme == "http"
+                and re.fullmatch(
+                    r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", url.netloc, re.IGNORECASE
+                )
+                and url.port != 0
+            ):
+                return self
+        except ValueError:
+            pass
+        raise ValueError(error)
+
+
 class EmbeddingConfig(_ConfigModel):
     enabled: bool = False
     provider: Literal["openai_compatible", "zhipu"] = "openai_compatible"
@@ -289,6 +323,7 @@ class EmbeddingConfig(_ConfigModel):
     timeout_seconds: float = Field(default=5.0, gt=0)
     max_retries: int = Field(default=1, ge=0)
     batch_size: int = Field(default=16, gt=0, le=64)
+    managed_service: ManagedLocalServiceConfig = Field(default_factory=ManagedLocalServiceConfig)
 
     @field_validator("base_url")
     @classmethod
@@ -327,6 +362,7 @@ class MemoryConfig(M2Config):
     idle_extract_seconds: float = Field(default=1800.0, ge=0)
     idle_extract_min_messages: int = Field(default=6, gt=0)
     m1_max_items: int = Field(gt=0)
+    m1_max_staged_items: int = Field(default=500, gt=0)
     m1_max_notes: int = Field(ge=0)
     note_max_chars: int = Field(gt=0)
     snapshot_enabled: bool = False
@@ -460,6 +496,7 @@ class StageSystemRules(_ConfigModel):
 
 class WebSubAgentConfig(_ConfigModel):
     enabled: bool = False
+    model: str = ""
     provider: Literal["tavily", "custom_http"] = "tavily"
     base_url: str | None = None
     api_key: str = Field(default="", repr=False, exclude=True)
@@ -470,11 +507,16 @@ class WebSubAgentConfig(_ConfigModel):
     fallback_ack: str = "我去查一下，稍等。"
 
 
+_DEFAULT_DRAW_SERVER_MODEL = "sd-cpp-local"
+
+
 class DrawSubAgentConfig(_ConfigModel):
     enabled: bool = False
+    model: str = ""
     backend: Literal["sd_cpp_server", "sd_cpp_cli"] = "sd_cpp_server"
     endpoint: str = "http://127.0.0.1:17860"
-    model: str = Field(default="sd-cpp-local", min_length=1)
+    server_model: str = Field(default=_DEFAULT_DRAW_SERVER_MODEL, min_length=1)
+    managed_service: ManagedLocalServiceConfig = Field(default_factory=ManagedLocalServiceConfig)
     require_empty_loras: bool = True
     default_width: int = Field(default=512, ge=256, multiple_of=64)
     default_height: int = Field(default=512, ge=256, multiple_of=64)
@@ -580,7 +622,7 @@ class BotProfile(_ConfigModel):
 
     def model_slots(self) -> dict[str, str | None]:
         """Explicit model assignments by execution stage."""
-        return {
+        slots: dict[str, str | None] = {
             "l2": self.chat_model_key,
             "l1b": self.gate_model_key,
             "l1c": self.reaction_model_key,
@@ -589,12 +631,15 @@ class BotProfile(_ConfigModel):
             "l4c": self.association_model_key,
             "l4d": self.dreaming_model_key,
             "activity": self.activity_model_key,
-            **(
-                {"subagents": self.subagents.model}
-                if self.subagents.enabled and self.subagents.model
-                else {}
-            ),
         }
+        if self.subagents.enabled:
+            if self.subagents.model:
+                slots["subagents"] = self.subagents.model
+            if self.subagents.web.enabled and self.subagents.web.model:
+                slots["subagents_web"] = self.subagents.web.model
+            if self.subagents.draw.enabled and self.subagents.draw.model:
+                slots["subagents_draw"] = self.subagents.draw.model
+        return slots
 
 
 class L1aConfig(_ConfigModel):
@@ -708,6 +753,7 @@ class M1Config(_ConfigModel):
 
     enabled: bool = False
     max_items: int | None = Field(default=None, gt=0)
+    max_staged_items: int = Field(default=500, gt=0)
     max_notes: int = Field(ge=0)
     note_max_chars: int = Field(gt=0)
     note_ttl_hours: float = Field(gt=0)
@@ -971,6 +1017,15 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
 
     m1, m2 = behavior.m1, behavior.m2
     l4a, l4b, l4c, l4d = behavior.l4a, behavior.l4b, behavior.l4c, behavior.l4d
+    subagents = behavior.subagents
+    draw = subagents.draw
+    # Older YAML used draw.model for the default sd.cpp server ID.
+    if (
+        draw.model == _DEFAULT_DRAW_SERVER_MODEL
+        and "server_model" not in draw.model_fields_set
+        and draw.model not in config.llm_models
+    ):
+        subagents = subagents.model_copy(update={"draw": draw.model_copy(update={"model": ""})})
     profile = BotProfile(
         bot_id="2" if strict else "1",
         self_id=bot.self_id,
@@ -1022,6 +1077,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
             **m2.model_dump(),
             enabled=m1.enabled,
             m1_max_items=behavior.m1_max_items,
+            m1_max_staged_items=m1.max_staged_items,
             m1_max_notes=m1.max_notes,
             note_max_chars=m1.note_max_chars,
             m1_note_ttl_hours=m1.note_ttl_hours,
@@ -1043,11 +1099,11 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         activity=ActivityConfig(**behavior.activity.model_dump(exclude={"model"})),
         activity_model_key=behavior.activity.model or None,
         image_gen=behavior.image_gen,
-        subagents=behavior.subagents,
+        subagents=subagents,
     )
     for stage, key in profile.model_slots().items():
         if key is not None and key not in config.llm_models:
-            field = f"{section}.{stage}.model"
+            field = f"{section}.{stage.replace('subagents_', 'subagents.')}.model"
             raise ConfigError(
                 f"{field} references missing llm_models slot {key!r}",
                 f"{field} 引用了未定义的模型槽 {key!r}。请核对 llm_models 下的槽名称。",

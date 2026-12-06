@@ -864,3 +864,31 @@ def test_async_callback_only_changes_tail_and_keeps_artwork(profile):
     for text in ("阿明", "先画一张图", "画完了", "artworks/final.png", "&lt;/tool_callback&gt;"):
         assert text in tail
     assert tail.count("</tool_callback>") == 1
+
+
+def test_snapshot_prefers_note_correction_fresh_recall_and_relevant_fact(
+    profile: BotProfile,
+) -> None:
+    profile.memory.m1_max_items = 4
+    profile.memory.memory_snapshot_max_tokens = 400
+    history = [_message(1, "昨天的桌游活动怎么安排的？", 0)]
+    memory = WarmMemory(
+        scratchpad=[
+            _scratch("桌游活动已在 M0", source_msg_ids=[history[0].last_msg_id], created_at=NOW),
+            _scratch("旧联想", origin="l4c_assoc"),
+            _scratch("昨天午餐吃寿司", created_at=NOW),
+            _scratch("今晚七点在桌游店碰面", cue_terms=["桌游活动"]),
+            _scratch("下周看电影", origin="m2_recalled", last_accessed_at=NOW),
+            _scratch("上一场是周日", corrected=True),
+            _scratch("问一问报名人数", origin="l2_note"),
+        ]
+    )
+    snapshot = ContextBuilder.prepare(profile, history, NOW, warm_memory=memory, token_budget=1600)
+    body = snapshot.zone_d1.split("\n", 1)[1].removesuffix("\n</working_memory>")
+    assert body.splitlines() == [
+        "[l2_note] 问一问报名人数",
+        "[l4a_fact] 上一场是周日",
+        "[m2_recalled] 下周看电影",
+        "[l4a_fact] 今晚七点在桌游店碰面",
+    ]
+    assert estimate_tokens(body) <= 160

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import signal
+import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,8 @@ from kairos.config import (
     BotProfile,
     CoalesceConfig,
     GlobalConfig,
+    LLMModelConfig,
+    ManagedLocalServiceConfig,
     OneBotWSConfig,
     PostgresConfig,
     ScheduleConfig,
@@ -153,6 +156,7 @@ class _RuntimeCase:
         bot_clients: Mapping[str, LLMClient] | None = None,
         *,
         registry: ToolRegistry | None = None,
+        activity_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.store = FakeStore()
         self.audit_records: asyncio.Queue[AuditRecord] = asyncio.Queue()
@@ -183,6 +187,7 @@ class _RuntimeCase:
             memory_store=self.store,
             tool_registry=registry,
             trace_store=self.traces,
+            activity_http_client=activity_http_client,
         )
 
     async def next_audit(self) -> AuditRecord:
@@ -198,8 +203,11 @@ async def make_case() -> AsyncIterator[Callable[[Sequence[BotProfile]], _Runtime
             bot_clients: Mapping[str, LLMClient] | None = None,
             *,
             registry: ToolRegistry | None = None,
+            activity_http_client: httpx.AsyncClient | None = None,
         ) -> _RuntimeCase:
-            case = _RuntimeCase(profiles, bot_clients, registry=registry)
+            case = _RuntimeCase(
+                profiles, bot_clients, registry=registry, activity_http_client=activity_http_client
+            )
             resources.push_async_callback(case.audit.drain)
             resources.push_async_callback(case.manager.shutdown)
             return case
@@ -1569,6 +1577,96 @@ async def test_failed_embedding_reload_closes_only_candidate_clients(
     assert manager._embedding_clients == {"first": old_client}
 
 
+@pytest.mark.parametrize("shared_slot", ["", "reasoning"])
+async def test_subagent_slots_keep_text_web_and_vision_draw_independent(
+    make_case, tmp_path, shared_slot
+) -> None:
+    profile = _profile()
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    profile.llm = {
+        profile.chat_model_key: LLMModelConfig(provider="openai", api_key="test", model="gpt-4o"),
+        "reasoning": LLMModelConfig(
+            provider="opencode_go",
+            api_key="test",
+            model="deepseek-v4.1-flash",
+            reasoning_model=True,
+        ),
+    }
+    profile.subagents.enabled = profile.subagents.web.enabled = profile.subagents.draw.enabled = (
+        True
+    )
+    profile.subagents.model = shared_slot
+    profile.subagents.web.model = "reasoning" if not shared_slot else ""
+    profile.subagents.draw.model = profile.chat_model_key if shared_slot else ""
+    async with httpx.AsyncClient() as http:
+        manager = make_case([profile], activity_http_client=http).manager
+        tools = manager.runtimes[1].async_tool_manager
+        assert tools.has_capacity(_GROUP, "web") and tools.has_capacity(_GROUP, "draw")
+        assert tools._runners["web"]._loop._model == "reasoning"
+        assert tools._runners["draw"]._loop._model == profile.chat_model_key
+
+        for runner in ("web", "draw"):
+            invalid = profile.model_copy(deep=True)
+            getattr(invalid.subagents, runner).model = "unknown-slot"
+            with pytest.raises(
+                ValueError, match=rf"Unknown model slot 'unknown-slot' for subagents_{runner}"
+            ):
+                await manager.reload_profiles([invalid], {})
+            assert manager.runtimes[1].async_tool_manager is tools
+
+
+async def test_reload_and_shutdown_reap_owned_inference_processes(make_case, monkeypatch, tmp_path):
+    profile = _profile()
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    profile.subagents.enabled = profile.subagents.draw.enabled = True
+    profile.memory.enabled = profile.memory.embedding.enabled = True
+    profile.memory.embedding.base_url = "http://127.0.0.1:18081/v1"
+    profile.memory.embedding.dimensions = 2
+    commands = [sys.executable, "-c", "import time; time.sleep(60)"]
+    embedding = ManagedLocalServiceConfig(
+        enabled=True,
+        command=commands,
+        health_url="http://127.0.0.1:18081/health",
+        idle_shutdown_seconds=0,
+    )
+    draw = ManagedLocalServiceConfig(
+        enabled=True,
+        command=commands,
+        health_url="http://127.0.0.1:17860/health",
+        idle_shutdown_seconds=0,
+    )
+    profile.memory.embedding.managed_service = embedding
+    profile.subagents.draw.managed_service = draw
+    ready = set()
+
+    async def respond(_transport, request):
+        if request.url.path == "/health":
+            status = 200 if request.url.port in ready else 503
+            ready.add(request.url.port)
+            return httpx.Response(status)
+        assert request.url.path == "/v1/embeddings"
+        return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    manager = make_case([profile]).manager
+    for close in (lambda: manager.reload_profiles([profile], {}), manager.shutdown):
+        embedding_service = manager._local_services[embedding.health_url]
+        draw_service = manager._local_services[draw.health_url]
+        assert embedding_service._process is draw_service._process is None
+        runners = manager.runtimes[1].async_tool_manager._runners
+        assert runners["draw"]._backend._service is draw_service
+        assert await manager._embedding_clients[profile.bot_id].embed(["hello"]) == [[1.0, 0.0]]
+        async with draw_service.use():
+            processes = [embedding_service._process, draw_service._process]
+            assert all(process is not None and process.returncode is None for process in processes)
+        await close()
+        assert all(process.returncode == -signal.SIGTERM for process in processes)
+        assert embedding_service._client.is_closed and draw_service._client.is_closed
+        ready.clear()
+
+
 async def test_three_compaction_failures_reset_the_runtime_context(make_case) -> None:
     profile = _profile()
     profile.trigger_mode = "mention_only"
@@ -1773,7 +1871,9 @@ async def test_async_tool_callback_keeps_group_live_and_does_not_reenter(
         ]
         assert origin_steps["postprocess"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
         assert origin_steps["dispatch"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
-        assert job_traces["tool_job"].steps[-1].detail["origin_trace_id"] == origin_traces[0].trace_id
+        assert (
+            job_traces["tool_job"].steps[-1].detail["origin_trace_id"] == origin_traces[0].trace_id
+        )
         assert callback_trace.steps[0].detail["origin_trace_id"] == origin_traces[0].trace_id
         await runtime.handle_tool_completion(waiting_job)
         assert case.sends.empty()

@@ -678,6 +678,9 @@ class AdminServer:
             origins = Counter(item.origin for item in items)
             m1 = {
                 "total_items": len(items),
+                "staged_count": sum(
+                    item.origin == "l4a_fact" and item.consolidated_at is None for item in items
+                ),
                 "max_items": config["m1_max_items"],
                 "estimated_tokens": sum(estimate_tokens(item.summary_text) for item in items),
                 "max_tokens": config["m1_snapshot_max_tokens"],
@@ -1034,6 +1037,7 @@ def _memory_config(profile: BotProfile) -> dict[str, Any]:
             include={
                 "enabled",
                 "m1_max_items",
+                "m1_max_staged_items",
                 "m1_max_notes",
                 "warm_trigger_messages",
                 "on_demand_recall_enabled",

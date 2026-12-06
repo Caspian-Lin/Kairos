@@ -11,7 +11,7 @@ import asyncpg
 
 from kairos.config import MemoryConfig, PostgresConfig
 from kairos.harness.compactor import clip_to_tokens
-from kairos.memory.provider import bound_scratchpad
+from kairos.memory.provider import bound_scratchpad, is_staged_fact
 from kairos.models import (
     AuditRecord,
     ConsolidatedUserImpression,
@@ -189,11 +189,26 @@ _USER_PRESENT = """
                  AND p.known_aliases @> jsonb_build_array(jsonb_build_object('group_id', $2::bigint)))
 """
 
+_STAGED_FACT = "consolidated_at IS NULL AND (origin = 'l4a_fact' OR corrected)"
+_PENDING_MESSAGES = """
+    WITH watermark AS (
+        SELECT receipt_id, covered_until_at
+        FROM memory_extraction_watermarks WHERE bot_id = $1 AND group_id = $2
+    )
+    SELECT m.* FROM group_messages AS m
+    WHERE m.bot_id = $1 AND m.group_id = $2
+      AND m.id > COALESCE((SELECT receipt_id FROM watermark), 0)
+      AND m.created_at > COALESCE(
+          (SELECT covered_until_at FROM watermark WHERE receipt_id IS NULL), '-infinity'
+      )
+"""
+
 _SCRATCHPAD_READ = f"""
     SELECT s.* FROM memory_scratchpad AS s
     LEFT JOIN memory_tree_nodes AS n ON n.id = s.source_node_id AND n.bot_id = s.bot_id
     WHERE s.bot_id = $1 AND s.scope_group_id = $2
-      AND (s.expires_at IS NULL OR s.expires_at > statement_timestamp())
+      AND (s.expires_at IS NULL OR s.expires_at > statement_timestamp()
+           OR (({_STAGED_FACT}) AND s.origin <> 'l2_note'))
       AND (s.source_node_id IS NULL OR (
         (n.status <> 'superseded' OR s.corrected) AND (
           (n.scope_type = 'group' AND n.scope_group_id = $2) OR
@@ -282,6 +297,16 @@ _TREE_EDGE_UPSERT = """
     RETURNING child_id
 """
 
+_MEMORY_VECTOR_NODES = """
+    FROM memory_tree_nodes
+    WHERE bot_id = $1 AND scope_type = $2 AND (scope_group_id = $3 OR owner_user_qq = $3)
+      AND status <> 'superseded' AND ($4::boolean OR status <> 'folded_archive')
+      AND (node_type = 'leaf' OR (node_type = 'topic' AND status = 'active'))
+      AND summary_text <> '' AND jsonb_typeof(embedding_json) = 'array'
+      AND embedding_json <> '[]'::jsonb
+"""
+_MEMORY_VECTOR_SIGNATURE = "SELECT count(*), max(updated_at) " + _MEMORY_VECTOR_NODES
+
 _TREE_CANDIDATES = """
     WITH RECURSIVE eligible AS NOT MATERIALIZED (
         SELECT * FROM memory_tree_nodes
@@ -321,6 +346,8 @@ _TREE_CANDIDATES = """
         UNION
         SELECT id FROM embedding_leaves
         UNION
+        SELECT id FROM eligible WHERE id = ANY($10::bigint[])
+        UNION
         SELECT id FROM matching_summaries
         UNION
         (SELECT id FROM eligible
@@ -338,9 +365,9 @@ _TREE_CANDIDATES = """
     SELECT node.* FROM candidates JOIN eligible AS node USING (id) ORDER BY node.id
 """
 
-MAX_ACTIVE_LEAVES_PER_TOPIC = 15
-COMPACT_BATCH_MIN = 4
-MIN_RETAINED_LEAVES_PER_TOPIC = 10
+MAX_ACTIVE_LEAVES_PER_TOPIC = 60
+COMPACT_BATCH_MIN = 8
+MIN_RETAINED_LEAVES_PER_TOPIC = 45
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,8 +932,10 @@ class PgStore:
         group_id: int,
         items: Sequence[MemoryScratchpadItem],
         config: MemoryConfig,
+        *,
+        watermark: MemoryExtractionWatermark | None = None,
     ) -> list[MemoryScratchpadItem]:
-        return await self._write_scratchpad(bot_id, group_id, items, config)
+        return await self._write_scratchpad(bot_id, group_id, items, config, watermark=watermark)
 
     async def replace_scratchpad(
         self,
@@ -953,7 +982,7 @@ class PgStore:
             now = datetime.now(UTC)
             await conn.execute(
                 "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
-                "AND expires_at <= $3",
+                f"AND expires_at <= $3 AND (origin = 'l2_note' OR NOT ({_STAGED_FACT}))",
                 bot_id,
                 group_id,
                 now,
@@ -963,7 +992,8 @@ class PgStore:
                 await conn.execute(
                     "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
                     "AND NOT (id = ANY($3::bigint[])) "
-                    "AND ($4::bigint[] IS NULL OR id = ANY($4::bigint[]))",
+                    "AND ($4::bigint[] IS NULL OR id = ANY($4::bigint[])) "
+                    f"AND NOT ({_STAGED_FACT})",
                     bot_id,
                     group_id,
                     kept,
@@ -972,8 +1002,12 @@ class PgStore:
             for item in items:
                 if not await _scratchpad_source_is_valid(conn, item):
                     raise ValueError("Scratchpad source is outside this group's memory scope")
-                text = clip_to_tokens(item.summary_text.strip(), config.memory_snapshot_max_tokens)
+                text = item.summary_text.strip()
                 expiry = item.expires_at
+                if is_staged_fact(item) and item.origin != "l2_note":
+                    expiry = None
+                else:
+                    text = clip_to_tokens(text, config.memory_snapshot_max_tokens)
                 if item.origin == "l2_note":
                     text = text[: config.note_max_chars]
                     maximum = item.created_at + timedelta(hours=config.m1_note_ttl_hours)
@@ -1029,7 +1063,8 @@ class PgStore:
 
     async def prune_expired_scratchpad(self, bot_id: str) -> int:
         status = await self._connected_pool().execute(
-            "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND expires_at <= statement_timestamp()",
+            "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND expires_at <= statement_timestamp() "
+            f"AND (origin = 'l2_note' OR NOT ({_STAGED_FACT}))",
             bot_id,
         )
         return int(status.split()[-1])
@@ -1049,16 +1084,37 @@ class PgStore:
         scoped = [msg for msg in messages if msg.bot_id == bot_id and msg.group_id == group_id]
         if not scoped:
             return [], None
-        pool = self._connected_pool()
-        rows = await pool.fetch(
-            "SELECT msg_id, id FROM group_messages WHERE bot_id = $1 AND group_id = $2 "
-            "AND msg_id = ANY($3::text[])",
-            bot_id,
-            group_id,
-            [msg.last_msg_id for msg in scoped],
-        )
-        receipts = {row["msg_id"]: row["id"] for row in rows}
-        previous = await pool.fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
+        async with (
+            self._connected_pool().acquire() as conn,
+            conn.transaction(readonly=True, isolation="repeatable_read"),
+        ):
+            through_id = await conn.fetchval(
+                "SELECT max(id) FROM group_messages WHERE bot_id = $1 AND group_id = $2 "
+                "AND msg_id = ANY($3::text[])",
+                bot_id,
+                group_id,
+                [msg.last_msg_id for msg in scoped],
+            )
+            if through_id is not None:
+                # Eviction batches can begin after a failed earlier extraction. Cover
+                # the persisted prefix before advancing past any of those receipts.
+                rows = await conn.fetch(
+                    _PENDING_MESSAGES + "AND m.id <= $3 ORDER BY m.id ASC LIMIT 60",
+                    bot_id,
+                    group_id,
+                    through_id,
+                )
+                if rows:
+                    marker = rows[-1]
+                    return [_normalized_message(row) for row in rows], MemoryExtractionWatermark(
+                        bot_id=bot_id,
+                        group_id=group_id,
+                        covered_until_msg_id=marker["msg_id"],
+                        covered_until_at=marker["created_at"],
+                        receipt_id=marker["id"],
+                    )
+                return [], None
+            previous = await conn.fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
         tail = []
         for message in scoped:
             next_marker = MemoryExtractionWatermark(
@@ -1066,33 +1122,29 @@ class PgStore:
                 group_id=group_id,
                 covered_until_msg_id=message.last_msg_id,
                 covered_until_at=message.latest_at,
-                receipt_id=receipts.get(message.last_msg_id),
             )
             if previous is None or _watermark_follows(next_marker, dict(previous)):
                 tail.append((message, next_marker))
         if not tail:
             return [], None
-        marker = max(tail, key=lambda pair: (pair[1].receipt_id or 0, pair[1].covered_until_at))[1]
+        marker = max(tail, key=lambda pair: pair[1].covered_until_at)[1]
         return [msg for msg, _ in tail], marker
 
     async def load_unextracted_messages(
         self, bot_id: str, group_id: int, limit: int
     ) -> list[NormalizedMessage]:
+        return await self.load_unextracted_messages_page(bot_id, group_id, limit)
+
+    async def load_unextracted_messages_page(
+        self, bot_id: str, group_id: int, limit: int
+    ) -> list[NormalizedMessage]:
         rows = await self._connected_pool().fetch(
-            """
-            SELECT m.* FROM group_messages AS m
-            LEFT JOIN memory_extraction_watermarks AS w USING (bot_id, group_id)
-            WHERE m.bot_id = $1 AND m.group_id = $2 AND (
-                w.bot_id IS NULL OR (w.receipt_id IS NOT NULL AND m.id > w.receipt_id)
-                OR (w.receipt_id IS NULL AND m.created_at > w.covered_until_at)
-            )
-            ORDER BY m.id DESC LIMIT $3
-            """,
+            _PENDING_MESSAGES + "ORDER BY m.id ASC LIMIT $3",
             bot_id,
             group_id,
             limit,
         )
-        return _restored_messages(rows)
+        return [_normalized_message(row) for row in rows]
 
     async def list_live_memory_groups(
         self, bot_id: str, allowed_groups: Sequence[int]
@@ -1177,6 +1229,28 @@ class PgStore:
         )
         return [_tree_row(row) for row in rows]
 
+    async def load_memory_tree_vector_signature(
+        self, bot_id: str, scope_type: MemoryScope, scope_id: int, *, deep_recall: bool = False
+    ) -> tuple[int, datetime | None]:
+        count, updated_at = await self._connected_pool().fetchrow(
+            _MEMORY_VECTOR_SIGNATURE, bot_id, scope_type, scope_id, deep_recall
+        )
+        return count, updated_at
+
+    async def load_memory_tree_vectors(
+        self, bot_id: str, scope_type: MemoryScope, scope_id: int, *, deep_recall: bool = False
+    ) -> tuple[tuple[int, datetime | None], list[tuple[int, list[float]]]]:
+        async with (
+            self._connected_pool().acquire() as conn,
+            conn.transaction(readonly=True, isolation="repeatable_read"),
+        ):
+            args = (bot_id, scope_type, scope_id, deep_recall)
+            count, updated_at = await conn.fetchrow(_MEMORY_VECTOR_SIGNATURE, *args)
+            rows = await conn.fetch("SELECT id, embedding_json " + _MEMORY_VECTOR_NODES, *args)
+        return (count, updated_at), [
+            (row["id"], _json_row(row, "embedding_json")["embedding_json"]) for row in rows
+        ]
+
     async def load_memory_tree_candidates(
         self,
         bot_id: str,
@@ -1188,6 +1262,7 @@ class PgStore:
         deep_recall: bool = False,
         has_embedding_query: bool = False,
         max_leaves: int = 128,
+        vector_seed_ids: Sequence[int] = (),
     ) -> tuple[list[MemoryTreeNode], list[MemoryTreeEdge]]:
         """Load recall candidates and all traversable paths to those candidates."""
         terms = list(dict.fromkeys(term.strip() for term in terms if term.strip()))
@@ -1206,6 +1281,7 @@ class PgStore:
                 deep_recall,
                 has_embedding_query,
                 max(0, max_leaves),
+                list(vector_seed_ids),
             )
             ids = [row["id"] for row in rows]
             edges = (
@@ -1467,7 +1543,7 @@ class PgStore:
                 return False
             if verdict == MemoryAttributionVerdict.CONTRADICTED:
                 await conn.execute(
-                    "UPDATE memory_tree_nodes SET status = 'superseded', updated_at = now() "
+                    "UPDATE memory_tree_nodes SET status = 'superseded', utility_score = 0, updated_at = now() "
                     "WHERE bot_id = $1 AND id = $2",
                     bot_id,
                     node_id,
@@ -1718,8 +1794,8 @@ async def _lock_memory(conn: asyncpg.Connection, bot_id: str, scope: str, scope_
 
 
 def _watermark_follows(candidate: MemoryExtractionWatermark, previous: dict[str, Any]) -> bool:
-    if candidate.receipt_id is not None and previous["receipt_id"] is not None:
-        return candidate.receipt_id > previous["receipt_id"]
+    if previous["receipt_id"] is not None:
+        return candidate.receipt_id is not None and candidate.receipt_id > previous["receipt_id"]
     return (
         candidate.covered_until_msg_id != previous["covered_until_msg_id"]
         and candidate.covered_until_at >= previous["covered_until_at"]
@@ -1839,7 +1915,8 @@ async def _age_memory_tree(
     bot_id, now = record.bot_id, record.created_at
     rows = await conn.fetch(
         """
-        SELECT e.parent_id, e.child_id, e.edge_cost, n.status, n.created_at, n.last_used_at, root.id AS root_id,
+        SELECT e.parent_id, e.child_id, e.edge_cost, n.status, n.created_at, n.last_used_at,
+               n.utility_score, root.id AS root_id,
                EXISTS (SELECT 1 FROM memory_tree_edges AS shortcut
                        WHERE shortcut.bot_id = e.bot_id AND shortcut.child_id = e.child_id
                          AND shortcut.edge_kind = 'shortcut') AS has_shortcut
@@ -1870,6 +1947,7 @@ async def _age_memory_tree(
     for row in rows:
         use_events = events.get(row["child_id"], [])
         cost = float(row["edge_cost"])
+        utility = float(row["utility_score"])
         last_used = row["last_used_at"]
         previous = None
         for event in use_events:
@@ -1877,13 +1955,15 @@ async def _age_memory_tree(
             if event["applied_at"] is None:
                 if verdict == MemoryAttributionVerdict.USED_POSITIVE:
                     cost = max(0.4, cost * 0.78)
+                    utility = min(10.0, utility + 1.0)
                     last_used = max(last_used or event["decided_at"], event["decided_at"])
                 elif verdict == MemoryAttributionVerdict.IGNORED and previous == verdict:
                     cost = min(18.0, cost + 0.6)
+                    utility = max(0.0, utility - 0.2)
             previous = verdict
         idle_days = (now - (last_used or row["created_at"])).days
-        if idle_days >= 7:
-            cost = min(18.0, cost + 0.4)
+        if idle_days >= 14:
+            cost = min(18.0, cost + 0.2)
         recent = [event["verdict"] for event in use_events if event["decided_at"] >= cutoff]
         hot = (
             recent.count(MemoryAttributionVerdict.USED_POSITIVE) >= 3
@@ -1893,7 +1973,7 @@ async def _age_memory_tree(
             "hot_shortcut"
             if hot
             else "folded_archive"
-            if cost >= 9.5 and idle_days >= 14
+            if cost >= 9.5 and (idle_days >= 30 or row["status"] == "folded_archive")
             else "active"
         )
         if (
@@ -1901,7 +1981,8 @@ async def _age_memory_tree(
             row["status"],
             row["last_used_at"],
             row["has_shortcut"],
-        ) == (round(cost, 5), status, last_used, hot):
+            float(row["utility_score"]),
+        ) == (round(cost, 5), status, last_used, hot, utility):
             continue
         changes.append(
             {
@@ -1911,6 +1992,7 @@ async def _age_memory_tree(
                 "edge_cost": round(cost, 5),
                 "status": status,
                 "hot_shortcut": hot,
+                "utility_score": utility,
             }
         )
         if record.mode == "dry_run":
@@ -1925,13 +2007,15 @@ async def _age_memory_tree(
             now,
         )
         await conn.execute(
-            "UPDATE memory_tree_nodes SET status = $3, last_used_at = $4, updated_at = $5 "
+            "UPDATE memory_tree_nodes SET status = $3, last_used_at = $4, updated_at = $5, "
+            "utility_score = $6 "
             "WHERE bot_id = $1 AND id = $2",
             bot_id,
             row["child_id"],
             status,
             last_used,
             now,
+            utility,
         )
         if hot:
             await _save_memory_edge(
@@ -2276,19 +2360,24 @@ async def _compact_topic(
         MemoryTreeEdge(bot_id=bot_id, parent_id=plan.topic_id, child_id=leaf.id, updated_at=now),
     )
     await conn.execute(
-        "UPDATE memory_tree_nodes SET status = 'superseded', superseded_by = $3, updated_at = $4 "
+        "UPDATE memory_tree_nodes SET status = 'folded_archive', superseded_by = NULL, updated_at = $3 "
         "WHERE bot_id = $1 AND id = ANY($2::bigint[])",
         bot_id,
         leaf_ids,
-        leaf.id,
         now,
     )
     await conn.execute(
-        "UPDATE memory_tree_edges SET edge_cost = 20, updated_at = $3 "
+        "UPDATE memory_tree_edges SET edge_cost = 12, updated_at = $3 "
         "WHERE bot_id = $1 AND child_id = ANY($2::bigint[])",
         bot_id,
         leaf_ids,
         now,
+    )
+    await conn.execute(
+        "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND source_node_id = ANY($2::bigint[]) "
+        "AND NOT corrected AND origin IN ('m2_recalled', 'l4c_assoc')",
+        bot_id,
+        leaf_ids,
     )
     await _update_topic(conn, _tree_row(topic), leaf, plan.topic_summary, plan.topic_embedding, now)
     return {**change, "new_leaf_id": leaf.id}

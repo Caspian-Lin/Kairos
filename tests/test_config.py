@@ -9,6 +9,7 @@ from kairos.config import (
     EmbeddingConfig,
     GateConfig,
     GlobalConfig,
+    ManagedLocalServiceConfig,
     OneBotWSConfig,
     load_bot_profile,
     load_global_config,
@@ -47,6 +48,40 @@ def test_onebot_forward_url_requires_wss_without_embedded_credentials(url: str) 
 def test_embedding_url_requires_plain_http_endpoint(url: str) -> None:
     with pytest.raises(ValueError, match="base_url"):
         EmbeddingConfig(base_url=url)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
+def test_managed_service_accepts_loopback_health_url(host: str) -> None:
+    config = ManagedLocalServiceConfig(
+        enabled=True, command=["server"], health_url=f"http://{host}:8000/health"
+    )
+    assert config.idle_shutdown_seconds == 1800
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "https://localhost:8000/health",
+        "http://127.0.0.2:8000/health",
+        "http://localhost.test:8000/health",
+        "http://user:secret@localhost:8000/health",
+        "http://localhost:8000/health?",
+        "http://localhost:8000/health#fragment",
+        "http://localhost:0/health",
+        "http://localhost:65536/health",
+        "http://[::1]extra:8000/health",
+    ],
+)
+def test_enabled_managed_service_requires_plain_loopback_health_url(url: str) -> None:
+    with pytest.raises(ValueError, match="health_url must be a loopback HTTP URL"):
+        ManagedLocalServiceConfig(enabled=True, command=["server"], health_url=url)
+
+
+@pytest.mark.parametrize("command", [[], ["  "]])
+def test_enabled_managed_service_requires_executable(command: list[str]) -> None:
+    with pytest.raises(ValueError, match="requires a command"):
+        ManagedLocalServiceConfig(enabled=True, command=command, health_url="http://localhost:80")
 
 
 def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> None:
@@ -114,6 +149,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
         "idle_extract_seconds": 1800.0,
         "idle_extract_min_messages": 6,
         "m1_max_items": 80,
+        "m1_max_staged_items": 500,
         "m1_max_notes": 3,
         "note_max_chars": 80,
         "snapshot_enabled": True,
@@ -278,6 +314,34 @@ def test_unknown_model_slot(config_tree: Path, stage: str) -> None:
         match=rf"bot\.anya\.{stage}\.model references missing llm_models slot 'unknown_model'",
     ):
         load_bot_profile(load_global_config(config_tree))
+
+
+@pytest.mark.parametrize("runner", ["web", "draw"])
+def test_subagent_model_slot_is_validated_when_enabled(config_tree: Path, runner: str) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    agents = settings["bot"]["anya"]["subagents"]
+    agents["enabled"] = True
+    agents[runner].update(enabled=True, model="unknown_model")
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    with pytest.raises(ValueError, match=rf"subagents\.{runner}\.model references missing"):
+        load_bot_profile(load_global_config(config_tree))
+    agents[runner]["enabled"] = False
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    assert (
+        f"subagents_{runner}" not in load_bot_profile(load_global_config(config_tree)).model_slots()
+    )
+
+
+def test_legacy_default_draw_server_model_loads_without_llm_slot(config_tree: Path) -> None:
+    settings = yaml.safe_load(config_tree.read_text(encoding="utf-8"))
+    agents = settings["bot"]["anya"]["subagents"]
+    agents["enabled"] = True
+    agents["draw"].update(enabled=True, model="sd-cpp-local")
+    del agents["draw"]["server_model"]
+    config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
+    profile = load_bot_profile(load_global_config(config_tree))
+    assert profile.subagents.draw.server_model == "sd-cpp-local"
+    assert profile.subagents.draw.model == "" and "subagents_draw" not in profile.model_slots()
 
 
 @pytest.mark.parametrize("preset", ("anya", "strict"))
@@ -504,6 +568,7 @@ def test_legacy_fields_are_rejected(
         ("l4a", {"epoch_trigger_messages": 30}, "epoch_soft_messages must be less"),
         ("l4a", {"target_summary_tokens": 49152}, "target_summary_tokens must be less"),
         ("m1", {"max_items": 2}, "max_notes must be less"),
+        ("m1", {"max_staged_items": 0}, "max_staged_items"),
         ("m1", {"max_items": None, "max_notes": 81}, "max_notes must be less"),
         ("m2", {"normal_budget": 31}, "normal_budget must be less"),
     ),
@@ -527,7 +592,9 @@ def test_stage_limits_follow_yaml_instead_of_old_caps(config_tree: Path) -> None
     behavior["l4a"]["max_retries"] = 8
     behavior["l4a"].update(idle_extract_seconds=0, idle_extract_min_messages=12)
     behavior["l4c"]["timeout_seconds"] = 15.0
-    behavior["m1"].update(max_items=28, max_notes=8, note_max_chars=80, snapshot_max_tokens=1200)
+    behavior["m1"].update(
+        max_items=28, max_staged_items=700, max_notes=8, note_max_chars=80, snapshot_max_tokens=1200
+    )
     behavior["m2"].update(
         on_demand_recall_enabled=False, on_demand_timeout_seconds=0.75, deep_recall_mode="tool"
     )
@@ -539,6 +606,7 @@ def test_stage_limits_follow_yaml_instead_of_old_caps(config_tree: Path) -> None
     assert profile.compaction.max_retries == 8
     assert profile.memory.associative_timeout_seconds == 15.0
     assert profile.memory.m1_max_items == 28
+    assert profile.memory.m1_max_staged_items == 700
     assert profile.memory.m1_max_notes == 8
     assert profile.memory.note_max_chars == 80
     assert profile.memory.memory_snapshot_max_tokens == 1200

@@ -5,10 +5,12 @@ import math
 from asyncio import sleep
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import httpx
 
 from kairos.config import EmbeddingConfig
+from kairos.runtime.local_service import ManagedLocalService
 
 logger = logging.getLogger(__name__)
 
@@ -21,12 +23,21 @@ type _Vector = tuple[float, ...]
 
 class OpenAICompatibleEmbeddingClient:
     def __init__(
-        self, config: EmbeddingConfig, *, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        config: EmbeddingConfig,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+        service: ManagedLocalService | None = None,
     ) -> None:
         self._config = config.model_copy()
+        self._service = service
         base_url = config.base_url.rstrip("/")
         self._url = base_url if base_url.endswith("/embeddings") else f"{base_url}/embeddings"
-        self._client = httpx.AsyncClient(timeout=config.timeout_seconds, transport=transport)
+        self._client = httpx.AsyncClient(
+            timeout=config.timeout_seconds,
+            transport=transport,
+            trust_env=httpx.URL(base_url).host not in {"127.0.0.1", "localhost", "::1"},
+        )
         self._cache: OrderedDict[_CacheKey, _Vector] = OrderedDict()
         self._dimensions = config.dimensions
 
@@ -71,6 +82,14 @@ class OpenAICompatibleEmbeddingClient:
         return [list(resolved[key]) for key in keys]
 
     async def _embed_batch(self, texts: list[str]) -> list[_Vector] | None:
+        try:
+            async with self._service.use() if self._service is not None else nullcontext():
+                return await self._request_batch(texts)
+        except RuntimeError as exc:
+            logger.warning("Embedding request failed (%s)", type(exc).__name__)
+            return None
+
+    async def _request_batch(self, texts: list[str]) -> list[_Vector] | None:
         config = self._config
         payload: dict[str, object] = {"model": config.model, "input": texts}
         if config.dimensions is not None:
@@ -112,7 +131,11 @@ class OpenAICompatibleEmbeddingClient:
             retries_remaining -= 1
 
     async def aclose(self) -> None:
-        await self._client.aclose()
+        try:
+            if self._service is not None:
+                await self._service.aclose()
+        finally:
+            await self._client.aclose()
 
 
 def _parse_vectors(body: object, count: int, dimensions: int | None) -> list[_Vector]:
@@ -152,7 +175,9 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     return max(-1.0, min(1.0, similarity))
 
 
-def build_embedding_client(config: EmbeddingConfig) -> OpenAICompatibleEmbeddingClient | None:
+def build_embedding_client(
+    config: EmbeddingConfig, *, service: ManagedLocalService | None = None
+) -> OpenAICompatibleEmbeddingClient | None:
     if not (config.enabled and config.model.strip() and config.base_url.strip()):
         return None
-    return OpenAICompatibleEmbeddingClient(config)
+    return OpenAICompatibleEmbeddingClient(config, service=service)

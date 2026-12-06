@@ -218,6 +218,8 @@ class AdaptiveMemoryStore(MemoryStore, Protocol):
         group_id: int,
         items: Sequence[MemoryScratchpadItem],
         config: MemoryConfig,
+        *,
+        watermark: MemoryExtractionWatermark | None = None,
     ) -> list[MemoryScratchpadItem]: ...
 
     async def replace_scratchpad(

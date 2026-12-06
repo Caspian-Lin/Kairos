@@ -14,6 +14,7 @@ from kairos.harness.compactor import clip_to_tokens, estimate_tokens
 from kairos.harness.postprocess import SILENT_ACTION, strip_chat_prefixes
 from kairos.harness.prompt_sections import system_rules_body
 from kairos.harness.thread_tracker import format_thread_board
+from kairos.memory.provider import render_scratchpad, scratchpad_line
 from kairos.models import (
     MAX_CHAT_IMAGES,
     AsyncToolName,
@@ -689,38 +690,39 @@ def _working_memory(
 ) -> str:
     lines: list[str] = []
     if profile.memory.snapshot_enabled:
-        seen_nodes: set[int] = set()
-        for item in memory.scratchpad:
-            if (
-                item.bot_id != profile.bot_id
-                or item.scope_group_id != group_id
-                or (item.expires_at is not None and _utc(item.expires_at) <= now)
-            ):
-                continue
-            if item.source_node_id is not None:
-                if item.source_node_id in seen_nodes:
-                    continue
-                seen_nodes.add(item.source_node_id)
-            lines.append(f"[{item.origin}] {item.summary_text}")
-            if len(lines) >= profile.memory.m1_max_items:
-                break
+        items = render_scratchpad(
+            [
+                item
+                for item in memory.scratchpad
+                if (item.bot_id, item.scope_group_id) == (profile.bot_id, group_id)
+            ],
+            history,
+            profile.memory,
+            now=now,
+            token_budget=budget,
+        )
+        lines = [scratchpad_line(item) for item in items]
         aliases = {
             message.sender_qq: message.sender_alias for message in history if not message.is_bot
         }
         rendered_norms = [line.rstrip("。.!！?？ ") for line in lines]
         for impression in memory.impressions:
+            if len(lines) >= profile.memory.m1_max_items:
+                break
             if (
                 impression.bot_id == profile.bot_id
                 and impression.group_id == group_id
                 and impression.user_qq in aliases
             ):
-                rendered = f"{aliases[impression.user_qq]}：{impression.impression_summary}"
+                rendered = escape(
+                    f"{aliases[impression.user_qq]}：{impression.impression_summary}", quote=False
+                )
                 norm = rendered.rstrip("。.!！?？ ")
                 if any(norm and norm in existing for existing in rendered_norms):
                     continue
                 lines.append(rendered)
                 rendered_norms.append(norm)
-    body = clip_to_tokens(escape("\n".join(lines), quote=False), budget)
+    body = clip_to_tokens("\n".join(lines), budget)
     return _render_system([("working_memory", body)]) if body.strip() else ""
 
 

@@ -26,10 +26,7 @@ def _preview_value(value: Any, *, max_str: int = 400) -> Any:
     if isinstance(value, list):
         return [_preview_value(item, max_str=160) for item in value[:8]]
     if isinstance(value, dict):
-        return {
-            str(k): _preview_value(v, max_str=max_str)
-            for k, v in list(value.items())[:12]
-        }
+        return {str(k): _preview_value(v, max_str=max_str) for k, v in list(value.items())[:12]}
     return str(value)[:max_str]
 
 

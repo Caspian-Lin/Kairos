@@ -22,6 +22,7 @@ from kairos.config import (
     BotProfile,
     GlobalConfig,
     LoggingConfig,
+    ManagedLocalServiceConfig,
     load_bot_profile,
     load_global_config,
 )
@@ -62,6 +63,7 @@ from kairos.protocols import (
     ToolSandboxProtocol,
 )
 from kairos.runtime.bot_instance import BotRuntime
+from kairos.runtime.local_service import ManagedLocalService
 from kairos.sandbox.workspace import BotWorkspaceSandbox
 from kairos.subagent.draw_agent import (
     GPU_DRAW_SLOT,
@@ -77,6 +79,15 @@ from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
+
+
+def _managed_local_service(
+    services: dict[str, ManagedLocalService], name: str, config: ManagedLocalServiceConfig
+) -> ManagedLocalService:
+    # Bots sharing an endpoint must share the active-use count as well.
+    if (service := services.get(config.health_url)) is None:
+        service = services[config.health_url] = ManagedLocalService(name, config)
+    return service
 
 
 async def _finish_context_change(
@@ -187,8 +198,13 @@ class MultiBotManager:
         self._context_operations = 0
         self._closing = False
         self._embedding_clients: dict[str, EmbeddingClient] = {}
+        self._local_services: dict[str, ManagedLocalService] = {}
         self.runtimes, self.memory_worker = self._build_runtimes(
-            profiles, bot_llm_clients or {}, slow_llm_clients or {}, self._embedding_clients
+            profiles,
+            bot_llm_clients or {},
+            slow_llm_clients or {},
+            self._embedding_clients,
+            self._local_services,
         )
 
     def _build_runtimes(
@@ -197,6 +213,7 @@ class MultiBotManager:
         bot_llm_clients: Mapping[str, LLMClient],
         slow_llm_clients: Mapping[str, LLMClient],
         embedding_clients: dict[str, EmbeddingClient],
+        local_services: dict[str, ManagedLocalService],
     ) -> tuple[dict[int, BotRuntime], AsyncMemoryWorker | None]:
         if not 1 <= len(profiles) <= 3:
             raise ValueError("Kairos requires between 1 and 3 active bot profiles.")
@@ -214,7 +231,14 @@ class MultiBotManager:
         }
         for profile in profiles:
             if profile.memory.enabled and profile.memory.embedding.enabled:
-                client = build_embedding_client(profile.memory.embedding)
+                config = profile.memory.embedding
+                if config.managed_service.enabled:
+                    service = _managed_local_service(
+                        local_services, f"{profile.bot_id}:embedding", config.managed_service
+                    )
+                    client = build_embedding_client(config, service=service)
+                else:
+                    client = build_embedding_client(config)
                 if client is not None:
                     embedding_clients[profile.bot_id] = client
         providers = {
@@ -261,13 +285,17 @@ class MultiBotManager:
                 if web.enabled and self._activity_http_client is not None:
                     runners["web"] = WebSubAgent(
                         workers[profile.bot_id],
-                        model,
+                        web.model or model,
                         web,
                         TavilySearchProvider(web, self._activity_http_client),
                     )
                 if profile.subagents.draw.enabled:
                     runner = self._build_draw_runner(
-                        profile, workers[profile.bot_id], model, workspace
+                        profile,
+                        workers[profile.bot_id],
+                        profile.subagents.draw.model or model,
+                        workspace,
+                        local_services,
                     )
                     if runner is not None:
                         runners["draw"] = runner
@@ -387,26 +415,39 @@ class MultiBotManager:
                     )
                 checked.append(BotProfile.model_validate(settings))
             for profile in checked:
-                if profile.llm and any(
-                    key is not None and key not in profile.llm
-                    for key in profile.model_slots().values()
-                ):
-                    raise ValueError("Unknown model slot in Bot profile")
+                for stage, key in profile.model_slots().items():
+                    if (
+                        key is not None
+                        and key not in profile.llm
+                        and (profile.llm or stage in {"subagents_web", "subagents_draw"})
+                    ):
+                        raise ValueError(f"Unknown model slot {key!r} for {stage}")
             embedding_clients: dict[str, EmbeddingClient] = {}
+            local_services: dict[str, ManagedLocalService] = {}
             try:
                 replacement = self._build_runtimes(
-                    checked, bot_llm_clients, slow_llm_clients or {}, embedding_clients
+                    checked,
+                    bot_llm_clients,
+                    slow_llm_clients or {},
+                    embedding_clients,
+                    local_services,
                 )
             except BaseException:
-                await self._stop_runtimes({}, None, embedding_clients)
+                await self._stop_runtimes({}, None, embedding_clients, local_services)
                 raise
-            previous = self.runtimes, self.memory_worker, self._embedding_clients
+            previous = (
+                self.runtimes,
+                self.memory_worker,
+                self._embedding_clients,
+                self._local_services,
+            )
             self._available.clear()
 
             async def replace() -> None:
                 await self._context_idle.wait()
                 self.runtimes, self.memory_worker = replacement
                 self._embedding_clients = embedding_clients
+                self._local_services = local_services
                 await self._stop_runtimes(*previous)
                 await self.start_tool_jobs()
                 activated = {
@@ -449,7 +490,12 @@ class MultiBotManager:
             await runtime.handle_group_poke(group_id)
 
     def _build_draw_runner(
-        self, profile: BotProfile, llm: LLMClient, model: str, workspace: BotWorkspaceSandbox | None
+        self,
+        profile: BotProfile,
+        llm: LLMClient,
+        model: str,
+        workspace: BotWorkspaceSandbox | None,
+        local_services: dict[str, ManagedLocalService],
     ) -> DrawSubAgent | None:
         config = profile.subagents.draw
         if workspace is None:
@@ -467,11 +513,17 @@ class MultiBotManager:
             self._draw_http_client = httpx.AsyncClient(
                 trust_env=False, timeout=httpx.Timeout(None, connect=5.0)
             )
+        service = (
+            _managed_local_service(local_services, f"{profile.bot_id}:draw", config.managed_service)
+            if config.managed_service.enabled
+            else None
+        )
         backend = SdCppServerBackend(
             config,
             self._draw_http_client,
             gpu_slot=GPU_DRAW_SLOT,
             max_file_bytes=profile.workspace.max_file_bytes,
+            service=service,
         )
         return DrawSubAgent(
             llm, model, config, backend, workspace, persona_prompt=profile.persona_prompt
@@ -482,8 +534,11 @@ class MultiBotManager:
             self._closing = True
             await self._context_idle.wait()
             embedding_clients, self._embedding_clients = self._embedding_clients, {}
+            local_services, self._local_services = self._local_services, {}
             try:
-                await self._stop_runtimes(self.runtimes, self.memory_worker, embedding_clients)
+                await self._stop_runtimes(
+                    self.runtimes, self.memory_worker, embedding_clients, local_services
+                )
             finally:
                 if self._draw_http_client is not None:
                     await self._draw_http_client.aclose()
@@ -493,8 +548,11 @@ class MultiBotManager:
         runtimes: Mapping[int, BotRuntime],
         worker: AsyncMemoryWorker | None,
         embedding_clients: Mapping[str, EmbeddingClient],
+        local_services: Mapping[str, ManagedLocalService],
     ) -> None:
         async with AsyncExitStack() as resources:
+            for service in local_services.values():
+                resources.push_async_callback(service.aclose)
             for client in embedding_clients.values():
                 resources.push_async_callback(client.aclose)
             if worker is not None:

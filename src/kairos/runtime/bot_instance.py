@@ -674,7 +674,7 @@ class BotRuntime:
         decision = self._gate_decisions.get(group_id) if group_id is not None else None
         latest_user = next((message for message in reversed(history) if not message.is_bot), None)
         tools = self._configured_tools()
-        memory = self._working_memory(session, history) if session else WarmMemory()
+        memory = self._working_memory(session) if session else WarmMemory()
         snapshot = self._prepare_context(group_id, history, memory, tools)
         return {
             **ContextBuilder.inspect_context(
@@ -1352,7 +1352,7 @@ class BotRuntime:
             if self._context_superseded(session, generation):
                 trace.end("skipped", on_demand_recalled=True, reason="context_reset")
                 return "CONTEXT_RESET"
-        memory = self._working_memory(session, history)
+        memory = self._working_memory(session)
         tools = self._configured_tools()
         recall_trace = (
             worker.last_recall_trace(profile.bot_id, group_id)
@@ -1563,7 +1563,7 @@ class BotRuntime:
             if self._context_superseded(session, generation):
                 trace.end("skipped", reason="context_reset", **recall_detail)
                 return "CONTEXT_RESET"
-            memory = self._working_memory(session, history)
+            memory = self._working_memory(session)
             snapshot = self._prepare_context(group_id, history, memory, tools, now=context_time)
             deep_recall_note = (
                 "深度记忆检索失败。" if error else f"已完成深度记忆检索，命中 {len(hits)} 条。"
@@ -1849,7 +1849,7 @@ class BotRuntime:
                     ctx_offset = max(0, round((ctx_started - started) * 1000))
                     set_operation_stage("callback_context")
                     history = list(session.buffer)
-                    memory = self._working_memory(session, history)
+                    memory = self._working_memory(session)
                     snapshot = self._prepare_context(
                         job.group_id, history, memory, self._configured_tools()
                     )
@@ -2574,14 +2574,12 @@ class BotRuntime:
             keep += 1
         return session.reset_context(keep_latest=keep)
 
-    def _working_memory(
-        self, session: GroupSession, history: list[NormalizedMessage]
-    ) -> WarmMemory:
+    def _working_memory(self, session: GroupSession) -> WarmMemory:
         memory = (
             self._memory_worker.get_warm_memory(
                 self.profile.bot_id,
                 session.group_id,
-                recent_messages=history,
+                render=False,
             )
             if self._memory_worker is not None
             else WarmMemory()
@@ -2612,9 +2610,7 @@ class BotRuntime:
     def _hot_context(
         self, session: GroupSession, history: list[NormalizedMessage], threads: list[ThreadSummary]
     ) -> tuple[WarmMemory, list[NormalizedMessage]]:
-        return self._working_memory(session, history).model_copy(
-            update={"threads": threads}
-        ), history
+        return self._working_memory(session).model_copy(update={"threads": threads}), history
 
     async def _react(
         self,

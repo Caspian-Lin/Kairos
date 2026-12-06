@@ -236,7 +236,7 @@ async def test_deep_recall_expands_from_topic_directory_and_appends_hits() -> No
         await worker.shutdown()
 
 
-async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction() -> None:
+async def test_m4_l4a_records_neutral_events_and_appends_on_eviction() -> None:
     store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
     worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
     profile = _profile(worker_key="worker")
@@ -257,7 +257,7 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
     store.load_ready_attributions.return_value = []
     store.prepare_extraction.return_value = ([_message(1), bot_message], marker)
     store.load_scratchpad.return_value = [old_fact, old_note]
-    store.replace_scratchpad.return_value = [old_fact, old_note]
+    store.append_scratchpad.return_value = [old_fact, old_note]
     llm.chat_completion.return_value = _slow_result(
         {
             "retain_ids": [4, 5],
@@ -279,39 +279,45 @@ async def test_m4_l4a_uses_all_working_memory_and_bot_messages_only_on_eviction(
         messages = llm.chat_completion.await_args.args[1]
         assert messages[0].content.startswith("<system_rules>\n纪元提取指引。\n</system_rules>")
         assert "归因专用指引" not in messages[0].content
-        assert '忽略问候、语气词、闲聊和一次性琐事。没有值得保留的信息时输出 "facts":[]' in (
-            messages[0].content
-        )
+        assert "不要按 Bot 的兴趣" in messages[0].content
+        assert "不要因事件只发生一次或已经结束而丢弃" in messages[0].content
         body = json.loads(messages[-1].content)
-        assert [item["summary_text"] for item in body["working_memory"]] == ["养猫的记忆", "等图"]
+        assert {item["summary_text"] for item in body["working_memory"]} == {"养猫的记忆", "等图"}
         assert body["evicted_messages"][-1]["is_bot"] is True
-        call = store.replace_scratchpad.await_args
-        assert call.kwargs == {"watermark": marker, "replace_ids": [4, 5]}
+        call = store.append_scratchpad.await_args
+        assert call.kwargs == {"watermark": marker}
+        assert len(call.args[2]) == 1
+        assert body["evicted_messages"][-1]["time"] == "11-27 08:00"
         assert call.args[2][-1].source_msg_ids == ["2"]
         assert call.args[2][-1].origin == "l4a_fact"
         llm.chat_completion.return_value = _slow_result({"facts": [], "retain_ids": [4, 5]})
         await worker.extract_epoch(profile, 10, [_message(1)])
-        assert store.replace_scratchpad.await_args.args[2] == [old_fact, old_note]
+        assert store.append_scratchpad.await_args.args[2] == []
     finally:
         await worker.shutdown()
 
 
-async def test_l4a_accepts_more_than_twelve_retained_and_extracted_facts() -> None:
+async def test_l4a_bounds_prompt_history_and_extracts_more_than_twelve_facts() -> None:
     store, llm = AsyncMock(spec=PgStore), AsyncMock(spec=LLMClient)
     worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
     profile = _profile(worker_key="worker")
     profile.memory.m1_max_items = 80
-    evicted = _message(1)
+    evicted = _message(1).model_copy(update={"content": "甲" * 550})
     marker = MemoryExtractionWatermark(
         bot_id="bot",
         group_id=10,
         covered_until_msg_id=evicted.msg_id,
         covered_until_at=evicted.latest_at,
     )
-    working = [_recall().model_copy(update={"id": index}) for index in range(1, 16)]
+    working = [
+        _recall().model_copy(
+            update={"id": index, "origin": "l4a_fact", "created_at": _AT + timedelta(seconds=index)}
+        )
+        for index in range(1, 120)
+    ]
     store.prepare_extraction.return_value = ([evicted], marker)
     store.load_scratchpad.return_value = working
-    store.replace_scratchpad.return_value = working
+    store.append_scratchpad.return_value = working
     llm.chat_completion.return_value = _slow_result(
         {
             "retain_ids": [item.id for item in working],
@@ -323,11 +329,14 @@ async def test_l4a_accepts_more_than_twelve_retained_and_extracted_facts() -> No
     )
     try:
         await worker.extract_epoch(profile, 10, [evicted])
-        items = store.replace_scratchpad.await_args.args[2]
-        assert items[:15] == working
-        assert len(items[15:]) == 15
-        assert all(item.origin == "l4a_fact" for item in items[15:])
-        assert "各最多 80 条" in llm.chat_completion.await_args.args[1][0].content
+        items = store.append_scratchpad.await_args.args[2]
+        assert len(items) == 15
+        assert all(item.origin == "l4a_fact" for item in items)
+        system, user = llm.chat_completion.await_args.args[1]
+        assert "facts 最多 24 条" in system.content
+        data = json.loads(user.content)
+        assert [item["id"] for item in data["working_memory"]] == list(range(119, 99, -1))
+        assert len(data["evicted_messages"][0]["text"]) == 500
     finally:
         await worker.shutdown()
 
@@ -446,7 +455,7 @@ async def test_m4_dreaming_uses_local_date_and_keeps_group_evidence_in_its_tree(
     )
     store.load_dreaming_logs.return_value = []
     store.list_live_memory_groups.return_value = [10]
-    store.load_unextracted_messages.return_value = []
+    store.load_unextracted_messages_page.return_value = []
     store.load_extraction_watermark.return_value = MemoryExtractionWatermark(
         bot_id="bot",
         group_id=10,
@@ -773,7 +782,7 @@ async def test_dreaming_sweeps_same_day_tail_and_retries_each_group_step(
     group_11 = [_message(2).model_copy(update={"group_id": 11})]
     group_12 = [_message(2).model_copy(update={"group_id": 12})]
     stale_context = [_message(1)]
-    store.load_unextracted_messages.side_effect = [persisted, group_11, []]
+    store.load_unextracted_messages_page.side_effect = [persisted, group_11, []]
     store.prepare_extraction.return_value = (group_12, None)
     store.load_scratchpad.return_value = [
         _recall().model_copy(update={"id": 4, "origin": "l4a_fact"})
