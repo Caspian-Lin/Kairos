@@ -1,6 +1,6 @@
-# 01｜Kairos（知时）架构演进与核心设计（2026-12-05 记忆 v2 修订版）
+# 01｜Kairos（知时）架构演进与核心设计（2026-12-06 记忆 v2.1 修订版）
 
-> **文档定位**：本目录（`Kairos_设计文档1202`）基于 Stage 1（M1~M4）真实群聊联调与隔离实测持续演进，聚焦当前最核心的工作：**门控参与度与自然节奏治理**、**常驻按需召回与 Collapsed Hybrid 混合检索的 `M0/M1/M2` 自进化记忆树**、**防膨胀 `L4` 慢脑闭环与零新增实体的树形跨群人物印象**、**Admin「记忆观测台」全链路可视化**，以及**跨轮次且同轮 `L1-b → L2` 共用前缀的 KV Cache 友好上下文架构**。
+> **文档定位**：本目录（`Kairos_设计文档1202`）基于 Stage 1（M1~M4）真实群聊联调与隔离实测持续演进，聚焦当前最核心的工作：**门控参与度与自然节奏治理**、**高召回中立事件记录与大容量 `M0/M1/M2` 自进化记忆树（含全库向量缓存与 Collapsed Hybrid 混合检索）**、**全天 M0 无遗漏覆盖的 `L4` 慢脑闭环与零新增实体的树形跨群人物印象**、**Admin「记忆观测台」全链路可视化**，以及**跨轮次且同轮 `L1-b → L2` 共用前缀的 KV Cache 友好上下文架构**。
 > - **排期边界**：**Phase 3（外部沙箱与社媒查帖）暂缓至 M5**，当前交付聚焦 Phase 0~2、记忆系统 v2 升级与 Admin 记忆观测台。
 > - **历史对照**：初版设计（[01 总览](../Kairos_设计文档/01_Kairos_总览与架构愿景.md)、[02 Stage 1 规划](../Kairos_设计文档/02_Kairos_Stage1_技术栈与2C4G工程实现规划.md)）完整保留作归档；Stage 2（30B MoE 微调与蒸馏）当前非重点，仅保留数据审计埋点接口。
 > - **配套工程文档**：[02_Kairos_Stage1_技术栈与2C4G工程实现规划.md](./02_Kairos_Stage1_技术栈与2C4G工程实现规划.md) · [M4 工单总览](../M4_WORK_ORDERS.md)
@@ -35,40 +35,14 @@ Kairos（知时）定位为**“在场群友型（Social Presence）+ 严格可�
 
 **`M0` 是单群唯一共享的原始对话底库与当前纪元状态**（PG `group_messages` + 内存只追加 `session.buffer` + 纪元 `<context_summary>`）。在每次触发进入共享上下文构建之前，运行时直接执行一次**常驻按需召回（On-Demand Recall）**，把与当前触发消息最相关的 `M2` 切片追加进 `M1` 尾部，再让 **`L1-b` 与 `L2` 消费完全一致的 `Zone A+B+C+D-1`**。
 
-```mermaid
-flowchart LR
-    Msg["L0 聚合与动态窗口"] --> L1a{"L1-a 确定性路由"}
-    L1a -->|"@Bot / 触发词"| OnDemand["常驻 On-Demand Recall\n(当前触发词 + 混合检索 M2 → 追加 M1)"]
-    L1a -->|"引用 Bot / 普通批次"| OnDemand
-
-    OnDemand --> Route{"直达还是进门控?"}
-    Route -->|"直达"| L2["L2 主模型\nCtx(L2) = A+B+C+D1(统一M1) + 阶段尾注"]
-    Route -->|"门控"| L1b["L1-b 单次动作计划\nCtx(L1-b) = A+B+C+D1(统一M1) + 门控尾注"]
-
-    L1b -->|"speak=false 且无表情"| EndS["记沉默至审计/Trace/Log\n(不写入 M0)"]
-    L1b -->|"react_intents 非空"| L1c["L1-c 批量贴表情\n(1次调用 + QFace/被动池)"]
-    L1c -->|"speak=false"| EndR["仅贴表情结束"]
-    L1c -->|"回执直传 (不回环 L1-b)"| L2
-    L1b -->|"speak=true 且无表情"| L2
-
-    L2 -->|"普通回复正文"| L3["L3 过期校验与发送"]
-    L2 -->|"<|tool:recall:检索词|>\n(同步阻塞)"| Deep["深挖 M2 (B_deep=30 + 自适应2跳 + 原话归档兜底)\n刷新 M1 后强制重调 L2 (最多1轮)"]
-    Deep --> L2
-    L2 -->|"<|act:silent|>"| Veto["主脑沉默否决"]
-    L2 -->|"回复末尾附 <|act:think:线索|>\n(异步零延迟)"| L4c["L4-c 后台自主多跳联想 (max_hops=3) → M1"]
-    L2 -->|"回复末尾附 <|act:note:≤80字便签|>"| NoteM1["写入 M1 短期目标/进度便签 (origin=l2_note)"]
-
-    L0Comp["Epoch 压缩 / 空闲静默 / 重置 / 04:00 扫尾"] -->|"Ctx(L4-a) = 完整M1 + 未抽取旧块"| L4a["L4-a 价值门控提炼 M1"]
-    L3 -->|"延迟批评估"| L4b["L4-b 事后效用归因"]
-    Night["每日凌晨 04:00"] --> L4d["L4-d Dreaming 合并/压缩/遗忘/树印象"]
-```
+> **主消息处理流程图（Draw.io）**：为避免大尺寸复杂流程图在 Markdown Mermaid 渲染器中出现节点遮挡与排版失真，主消息流水线图统一采用 Draw.io 维护，源文件见 [assets/kairos-flowchart.drawio](./assets/kairos-flowchart.drawio)（可使用 draw.io 桌面端、VS Code Draw.io 插件或 diagrams.net 打开编辑）。其余局部示意图（如下文 M2 记忆树图）继续保留 Mermaid。
 
 1. **5 段式 KV 前缀不变上下文布局**：
    **`M1` 工作台与所有瞬态尾注永远只拼在最后一条 `user` turn 尾部，绝不回写进 `M0` 历史**：
    * **`Zone A`（静态系统头）**：按阶段配置 `<system_rules>`，并包含 `<persona>` 和固定顺序的工具 Schema。
    * **`Zone B`（Epoch 纪元摘要）**：`M0` 最近一次整块压缩固化的 `<context_summary>`，纪元内不变。
    * **`Zone C`（严格只追加的 `M0` 对话历史）**：`user` 与 `assistant` 统一使用**前置绝对时间与编号头**（群友 `<#编号 [HH:MM] [U1:昵称]>`、Bot `<#编号 [HH:MM]>`，跨天 `[MM-DD HH:MM]`）+ 不可变静默线，使 Bot 随时准确掌握自己上一轮的发送时间并支持 `<回复 #编号>` 自引用；配合 `system_rules` 防模仿约束、`postprocess` 全量剥离（含前/尾标及裸 `<#40>`）与 `Zone D-2` 瞬态纠错提醒，根除上下文模仿放大。到水位一次性整块压缩最老部分，废除逐条左移与 `[-Xs]`。
-   * **`Zone D-1`（统一工作记忆台 `M1`）**：每次 `M2` 召回（含 On-Demand、深挖、联想）按 `source_node_id` 去重**尾追加**进 `M1`；活跃发言人的跨群 `user` 树 `Root` 印象在 `path_cost = 0` 锚定本群当前昵称并去重渲染。首次 `L1-b` 与 `L2` 共享按需召回后的工作记忆。共用模型槽、静态系统规则和工具一致且历史保持不变时，模型服务可以复用 `Zone A+B+C+D-1` 的前缀缓存。贴表情回执会追加历史，深挖重调会刷新工作记忆。
+   * **`Zone D-1`（统一工作记忆台 `M1` 渲染视图）**：`M1` 的**持久化事件暂存池**（`m1.max_staged_items=500`，只增不删等待 Dreaming）与**每轮注入视图**（受 `m1_max_items` 与 `2400 tok` 预算约束）彻底解耦。每次 `M2` 召回（含 On-Demand、深挖、联想）按 `source_node_id` 去重写入热缓存，渲染 `Zone D-1` 时优先保留 `l2_note`、纠错项与本轮刚召回的 `M2` 切片，再按与当前群聊的词项/实体相关性及新近度挑选当天未固化 `l4a_fact` 填入剩余预算；活跃发言人的跨群 `user` 树 `Root` 印象在 `path_cost = 0` 锚定本群当前昵称并去重渲染。首次 `L1-b` 与 `L2` 共享按需召回后的工作记忆，满足同槽与静态头一致时可复用 `Zone A+B+C+D-1` 前缀缓存。
    * **`Zone D-2`（阶段专属极短尾注）**：对 `L1-b` 为平衡后的门控判定指令（明确 `speak=false` 立即结束本轮、应发言时果断 `speak=true` 并克制贴表情）；对 `L2` 为当前本地时刻、L1-c 回执、可选 `L1-b gate_reason`、当前模式的同步深挖指令及必要时的单轮元信息防模仿纠错提醒。
 2. **`L2` 输出协议：`tool`（同步阻塞）与 `act`（异步/内联动作）的清晰分野**：
    为彻底消除轻量模型在“立刻查完再答”与“先回一句后台慢慢想”之间的语义混淆，协议从前缀上区分 **`<|tool:...|>`** 与 **`<|act:...|>`** 两类动作空间：
@@ -76,6 +50,7 @@ flowchart LR
    | 标记协议 | 语义类别 | 输出规则 | 执行时机与延迟影响 | 适用场景 |
    | :--- | :--- | :--- | :--- | :--- |
    | **`<|tool:recall:检索词|>`** *(兼容旧 `<|act:recall:...>`)* | **同步阻塞工具** | **单独输出**（不发正文） | 运行时阻塞执行 `recall_deep`（`B_deep=30` → 必要时内部轻量 2 跳钻取 → 无树命中降级查 `group_messages` 历史原话归档），刷新 `M1` 后立刻强制重调 L2（硬上限 1 轮） | 本轮**必须当场查清历史事实**才能答准，不能先糊弄过去 |
+   | **`<|tool:web:任务描述|>`** / **`<|tool:draw:绘画要求|>`** | **异步 SubAgent 工具** | 可单独或伴随简短开场白输出（无正文时用 `fallback_ack`） | 正文/回执立即发群，后台独立派发 `WebSubAgent`（Tavily 搜索+网页抓取，独立 `reasoning` 模型槽）或 `DrawSubAgent`（MOSS `sd-server` 出图+视觉模型自审，独立 `chat` 模型槽），完成后经 `<tool_callback>` 回流 L2 | 需要多轮联网查证、网页研读或迭代出图自审的耗时任务 |
    | **`<|act:think:线索|>`** | **异步后台多跳联想** | **禁止单独输出**，仅附在正常回复正文末尾 | 正文立即发群（**0ms 额外延迟**），后台 `L4-c` 慢脑自主运行 **1~3 跳迭代推理**（每跳携带 `found_so_far` 直至 `done=true`），串联出的隐式线索写入 `M1` 供后续轮次使用 | 当场先自然接一句，让大脑在后台顺藤摸瓜做跨跳联想 |
    | **`<|act:note:≤80字便签|>`** | **异步短期目标便签** | **禁止单独输出**，附在正常回复正文末尾 | 发群前剥离并直接写入自己的 `M1` `<working_memory>`（默认保留长 TTL、单条上限 80 字） | 接下短期目标、承诺待办、分步探索任务或记录当前进度 |
    | **`<|act:silent|>`** | 沉默否决 | 单独输出 | 终止本轮回复并记审计 | 主模型判断本轮不应插话 |
@@ -88,15 +63,15 @@ flowchart LR
 
 ---
 
-## 三、 `M0 / M1 / M2` 记忆系统 v2 与 `L4` 慢脑演进体系
+## 三、 `M0 / M1 / M2` 记忆系统 v2.1 与 `L4` 慢脑演进体系
 
-### 3.1 三层记忆与“零新增实体”的树形跨群人物印象
+### 3.1 三层记忆、M1 存算解耦与“零新增实体”的树形跨群人物印象
 
 | 记忆层级 | 载体、容量与生命周期 | 回答的核心问题 | 注入位置与关系 |
 | :--- | :--- | :--- | :--- |
 | **`M0` 原始对话与纪元缓冲** | `group_messages`（永久原文底库）+ `session.buffer`（默认 `40` 条）+ `context_summaries` | **“本群这一纪元聊了什么？原始聊天证据是什么？”** | 所有阶段共享底库；经视图渲染为 **Zone B + Zone C**；长期树节点通过 `source_msg_ids` 回溯原文 |
-| **`M1` 热盘短期记忆（唯一工作台）** | PG `memory_scratchpad`（四源：`l4a_fact` / `m2_recalled` / `l4c_assoc` / `l2_note`；条数上限默认 **`2 × M0 = 80` 条**，快照预算 **`2400 tok`**） | **“刚抽出的近期事实 + 本轮按需从 M2 调入的切片 + 短期自我便签是什么？”** | **统一且唯一地注入 Zone D-1**；默认关闭周期预热（`warm_trigger_messages=0`），改为触发前常驻 On-Demand 尾追加 |
-| **`M2` 自进化长期记忆树** | PG `memory_tree_nodes`（含 `embedding_json`）+ `memory_tree_edges` + `user_global_profiles`（零模型改名账本） | **“本群有哪些长期规则与经历？这个群友（跨群）给我的整体印象与偏好是什么？”** | 检索命中后尾追加进 **`M1`** 再经 **Zone D-1** 注入；**不再维护独立僵硬的人物卡流程** |
+| **`M1` 事件暂存池与热工作台** | PG `memory_scratchpad`（四源：`l4a_fact` / `m2_recalled` / `l4c_assoc` / `l2_note`）。**存储与注入解耦**：未固化 `l4a_fact`/纠错项按只增不删暂存至 Dreaming（安全上限 **`max_staged_items=500`**，不再因 2400 tok 或换话题被物理删除）；`Zone D-1` 注入视图严格受 **`m1_max_items`（默认 `2×M0=80`）** 与 **`2400 tok`** 预算裁剪 | **“今天群里提到过哪些有信息量的事件？与当前话题最相关的近期事实、M2 切片与短期便签是什么？”** | **统一经相关性 + 新近度裁剪后注入 Zone D-1**；默认关闭周期预热（`warm_trigger_messages=0`），改为触发前常驻 On-Demand 召回 |
+| **`M2` 大容量自进化长期记忆树** | PG `memory_tree_nodes`（含 `embedding_json`）+ `memory_tree_edges` + `user_global_profiles`（零模型改名账本） | **“群友们过去提到过哪些事件、经历、规则与梗？这个群友（跨群）给我的整体印象与偏好是什么？”** | 全库向量缓存 + 语料级 BM25F 混合检索命中后写入 **`M1`** 热缓存再经 **Zone D-1** 注入；**不再维护独立僵硬的人物卡流程** |
 
 * **为什么取消独立“人物卡”，收敛为“零新增实体的树形跨群印象”？**
   * 每个群友天然拥有一颗以不可变 `(bot_id, user_qq)` 为作用域的 **`scope_type = 'user'` 个人记忆树**。
@@ -122,21 +97,21 @@ flowchart TB
 ```
 
 1. **细节与宏观两不误**：在 `budget` 可达范围内，**活跃叶子与带 `summary_text` 的父级 `topic` 节点同时参与混合打分**（`topic` 乘 `0.85` 特异性系数，且若某主题的子叶已排名更高则自动去重跳过父主题）。问具体细节直达叶子，问宏观模糊印象可命中父级概括。
-2. **语料级 BM25F + 混合相关度与连续重排**：词法层采用零依赖的**语料级 BM25F + 群内领域词典**（保留 `5080`、`苔鲸-47Q9` 等型号代号、按字段加权与真实 IDF 压低高频水词），融合父 Topic `cue_terms`、实体 `entity_qqs` 与可插拔语义向量余弦（支持本地 `llama.cpp` 运行 `bge-base-zh-v1.5` / `Qwen3-Embedding-0.6B`，自动拼接 `query_prefix` 与安全截断，高于 `min_similarity` 才计入），再按连续公式重排：
+2. **全库轻量向量缓存 + 语料级 BM25F 连续重排**：词法层采用零依赖的**语料级 BM25F + 群内领域词典**（保留 `5080`、`苔鲸-47Q9` 等型号代号、按字段加权与真实 IDF 压低高频水词）；向量层通过进程内 `array('f')` 轻量向量缓存与 `math.sumprod` 在全库范围内精确选出 Top-48 语义种子节点（彻底消除旧版超过 128 条叶子后“仅靠近期排序截断旧记忆”的盲区，零 `pgvector` 扩展依赖），接入本地 `llama.cpp` 运行 `bge-base-zh-v1.5`（768d，`query_prefix` + `max_input_chars=450` + `min_similarity=0.58`，本地 loopback 自动绕过系统代理），再按连续公式重排：
    `effective_score = relevance - 0.03 * path_cost + min(0.15, max(0, utility_score) * 0.02)`
-   彻底替代早期字典序硬排，实现高实用热捷径自然领先、过冷分支在 `path_cost > B_normal` 自动剪枝的自然遗忘。
+   彻底替代早期字典序硬排，实现高实用热捷径自然领先、过冷分支在 `path_cost > B_normal` 自动退入冷档且仍可深挖的自然遗忘。
 3. **深挖双模式与实测结论**：`m2.deep_recall_mode` 支持 `action`（`<|tool:recall:...>` 同步阻塞深挖并重调 L2，兼容旧 `<|act:recall:...>`）、`tool`（常驻 Function Calling `deep_recall_memory`）与 `off`。真实 Gemini 3.5 Flash-Lite 隔离 A/B 实测表明：**`anya` 伴聊预设下 `action` 模式（`<|tool:recall:...>`）准确、更快、完整保留口语人设且零标记泄漏，而原生 Function Calling `tool` 模式与 `<|act:...|>` 混用时 3 轮中有 2 轮把内部调用语法泄入正文**；因此默认设为 `action`（`strict` 工具型预设按需可单独切 `tool`）。
 
-### 3.3 `L4` 慢脑层：防膨胀治理、空闲抽取与可控树体积
+### 3.3 `L4` 慢脑层：高召回事件记录、全天无遗漏补扫与大容量 M2 治理
 
-为防止长期运行后出现“AI 废话 Dreaming 膨胀”和树结构失控，记忆 v2 为 `L4` 建立了明确的价值门控与有界压缩机制：
+为保证群聊中有信息量的事件能被尽可能完整地沉淀并在日后稳定召回，记忆 v2.1 将 `L4` 从早期“强过滤助手型提炼”升级为**高召回中立记录 + 全量覆盖入库 + 冷档保留细节**的治理闭环：
 
-| `L4` 子阶段 | 触发时机 | 核心职责与防膨胀护栏 |
+| `L4` 子阶段 | 触发时机 | 核心职责与防漏/治理护栏 |
 | :--- | :--- | :--- |
-| **`L4-a` 价值门控提取**（`M0 → M1`） | ① `M0` Epoch 压缩淘汰旧块；② **群空闲静默**（默认 `idle_extract_seconds=1800s` 且未抽取 `>= 6` 条，缩短低频群等待）；③ 手动重置前；④ 凌晨 `04:00` 差量扫尾 | **写入价值门控**：只抽持久事实/规则、明确约定/承诺、稳定个人偏好与纠错，主动过滤寒暄与水群（无干货输出空数组）；同步生成含同义词、上位类别与口语别称的 `cue_terms`。 |
-| **`L4-b` 事后效用归因** | L3 回复发出后等待 `1~3` 条人类消息或超时后批量异步评估 | 针对本轮注入的 `M2` 切片裁决 `used_positive` / `ignored` / `contradicted`，为 `L4-d` 提供客观调权账本；`contradicted` 立即从热缓存清除。 |
-| **`L4-c` 多跳后台联想与深挖改写** | ① 回复末尾附 `<|act:think:线索|>` 触发**后台自主多跳联想（`max_hops=3`）**；② `recall_deep` 首轮 0 命中或仅命中粗粒度 `topic` 时触发 **1 步轻量主题目录改写** | 后台多跳每轮携带 `found_so_far` 与已查词自主决定 `done: true/false`，零延迟串联隐式关联写入 `M1`；同步深挖受超时约束，必要时再自动降级检索 `group_messages` 历史原话归档兜底。 |
-| **`L4-d` Dreaming 离线治理** | 每日本地 `04:00`（带微抖动，支持 `dry_run` / `active` 与手工触发） | ① **差量扫尾 + 按群重试隔离**：按 `watermark` 对比未抽取原文（修复同日尾块漏扫），单群模型抖动自动退避重试不拖垮全盘。<br>② **防回声室 + `drop_ids` 丢弃**：跳过未纠错的 `m2_recalled`，低价值/瞬时草稿经 `drop_ids` 标已处理不再反复评估。<br>③ **Topic 复用 + Top-24 冲突覆盖**：优先挂入 `existing_topics` 并更新父级 `summary_text` 与聚合 `cue_terms`；按相关性召回 Top-24 既有叶子支持 `merge` 或 `supersede`（旧事实标 `superseded`、`edge_cost=20`）。<br>④ **有界体积有损压缩**：单 Topic 活跃非捷径叶子超过 **15 条**时，保留最新/高效用至少 10 条及全部 `hot_shortcut`，将其余老旧叶子压缩为 1 条阶段概括叶，旧叶标 `superseded` 退出活跃集（保留最多 40 条 `source_msg_ids` 回溯 `group_messages` 原文）。<br>⑤ **向量落库 + 个人树 `Root` 印象提炼**：批量写入新节点 Embedding（`dry_run` 不调 Embedding 省成本），并更新个人树 `Root.summary_text`。<br>⑥ **确定性调权遗忘**：`used_positive` (`*0.78`, 下限 `0.4`)、连续 `>=2` 次 `ignored` (`+0.6`)、7 天未用 (`+0.4`)、`>=9.5` 且 14 天未用折叠为 `folded_archive`、30 天 `>=3` 次正向建 Root `shortcut`（`0.8`）。 |
+| **`L4-a` 中立高召回事件记录**（`M0 → M1`） | ① `M0` Epoch 压缩淘汰旧块；② **群空闲静默**（默认 `idle_extract_seconds=1800s` 且未抽取 `>= 6` 条）；③ 手动重置前；④ 凌晨 `04:00` 正向分页全量补扫 | **中立客观记录（不以 Bot 兴趣或相关性过滤）**：全面记录群友提到的事件、经历、生活/工作/游戏动态、观点结论、实体提及、计划约定、习惯偏好与纠错，保留一次性已发生事件，仅过滤纯寒暄、表情、单字语气词与刷屏；每条入参附本地时间 `[MM-DD HH:MM]` 且正文上限放宽至 `500` 字；采用**只增不删追加写** + 原子推进 `watermark`，不再用 `retain_ids` 删除旧待固化事实。 |
+| **`L4-b` 事后效用归因** | L3 回复发出后等待 `1~3` 条人类消息或超时后批量异步评估 | 针对本轮注入的 `M2` 切片裁决 `used_positive` / `ignored` / `contradicted`，为 `L4-d` 提供客观调权账本并真正写回节点 `utility_score`；`contradicted` 立即清热缓存并将 `utility_score` 归零。 |
+| **`L4-c` 多跳后台联想与深挖改写** | ① 回复末尾附 `<|act:think:线索|>` 触发**后台自主多跳联想（`max_hops=3`）**；② `recall_deep` 首轮 0 命中或仅命中粗粒度 `topic` 时触发 **1 步轻量主题目录改写** | 后台多跳每轮携带 `found_so_far` 与已查词自主决定 `done: true/false`，零延迟串联隐式关联写入 `M1`；同步深挖受超时约束，可穿透 `folded_archive` 冷档并自动降级检索 `group_messages` 历史原话归档兜底。 |
+| **`L4-d` Dreaming 离线治理** | 每日本地 `04:00`（带微抖动，支持 `dry_run` / `active` 与手工触发） | ① **正向分页全量补扫 + 按群重试隔离**：改用 `ORDER BY m.id ASC` 正向分页（每页 20–60 条，最多 20 页/群）补扫全天全部未抽取 M0，彻底杜绝超 80 条漏扫；仅跳过最后不足满页且 `30s` 内仍在活跃发言的尾巴。<br>② **每 16 条分片规划 + 放宽 `drop_ids`**：按每批 16 条将 `eligible` M1 条目分片送入规划，批次间共享新增 `existing_topics` 与拟建叶子防重复；明确保留一次性已发生事件写入群树（单条概要上限 `280` 字），`drop_ids` 仅剔除完全重复无增量或误抽水词；提交后统一清理已固化溢出项刷新热缓存。<br>③ **Topic 复用 + Top-24 冲突覆盖**：优先挂入 `existing_topics` 并更新父级 `summary_text` 与聚合 `cue_terms`；仅在明确纠正/取代同一事实时才 `supersede`（`edge_cost=20`）。<br>④ **大容量冷档归档（保留细节）**：单 Topic 活跃非捷径叶子超过 **60 条**时（保留至少 **45 条**及全部 `hot_shortcut`，单批 `>= 8` 条），将老旧叶子压缩为 1 条阶段概括叶，同时把原细粒度叶子标为 **`folded_archive`（`edge_cost=12.0`）而非 `superseded` 销毁**——常规召回无噪音，`deep_recall` 仍可查回原事件细节。<br>⑤ **向量落库 + 个人树 `Root` 印象提炼**：批量写入新节点 Embedding（`dry_run` 零向量开销），并更新个人树 `Root.summary_text`。<br>⑥ **放慢老化 + 写回 `utility_score`**：`used_positive`（`edge_cost*0.78`, `utility+1.0` 上限 `10.0`）、连续 `>=2` 次 `ignored`（`+0.6`, `utility-0.2` 下限 `0.0`）、**14 天未用**开始缓慢衰减（`+0.2`/日）、`>=9.5` 且 **30 天未用**折叠为 `folded_archive`、30 天 `>=3` 次正向建 Root `shortcut`（`0.8`）。 |
 
 ---
 
@@ -163,6 +138,8 @@ Admin Web 围绕**“一眼聚焦核心决策与概况，按需展开直达原�
 
 ## 五、 Stage 1 演进路线图（M4/记忆 v2 vs M5）
 
-* **已完成（M4 + 记忆系统 v2）**：双预设单路径收敛、动态合并窗口、5 段式 KV 复用、常驻 On-Demand Recall、M1=`2×M0`、`<|tool:recall:...>` 同步阻塞深挖（含内部自适应 2 跳与 `group_messages` 原话归档兜底）、`<|act:think:...>` 回复附带式后台多跳联想（`max_hops=3`）、`<|act:note:...>` 短期目标追踪、零依赖语料级 BM25F + 领域词典词项引擎、Collapsed Hybrid + 本地 llama.cpp / 智谱可插拔 Embedding（支持 `query_prefix` 与 `max_input_chars` 安全截断）、富语义 `caption` 表情库与来信 QQ 表情语义化、防膨胀 Dreaming 压缩、零实体树形跨群人物印象、Admin 记忆观测台与消息流水线详情重构。
-* **后续可选优化与 M5 延后项**：
+* **已完成（M4 + 记忆系统 v2.1 + 本地托管与推理分工）**：
+  * **交互与记忆内核**：双预设单路径收敛、动态合并窗口、5 段式 KV 复用、常驻 On-Demand Recall、M1 存算解耦（`max_staged_items=500` 只增不删暂存池 + `2400 tok` 相关性裁剪渲染视图）、L4-a 中立高召回事件记录员、Dreaming 正向分页全量补扫与每 16 条分片入库、单 Topic 60 叶大容量与冷档保留细节（`folded_archive` 可深挖）、`utility_score` 归因写回与放慢老化、全库 `array('f')` 轻量向量缓存（消除 128 叶子盲区）+ 本地 `llama.cpp` `bge-base-zh-v1.5` 纯 CPU 零显存实测适配（含 loopback `trust_env=False`）、`<|tool:recall:...>` 同步阻塞深挖、`<|tool:web/draw:...>` 异步 SubAgent 工具、`<|act:think:...>` 后台多跳联想、`<|act:note:...>` 短期目标追踪、富语义 `caption` 表情库、Admin 记忆观测台（含 `staged_count`）与消息流水线详情重构。
+  * **本地 AI 服务按需托管与云端推理模型分工**：新增 `ManagedLocalService` 由 Kairos 统一按需启停本地 `llama-server (bge-base-zh-v1.5)` 与 `sd-server (MOSS-Image)`（缓存命中不唤醒、外部已运行直接复用、使用中引用计数防打断、闲置 30 分钟自动停机释放内存/显存，热重载与退出时完整回收）；接入 **OpenCode Go 订阅端点**（`https://opencode.ai/inference/go/openai/v1`，非按量计费 `/zen/v1`）与 `deepseek-v4.1-flash`，新增 `reasoning_model: true` 将槽位 `max_tokens` 设为下限防止思维链截断正文；支持 `subagents.web.model` 与 `subagents.draw.model` 独立配置（`l4a`/`l4b`/`l4d`/`subagents.web` 使用 `reasoning` 推理槽，`l1b`/`l1c`/`l4c` 保持低延迟 `gate`，`l2` 与 `subagents.draw` 视觉自审保持 `chat`）。
+* **后续规划与 M5 延后项**：
   * **M5（Phase 3 外部沙箱）**：外部沙箱隔离队列、X/小红书分层查帖、远程图片 SSRF 安全管道与闲时主动分享。
