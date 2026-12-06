@@ -4,7 +4,7 @@ import type { ApiClient } from "../api";
 import { ContextActions } from "../components/ContextActions";
 import { ContextInspector } from "../components/ContextInspector";
 import type { RequestContext, StatusPayload } from "../types";
-import { exactGroupId, groupIdsForBot } from "../utils";
+import { exactGroupId, formatGroupLabel, groupIdsForBot, groupNamesForStatus } from "../utils";
 
 interface ContextPreviewViewProps {
   api: ApiClient;
@@ -32,6 +32,7 @@ export function ContextPreviewView({
   const [revision, setRevision] = useState(0);
   const bot = status?.bots.find((item) => item.bot_id === selectedBot);
   const groupIds = groupIdsForBot(bot);
+  const groupNames = groupNamesForStatus(status, selectedBot);
   const requestedGroup = groupIds.includes(groupId) ? groupId : groupIds[0] ?? "";
   const activeGroupIds = new Set(bot?.groups.map(exactGroupId));
   const group = bot?.groups.find((item) => exactGroupId(item) === requestedGroup);
@@ -121,7 +122,7 @@ export function ContextPreviewView({
             {groupIds.length === 0 && <option value="">暂无可选群</option>}
             {groupIds.map((id) => (
               <option key={id} value={id}>
-                {id}{activeGroupIds.has(id) ? "" : " · 暂无会话"}
+                {formatGroupLabel(id, groupNames)}{activeGroupIds.has(id) ? "" : " · 暂无会话"}
               </option>
             ))}
           </select>
@@ -135,13 +136,14 @@ export function ContextPreviewView({
       {bot && group && (
         <div className="panel panel-pad context-group-status">
           <div className="chips-row" aria-label="活动群上下文状态">
-            <strong>群 {requestedGroup}</strong>
+            <strong>{formatGroupLabel(requestedGroup, groupNames, "群")}</strong>
             <span>{group.buffered_messages} 条缓存消息</span>
             <span>{result?.total_tokens != null || group.estimated_input_tokens != null ? "主模型输入" : "缓冲"}
               约 {(result?.total_tokens ?? group.estimated_input_tokens ?? group.estimated_tokens).toLocaleString()} tok
             </span>
           </div>
-          <ContextActions key={`${bot.bot_id}:${requestedGroup}`} api={api} botId={bot.bot_id} groupId={requestedGroup} onUpdated={refresh} />
+          <ContextActions key={`${bot.bot_id}:${requestedGroup}`} api={api} botId={bot.bot_id}
+            groupId={requestedGroup} groupLabel={formatGroupLabel(requestedGroup, groupNames, "群")} onUpdated={refresh} />
         </div>
       )}
 

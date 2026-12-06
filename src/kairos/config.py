@@ -221,6 +221,15 @@ class EmojiCatalogConfig(_ConfigModel):
     refresh_interval_hours: int = Field(gt=0)
     inject_limit: int = Field(gt=0)
     fail_cooldown_days: int = Field(gt=0)
+    whitelist_limit: int = Field(default=16, ge=8, le=24)
+
+
+class ReactionCooldownConfig(_ConfigModel):
+    window_seconds: float = Field(default=300.0, gt=0)
+    max_per_window: int = Field(default=2, gt=0)
+    min_human_messages_between: int = Field(default=3, ge=0)
+    same_emoji_cooldown_seconds: float = Field(default=600.0, ge=0)
+    max_per_turn: int = Field(default=1, gt=0)
 
 
 class RateLimitConfig(_ConfigModel):
@@ -242,6 +251,7 @@ class GateConfig(_ConfigModel):
     """Runtime settings for the gate call and reaction history."""
 
     enabled: bool = False
+    enable_gate_reactions: bool = False
     decision_prompt: str = ""
     recent_messages_limit: int = Field(gt=0)
     timeout_seconds: float = Field(gt=0)
@@ -345,6 +355,7 @@ class EmbeddingConfig(_ConfigModel):
 class M2Config(_ConfigModel):
     """Recall limits and traversal budgets. Zero recall counts omit that source."""
 
+    isolation_mode: Literal["strict_group", "scoped_shared"] = "strict_group"
     warm_trigger_messages: int = Field(default=0, ge=0)
     max_notes_recalled: int = Field(ge=0)
     max_impressions_recalled: int = Field(ge=0)
@@ -411,7 +422,16 @@ class ScheduleConfig(_ConfigModel):
         return value
 
 
+class MediaConfig(_ConfigModel):
+    recall_limit: int = Field(default=4, ge=0, le=200)
+    sticker_collect_enabled: bool = False
+    sticker_review_model: str = ""
+    sticker_collect_cooldown_seconds: float = Field(default=60.0, ge=0)
+    web_find_ttl_hours: int = Field(default=336, gt=0)
+
+
 class WorkspaceConfig(_ConfigModel):
+    media: MediaConfig = Field(default_factory=MediaConfig)
     enabled: bool = False
     root_dir: str = Field(min_length=1)
     max_file_bytes: int = Field(gt=0)
@@ -512,6 +532,7 @@ _DEFAULT_DRAW_SERVER_MODEL = "sd-cpp-local"
 
 class DrawSubAgentConfig(_ConfigModel):
     enabled: bool = False
+    autonomous_cooldown_seconds: float = Field(default=3600.0, ge=0)
     model: str = ""
     backend: Literal["sd_cpp_server", "sd_cpp_cli"] = "sd_cpp_server"
     endpoint: str = "http://127.0.0.1:17860"
@@ -591,8 +612,10 @@ class BotProfile(_ConfigModel):
     trigger_names: list[str] = Field(default_factory=list)
     debug_groups: list[int] = Field(default_factory=list)
     allowed_groups: list[int] = Field(default_factory=list)
+    group_names: dict[int, str] = Field(default_factory=dict)
     llm: dict[str, LLMModelConfig] = Field(default_factory=dict)
     chat_model_key: str
+    action_protocol: Literal["text_tags", "native_tools"] = "text_tags"
     subagents: SubAgentsConfig = Field(default_factory=SubAgentsConfig)
     gate_model_key: str | None = None
     reaction_model_key: str | None = None
@@ -610,6 +633,7 @@ class BotProfile(_ConfigModel):
     empty_reply_fallback: str = ""
     coalesce: CoalesceConfig
     emoji_catalog: EmojiCatalogConfig
+    reaction_cooldown: ReactionCooldownConfig = Field(default_factory=ReactionCooldownConfig)
     rate_limit: RateLimitConfig
     stale_check: StaleCheckConfig
     gate: GateConfig
@@ -664,6 +688,7 @@ class L1bConfig(_ConfigModel):
     """Model gate. Timeouts are seconds. Retries apply only before response headers."""
 
     enabled: bool = False
+    enable_gate_reactions: bool = False
     model: str = ""
     system_rules: str = ""
     reminder: str = ""
@@ -689,12 +714,14 @@ class L1cConfig(_ConfigModel):
     timeout_seconds: float = Field(gt=0)
     recent_messages_limit: int = Field(gt=0)
     catalog: EmojiCatalogConfig
+    cooldown: ReactionCooldownConfig = Field(default_factory=ReactionCooldownConfig)
 
 
 class L2Config(_ConfigModel):
     """Main model, tools and output handling. Similarity is between zero and one."""
 
     model: str = Field(min_length=1)
+    action_protocol: Literal["text_tags", "native_tools"] = "text_tags"
     system_rules: str = ""
     reminder: str = ""
     enabled_tools: list[str] = Field(default_factory=list)
@@ -808,6 +835,7 @@ class BotConfig(_ConfigModel):
     preset: BotPreset
     self_id: int = Field(gt=0, lt=2**63)
     allowed_groups: list[Annotated[int, Field(gt=0, lt=2**63)]] = Field(default_factory=list)
+    group_names: dict[int, str] = Field(default_factory=dict)
     anya: BotPresetConfig | None = None
     strict: BotPresetConfig | None = None
 
@@ -1045,6 +1073,7 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         persona_prompt=behavior.persona_prompt,
         llm=config.llm_models,
         allowed_groups=bot.allowed_groups,
+        group_names=bot.group_names,
         trigger_names=behavior.l1a.trigger_names,
         trigger_mode="all_with_veto" if behavior.l1a.ambient_without_gate else "mention_only",
         rate_limit=RateLimitConfig(peer_bot_max_turns=behavior.l1a.peer_bot_max_turns),
@@ -1059,7 +1088,9 @@ def load_bot_profile(config: GlobalConfig) -> BotProfile:
         reaction_model_key=behavior.l1c.model or None,
         reaction_timeout_seconds=behavior.l1c.timeout_seconds,
         emoji_catalog=behavior.l1c.catalog,
+        reaction_cooldown=behavior.l1c.cooldown,
         chat_model_key=behavior.l2.model,
+        action_protocol=behavior.l2.action_protocol,
         enabled_tools=behavior.l2.enabled_tools,
         debug_groups=behavior.l2.debug_groups,
         reply_max_bubbles=behavior.l2.max_reply_bubbles,

@@ -282,6 +282,34 @@ async def test_context_preview_uses_the_active_profile_and_real_group_session(ad
             assert response.status == 400
 
 
+async def test_status_and_history_return_redacted_group_names(admin, monkeypatch) -> None:
+    server, url, _ = admin
+    runtime = server.manager.get_runtime("1")
+    group_id = 2**53 + 1
+    runtime._group_names[group_id] = f"测试群 {_TOKEN}"
+    await runtime._get_session(group_id)
+    store = Mock(spec=PgStore)
+    store.list_history_groups.return_value = [group_id, 42]
+    monkeypatch.setattr(server.manager, "_store", store)
+    async with ClientSession(headers=_AUTH) as client:
+        async with client.get(f"{url}/api/status?workspace=0") as response:
+            assert response.status == 200
+            (bot,) = (await response.json())["bots"]
+            assert bot["group_names"] == {str(group_id): "测试群 [REDACTED]"}
+            (group,) = bot["groups"]
+            assert group["group_id_text"] == str(group_id)
+            assert group["group_name"] == "测试群 [REDACTED]"
+        async with client.get(f"{url}/api/bots/1/history/groups") as response:
+            assert response.status == 200
+            assert await response.json() == {
+                "group_ids": [str(group_id), "42"],
+                "groups": [
+                    {"group_id": str(group_id), "group_name": "测试群 [REDACTED]"},
+                    {"group_id": "42", "group_name": None},
+                ],
+            }
+
+
 async def test_group_selection_includes_configured_groups_without_synthesizing_dialogue(
     admin,
 ) -> None:

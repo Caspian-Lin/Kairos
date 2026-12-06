@@ -193,6 +193,26 @@ def test_async_standalone_ack_and_malformed_tags() -> None:
     )
 
 
+def test_draw_subagent_tags_attribute_the_initiator():
+    for variant, initiator in (
+        ("self:", "bot_autonomous"),
+        ("req:", "user_request"),
+        ("", "user_request"),
+    ):
+        result = process_llm_output(f"有个想法。<|tool:draw:{variant}雨夜:小猫|>", [])
+        [tool] = result.async_tools
+        assert (tool.name, tool.text, tool.initiator) == ("draw", "雨夜:小猫", initiator)
+        assert result.content == "有个想法。"
+    assert not process_llm_output("<|tool:draw:self: |>", []).async_tools
+
+
+def test_reply_target_stays_independent_of_inline_reaction():
+    result = process_llm_output("<回复 #2> 辛苦了 <|act:react:#1:抱抱|>", [])
+    assert result.action.action is ActionType.REPLY and result.content == "辛苦了"
+    assert result.reply_reference == "#2"
+    assert result.action.target_msg_id == "#1" and result.action.emoji_id == "抱抱"
+
+
 def test_double_angle_bracket_prefix_on_tool_and_reply() -> None:
     acks = {"draw": "开画啦。"}
     res = process_llm_output("<<|tool:draw:蓝色虎鲸娘|>", [], async_tool_acks=acks)

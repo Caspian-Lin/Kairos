@@ -3,18 +3,20 @@
 import errno
 import json
 import os
+import re
 import stat
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_SH, flock
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
 from kairos.config import WorkspaceConfig
 from kairos.models import WorkspaceCategory, WorkspaceFileEntry
 
-_CATEGORIES: tuple[WorkspaceCategory, ...] = ("artworks", "stickers", "notes")
+_CATEGORIES: tuple[WorkspaceCategory, ...] = ("artworks", "stickers", "notes", "media")
 _INDEX = ".index.json"
 _OPEN_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _OPEN_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -57,7 +59,7 @@ def _path_parts(rel_path: str) -> tuple[WorkspaceCategory, list[str]]:
         or len(os.fsencode(rel_path)) > _MAX_REL_PATH_BYTES
         or not all(_valid_component(part) for part in parts)
     ):
-        raise WorkspacePathError("Expected a path under artworks, stickers, or notes")
+        raise WorkspacePathError("Expected a path under artworks, stickers, notes, or media")
     return category, parts
 
 
@@ -258,6 +260,21 @@ class BotWorkspaceSandbox:
         caption: str = "",
         tags: Sequence[str] = (),
     ) -> WorkspaceFileEntry:
+        return self._write_file(rel_path, data, caption=caption, tags=tags)
+
+    def write_content_addressed(
+        self, data: bytes, extension: str, *, caption: str = "", tags: Sequence[str] = ()
+    ) -> tuple[str, WorkspaceFileEntry]:
+        extension = "." + extension.lower().removeprefix(".")
+        if not re.fullmatch(r"\.[a-z0-9]{1,10}", extension):
+            raise WorkspacePathError("Invalid content-addressed file extension")
+        digest = sha256(data).hexdigest()
+        rel_path = f"media/{digest[:2]}/{digest}{extension}"
+        return digest, self._write_file(rel_path, data, caption=caption, tags=tags, reuse=True)
+
+    def _write_file(
+        self, rel_path: str, data: bytes, *, caption: str, tags: Sequence[str], reuse: bool = False
+    ) -> WorkspaceFileEntry:
         category, parts = _path_parts(rel_path)
         if len(data) > self._config.max_file_bytes:
             raise WorkspaceQuotaError("Workspace file exceeds the per-file quota")
@@ -279,6 +296,12 @@ class BotWorkspaceSandbox:
                 with suppress(FileNotFoundError):
                     info = os.stat(name, dir_fd=parent, follow_symlinks=False)
                     _check_file(info, self._config.max_file_bytes)
+                    if reuse:
+                        if _read_bytes(parent, name, self._config.max_file_bytes) != data:
+                            raise WorkspacePathError(
+                                "Content-addressed file does not match its digest"
+                            )
+                        return index.get(rel_path) or self._entry(category, rel_path, info)
                 entry = WorkspaceFileEntry(
                     category=category,
                     rel_path=rel_path,

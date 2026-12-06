@@ -2,8 +2,40 @@ from copy import deepcopy
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 import yaml
+
+from kairos.config import LLMModelConfig
+from kairos.llm.router import LLMRouter
+
+
+@pytest.fixture
+async def trace_router():
+    routers = []
+
+    def create(slot: str, content: str) -> LLMRouter:
+        def complete(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "trace-model",
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 27, "completion_tokens": 13},
+                },
+            )
+
+        router = LLMRouter(
+            {slot: LLMModelConfig(provider="openai", model="trace-model", api_key="test-key")},
+            transport=httpx.MockTransport(complete),
+        )
+        routers.append(router)
+        return router
+
+    yield create
+
+    for router in routers:
+        await router.aclose()
 
 
 class FakeStore:

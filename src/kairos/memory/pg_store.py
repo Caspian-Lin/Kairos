@@ -18,8 +18,10 @@ from kairos.models import (
     ContextSummary,
     DreamingAuditRecord,
     EmojiCatalogEntry,
+    GroupEmojiStats,
     InspirationItem,
     InspirationStatus,
+    MediaAsset,
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
     MemoryExtractionWatermark,
@@ -212,7 +214,7 @@ _SCRATCHPAD_READ = f"""
       AND (s.source_node_id IS NULL OR (
         (n.status <> 'superseded' OR s.corrected) AND (
           (n.scope_type = 'group' AND n.scope_group_id = $2) OR
-          (n.scope_type = 'user' AND s.owner_user_qq = n.owner_user_qq AND ({_USER_PRESENT}))
+          (NOT $3::boolean AND n.scope_type = 'user' AND s.owner_user_qq = n.owner_user_qq AND ({_USER_PRESENT}))
         )
       ))
     ORDER BY s.id
@@ -222,7 +224,7 @@ _SOURCE_SCOPE = f"""
     SELECT scope_type, owner_user_qq, status, node_type FROM memory_tree_nodes AS n
     WHERE bot_id = $1 AND id = $3 AND (
         (scope_type = 'group' AND scope_group_id = $2) OR
-        (scope_type = 'user' AND ({_USER_PRESENT}))
+        (NOT $4::boolean AND scope_type = 'user' AND ({_USER_PRESENT}))
     )
 """
 
@@ -397,26 +399,74 @@ class TopicCompaction:
 _INSERT_INSPIRATION = """
     INSERT INTO inspiration_queue (
         bot_id, source, external_id, summary, inner_thought, url, media_relpath,
-        score, topics, status, created_at, expires_at
+        score, topics, status, created_at, expires_at, media_asset_id
     )
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     ON CONFLICT (bot_id, source, external_id) DO NOTHING
 """
 
-_RECALL_INSPIRATIONS = """
-    SELECT * FROM inspiration_queue
-    WHERE bot_id = $1 AND status = 'latent' AND expires_at > statement_timestamp()
-      AND topics && $2::text[]
-    ORDER BY score DESC, created_at DESC, id DESC
+_MEDIA_VISIBLE = """
+    m.visibility <> 'quarantined'
+    AND (m.expires_at IS NULL OR m.expires_at > statement_timestamp())
+    AND (m.visibility = 'bot_public' OR m.origin_group_id = {group})
+"""
+
+_MEDIA_COLUMNS = tuple(name for name in MediaAsset.model_fields if name != "id")
+_MEDIA_IMMUTABLE = {"bot_id", "sha256", "origin_group_id", "created_at"}
+_UPSERT_MEDIA = f"""
+    INSERT INTO media_assets ({", ".join(_MEDIA_COLUMNS)})
+    VALUES ({", ".join(f"${index}" for index in range(1, len(_MEDIA_COLUMNS) + 1))})
+    ON CONFLICT (bot_id, sha256, COALESCE(origin_group_id, 0)) DO UPDATE
+    SET {", ".join(f"{name} = EXCLUDED.{name}" for name in _MEDIA_COLUMNS if name not in _MEDIA_IMMUTABLE)}
+    RETURNING *
+"""
+
+_INSPIRATION_DELIVERABLE = f"""
+    i.status = 'latent' AND i.expires_at > statement_timestamp()
+    AND ({{group}}::bigint IS NULL OR (
+        NOT EXISTS (
+            SELECT 1 FROM inspiration_group_deliveries AS d
+            WHERE d.bot_id = i.bot_id AND d.group_id = {{group}} AND d.inspiration_id = i.id
+        )
+        AND (i.media_asset_id IS NULL OR EXISTS (
+            SELECT 1 FROM media_assets AS m WHERE m.bot_id = i.bot_id AND m.id = i.media_asset_id
+              AND {_MEDIA_VISIBLE}
+        ))
+        AND (i.media_asset_id IS NOT NULL OR i.media_relpath IS NULL OR (
+            EXISTS (
+                SELECT 1 FROM media_assets AS m
+                WHERE m.bot_id = i.bot_id AND m.rel_path = i.media_relpath
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM media_assets AS m
+                WHERE m.bot_id = i.bot_id AND m.rel_path = i.media_relpath AND NOT ({_MEDIA_VISIBLE})
+            )
+        ))
+    ))
+"""
+
+_RECALL_INSPIRATIONS = f"""
+    SELECT i.* FROM inspiration_queue AS i
+    WHERE i.bot_id = $1 AND {_INSPIRATION_DELIVERABLE.format(group="$4")}
+      AND i.topics && $2::text[]
+    ORDER BY i.score DESC, i.created_at DESC, i.id DESC
     LIMIT $3
 """
 
-_PICK_INSPIRATION = """
-    SELECT * FROM inspiration_queue
-    WHERE bot_id = $1 AND status = 'latent' AND expires_at > statement_timestamp()
-      AND score >= $2
-    ORDER BY score DESC, created_at DESC, id DESC
+_PICK_INSPIRATION = f"""
+    SELECT i.* FROM inspiration_queue AS i
+    WHERE i.bot_id = $1 AND {_INSPIRATION_DELIVERABLE.format(group="$3")}
+      AND i.score >= $2
+    ORDER BY i.score DESC, i.created_at DESC, i.id DESC
     LIMIT 1
+"""
+
+_MARK_GROUP_INSPIRATION = f"""
+    INSERT INTO inspiration_group_deliveries (bot_id, group_id, inspiration_id, status)
+    SELECT i.bot_id, $4, i.id, $3 FROM inspiration_queue AS i
+    WHERE i.bot_id = $1 AND i.id = $2 AND {_INSPIRATION_DELIVERABLE.format(group="$4")}
+    ON CONFLICT DO NOTHING
+    RETURNING inspiration_id
 """
 
 _MARK_INSPIRATION = """
@@ -440,6 +490,9 @@ _EXPIRE_INSPIRATIONS = """
           AND expires_at <= statement_timestamp()
           AND expires_at > statement_timestamp() - INTERVAL '7 days'
         RETURNING id
+    ), cleared_deliveries AS (
+        DELETE FROM inspiration_group_deliveries AS d USING purged AS p
+        WHERE d.bot_id = $1 AND d.inspiration_id = p.id
     )
     SELECT (SELECT count(*) FROM expired) + (SELECT count(*) FROM purged)
 """
@@ -491,8 +544,8 @@ class PgStore:
             INSERT INTO tool_jobs (
                 id, bot_id, group_id, tool_name, status, request_text, requester_qq,
                 requester_alias, origin_msg_id, origin_context_generation, origin_seq,
-                workspace_dir, created_at, expires_at
-            ) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                workspace_dir, created_at, expires_at, initiator
+            ) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
             """,
             job.id,
             job.bot_id,
@@ -507,6 +560,7 @@ class PgStore:
             job.workspace_dir,
             job.created_at,
             job.expires_at,
+            job.initiator,
         )
 
     async def mark_tool_job_running(self, job: ToolJobRecord) -> bool:
@@ -822,6 +876,37 @@ class PgStore:
         )
         return [EmojiCatalogEntry.model_validate(dict(row)) for row in rows]
 
+    async def load_group_emoji_stats(self, bot_id: str) -> list[GroupEmojiStats]:
+        rows = await self._connected_pool().fetch(
+            "SELECT * FROM group_emoji_stats WHERE bot_id = $1", bot_id
+        )
+        return [GroupEmojiStats.model_validate(dict(row)) for row in rows]
+
+    async def increment_group_emoji_stats(self, bot_id: str, delta: GroupEmojiStats) -> None:
+        await self._connected_pool().execute(
+            """
+            INSERT INTO group_emoji_stats (
+                bot_id, group_id, emoji_id, emoji_type, human_use_count, bot_use_count,
+                positive_feedback_count, negative_feedback_count, last_used_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (bot_id, group_id, emoji_id, emoji_type) DO UPDATE SET
+                human_use_count = group_emoji_stats.human_use_count + EXCLUDED.human_use_count,
+                bot_use_count = group_emoji_stats.bot_use_count + EXCLUDED.bot_use_count,
+                positive_feedback_count = group_emoji_stats.positive_feedback_count + EXCLUDED.positive_feedback_count,
+                negative_feedback_count = group_emoji_stats.negative_feedback_count + EXCLUDED.negative_feedback_count,
+                last_used_at = GREATEST(group_emoji_stats.last_used_at, EXCLUDED.last_used_at)
+            """,
+            bot_id,
+            delta.group_id,
+            delta.emoji_id,
+            delta.emoji_type,
+            delta.human_use_count,
+            delta.bot_use_count,
+            delta.positive_feedback_count,
+            delta.negative_feedback_count,
+            delta.last_used_at,
+        )
+
     async def save_emoji_catalog_entry(self, bot_id: str, entry: EmojiCatalogEntry) -> None:
         await self._connected_pool().execute(
             """
@@ -922,8 +1007,10 @@ class PgStore:
         )
         return [ConsolidatedUserImpression.model_validate(dict(row)) for row in rows]
 
-    async def load_scratchpad(self, bot_id: str, group_id: int) -> list[MemoryScratchpadItem]:
-        rows = await self._connected_pool().fetch(_SCRATCHPAD_READ, bot_id, group_id)
+    async def load_scratchpad(
+        self, bot_id: str, group_id: int, *, strict_group: bool = False
+    ) -> list[MemoryScratchpadItem]:
+        rows = await self._connected_pool().fetch(_SCRATCHPAD_READ, bot_id, group_id, strict_group)
         return [MemoryScratchpadItem.model_validate(dict(row)) for row in rows]
 
     async def append_scratchpad(
@@ -934,8 +1021,11 @@ class PgStore:
         config: MemoryConfig,
         *,
         watermark: MemoryExtractionWatermark | None = None,
+        strict_group: bool | None = None,
     ) -> list[MemoryScratchpadItem]:
-        return await self._write_scratchpad(bot_id, group_id, items, config, watermark=watermark)
+        return await self._write_scratchpad(
+            bot_id, group_id, items, config, watermark=watermark, strict_group=strict_group
+        )
 
     async def replace_scratchpad(
         self,
@@ -967,7 +1057,10 @@ class PgStore:
         replacing: bool = False,
         replace_ids: Sequence[int] | None = None,
         watermark: MemoryExtractionWatermark | None = None,
+        strict_group: bool | None = None,
     ) -> list[MemoryScratchpadItem]:
+        if strict_group is None:
+            strict_group = config.isolation_mode == "strict_group"
         if any((item.bot_id, item.scope_group_id) != (bot_id, group_id) for item in items):
             raise ValueError("Scratchpad items must belong to the requested bot and group")
         if watermark is not None and (watermark.bot_id, watermark.group_id) != (bot_id, group_id):
@@ -977,7 +1070,7 @@ class PgStore:
             if watermark is not None:
                 row = await conn.fetchrow(_LOAD_EXTRACTION_WATERMARK, bot_id, group_id)
                 if row is not None and not _watermark_follows(watermark, dict(row)):
-                    rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id)
+                    rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id, strict_group)
                     return [MemoryScratchpadItem.model_validate(dict(row)) for row in rows]
             now = datetime.now(UTC)
             await conn.execute(
@@ -1000,7 +1093,7 @@ class PgStore:
                     list(replace_ids) if replace_ids is not None else None,
                 )
             for item in items:
-                if not await _scratchpad_source_is_valid(conn, item):
+                if not await _scratchpad_source_is_valid(conn, item, strict_group=strict_group):
                     raise ValueError("Scratchpad source is outside this group's memory scope")
                 text = item.summary_text.strip()
                 expiry = item.expires_at
@@ -1046,16 +1139,19 @@ class PgStore:
                     expiry,
                     item.consolidated_at,
                 )
-            rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id)
+            rows = await conn.fetch(_SCRATCHPAD_READ, bot_id, group_id, strict_group)
             trimmed = bound_scratchpad(
                 [MemoryScratchpadItem.model_validate(dict(row)) for row in rows], config
             )
             await conn.execute(
                 "DELETE FROM memory_scratchpad WHERE bot_id = $1 AND scope_group_id = $2 "
-                "AND NOT (id = ANY($3::bigint[]))",
+                "AND NOT (id = ANY($3::bigint[])) AND (NOT $4::boolean OR NOT EXISTS ("
+                "SELECT 1 FROM memory_tree_nodes AS n WHERE n.id = memory_scratchpad.source_node_id "
+                "AND n.bot_id = $1 AND n.scope_type = 'user'))",
                 bot_id,
                 group_id,
                 [item.id for item in trimmed],
+                strict_group,
             )
             if watermark is not None:
                 await conn.execute(_EXTRACTION_WATERMARK_UPSERT, *watermark.model_dump().values())
@@ -1386,13 +1482,19 @@ class PgStore:
             "users": [profile.model_dump(mode="json") for profile in profiles],
         }
 
-    async def save_memory_attributions(self, records: Sequence[MemoryAttributionRecord]) -> None:
+    async def save_memory_attributions(
+        self, records: Sequence[MemoryAttributionRecord], *, strict_group: bool = False
+    ) -> None:
         if not records:
             return
         async with self._connected_pool().acquire() as conn, conn.transaction():
             for record in records:
                 permitted = await conn.fetchrow(
-                    _SOURCE_SCOPE, record.bot_id, record.group_id, record.source_node_id
+                    _SOURCE_SCOPE,
+                    record.bot_id,
+                    record.group_id,
+                    record.source_node_id,
+                    strict_group,
                 )
                 if permitted is None:
                     raise ValueError("Attribution source is outside this group's memory scope")
@@ -1447,6 +1549,7 @@ class PgStore:
         allowed_groups: Sequence[int],
         *,
         limit: int = 30,
+        strict_group: bool = False,
     ) -> list[MemoryAttributionRecord]:
         rows = await self._connected_pool().fetch(
             """
@@ -1455,6 +1558,11 @@ class PgStore:
                 AND reply.msg_id = a.reply_msg_id
             WHERE a.bot_id = $1 AND a.verdict = 'pending'
               AND (cardinality($3::bigint[]) = 0 OR a.group_id = ANY($3::bigint[]))
+              AND (NOT $5::boolean OR EXISTS (
+                  SELECT 1 FROM memory_tree_nodes AS n WHERE n.id = a.source_node_id
+                    AND n.bot_id = a.bot_id AND n.scope_type = 'group'
+                    AND n.scope_group_id = a.group_id
+              ))
               AND (a.created_at <= $2::timestamptz - INTERVAL '90 seconds' OR EXISTS (
                    SELECT 1 FROM group_messages AS later
                    WHERE later.bot_id = a.bot_id AND later.group_id = a.group_id AND NOT later.is_bot
@@ -1466,6 +1574,7 @@ class PgStore:
             at,
             list(allowed_groups),
             _query_limit(limit),
+            strict_group,
         )
         return [MemoryAttributionRecord.model_validate(dict(row)) for row in rows]
 
@@ -1635,6 +1744,133 @@ class PgStore:
             )
             return record.model_copy(update={"id": log_id, "changes": changes})
 
+    async def upsert_media_asset(self, asset: MediaAsset) -> MediaAsset:
+        values = asset.model_dump(exclude={"id"})
+        if asset.embedding_json is not None:
+            values["embedding_json"] = json.dumps(asset.embedding_json, allow_nan=False)
+        row = await self._connected_pool().fetchrow(
+            _UPSERT_MEDIA, *(values[column] for column in _MEDIA_COLUMNS)
+        )
+        return _media_row(row)
+
+    async def get_media_asset(
+        self, bot_id: str, asset_id: int, *, group_id: int | None = None
+    ) -> MediaAsset | None:
+        return await self._get_media_asset(bot_id, "id", asset_id, group_id)
+
+    async def get_media_asset_by_path(
+        self, bot_id: str, rel_path: str, *, group_id: int | None = None
+    ) -> MediaAsset | None:
+        return await self._get_media_asset(bot_id, "rel_path", rel_path, group_id)
+
+    async def _get_media_asset(
+        self,
+        bot_id: str,
+        column: Literal["id", "rel_path"],
+        value: int | str,
+        group_id: int | None,
+    ) -> MediaAsset | None:
+        row = await self._connected_pool().fetchrow(
+            f"""
+            SELECT m.* FROM media_assets AS m WHERE m.bot_id = $1 AND m.{column} = $2
+              AND ($3::bigint IS NULL OR ({_MEDIA_VISIBLE.format(group="$3")}))
+            ORDER BY (m.origin_group_id = $3) DESC NULLS LAST, m.id DESC LIMIT 1
+            """,
+            bot_id,
+            value,
+            group_id,
+        )
+        return _media_row(row) if row is not None else None
+
+    async def get_media_asset_by_sha(
+        self,
+        bot_id: str,
+        sha256: str,
+        *,
+        origin_group_id: int | None = None,
+        any_group: bool = False,
+    ) -> MediaAsset | None:
+        row = await self._connected_pool().fetchrow(
+            """
+            SELECT * FROM media_assets WHERE bot_id = $1 AND sha256 = $2
+              AND ($4::boolean OR origin_group_id IS NOT DISTINCT FROM $3::bigint)
+            ORDER BY id DESC LIMIT 1
+            """,
+            bot_id,
+            sha256,
+            origin_group_id,
+            any_group,
+        )
+        return _media_row(row) if row is not None else None
+
+    async def list_visible_media_assets(
+        self,
+        bot_id: str,
+        group_id: int,
+        *,
+        asset_kinds: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> list[tuple[MediaAsset, int, datetime | None]]:
+        rows = await self._connected_pool().fetch(
+            f"""
+            SELECT m.*, COALESCE(u.share_count, 0) AS share_count, u.last_shared_at
+            FROM media_assets AS m LEFT JOIN media_group_usage AS u
+              ON u.bot_id = m.bot_id AND u.group_id = $2 AND u.asset_id = m.id
+            WHERE m.bot_id = $1 AND {_MEDIA_VISIBLE.format(group="$2")}
+              AND ($3::text[] IS NULL OR m.asset_kind = ANY($3))
+            ORDER BY m.created_at DESC, m.id DESC LIMIT $4
+            """,
+            bot_id,
+            group_id,
+            asset_kinds,
+            _query_limit(limit),
+        )
+        return [(_media_row(row), row["share_count"], row["last_shared_at"]) for row in rows]
+
+    async def record_media_group_usage(
+        self, bot_id: str, group_id: int, asset_id: int, *, at: datetime | None = None
+    ) -> None:
+        await self._connected_pool().execute(
+            f"""
+            INSERT INTO media_group_usage (bot_id, group_id, asset_id, share_count, last_shared_at)
+            SELECT m.bot_id, $2, m.id, 1, COALESCE($4, statement_timestamp()) FROM media_assets AS m
+            WHERE m.bot_id = $1 AND m.id = $3 AND {_MEDIA_VISIBLE.format(group="$2")}
+            ON CONFLICT (bot_id, group_id, asset_id) DO UPDATE
+            SET share_count = media_group_usage.share_count + 1,
+                last_shared_at = GREATEST(media_group_usage.last_shared_at, EXCLUDED.last_shared_at)
+            """,
+            bot_id,
+            group_id,
+            asset_id,
+            at,
+        )
+
+    async def prune_expired_media_assets(self, bot_id: str) -> list[str]:
+        # Keep rows as provenance for legacy paths and inspirations that reference expired media.
+        rows = await self._connected_pool().fetch(
+            """
+            WITH expired AS (
+                UPDATE media_assets SET visibility = 'quarantined'
+                WHERE bot_id = $1 AND visibility <> 'quarantined'
+                    AND expires_at <= statement_timestamp()
+                RETURNING id
+            ), cleared_usage AS (
+                DELETE FROM media_group_usage AS u USING expired AS e
+                WHERE u.bot_id = $1 AND u.asset_id = e.id
+            )
+            SELECT DISTINCT candidate.rel_path FROM media_assets AS candidate
+            WHERE candidate.bot_id = $1 AND candidate.rel_path LIKE 'media/%'
+              AND candidate.expires_at <= statement_timestamp()
+              AND NOT EXISTS (
+                  SELECT 1 FROM media_assets AS live
+                  WHERE live.bot_id = $1 AND live.rel_path = candidate.rel_path
+                      AND (live.expires_at IS NULL OR live.expires_at > statement_timestamp())
+              )
+            """,
+            bot_id,
+        )
+        return [row["rel_path"] for row in rows]
+
     async def save_inspirations(self, items: Sequence[InspirationItem]) -> None:
         if not items:
             return
@@ -1658,34 +1894,49 @@ class PgStore:
                     item.status.value,
                     item.created_at,
                     item.expires_at,
+                    item.media_asset_id,
                 )
                 for item in items
             ],
         )
 
     async def recall_latent_inspirations(
-        self, bot_id: str, topics: Sequence[str], limit: int = 5
+        self, bot_id: str, topics: Sequence[str], limit: int = 5, *, group_id: int | None = None
     ) -> list[InspirationItem]:
         normalized = list(
             dict.fromkeys(topic.strip().casefold() for topic in topics if topic.strip())
         )
         if limit <= 0 or not normalized:
             return []
-        rows = await self._connected_pool().fetch(_RECALL_INSPIRATIONS, bot_id, normalized, limit)
+        rows = await self._connected_pool().fetch(
+            _RECALL_INSPIRATIONS, bot_id, normalized, limit, group_id
+        )
         return [InspirationItem.model_validate(dict(row)) for row in rows]
 
     async def pick_shareable_inspiration(
-        self, bot_id: str, min_score: float = 8.5
+        self, bot_id: str, min_score: float = 8.5, *, group_id: int | None = None
     ) -> InspirationItem | None:
-        row = await self._connected_pool().fetchrow(_PICK_INSPIRATION, bot_id, min_score)
+        row = await self._connected_pool().fetchrow(_PICK_INSPIRATION, bot_id, min_score, group_id)
         return InspirationItem.model_validate(dict(row)) if row is not None else None
 
     async def mark_inspiration_status(
-        self, bot_id: str, inspiration_id: int, status: InspirationStatus
+        self,
+        bot_id: str,
+        inspiration_id: int,
+        status: InspirationStatus,
+        *,
+        group_id: int | None = None,
     ) -> bool:
-        updated = await self._connected_pool().fetchval(
-            _MARK_INSPIRATION, bot_id, inspiration_id, status.value
-        )
+        if group_id is None:
+            updated = await self._connected_pool().fetchval(
+                _MARK_INSPIRATION, bot_id, inspiration_id, status.value
+            )
+        elif status in {InspirationStatus.SHARED, InspirationStatus.MENTIONED}:
+            updated = await self._connected_pool().fetchval(
+                _MARK_GROUP_INSPIRATION, bot_id, inspiration_id, status.value, group_id
+            )
+        else:
+            return False
         return updated is not None
 
     async def expire_inspirations(self, bot_id: str) -> int:
@@ -1772,6 +2023,10 @@ def _json_row(row: asyncpg.Record, field: str) -> dict[str, Any]:
     return data
 
 
+def _media_row(row: asyncpg.Record) -> MediaAsset:
+    return MediaAsset.model_validate(_json_row(row, "embedding_json"))
+
+
 def _profile_row(row: asyncpg.Record) -> UserGlobalProfile:
     return UserGlobalProfile.model_validate(_json_row(row, "known_aliases"))
 
@@ -1802,11 +2057,13 @@ def _watermark_follows(candidate: MemoryExtractionWatermark, previous: dict[str,
     )
 
 
-async def _scratchpad_source_is_valid(conn: asyncpg.Connection, item: MemoryScratchpadItem) -> bool:
+async def _scratchpad_source_is_valid(
+    conn: asyncpg.Connection, item: MemoryScratchpadItem, *, strict_group: bool
+) -> bool:
     if item.source_node_id is None:
         return item.origin not in {"m2_recalled", "l4c_assoc"}
     source = await conn.fetchrow(
-        _SOURCE_SCOPE, item.bot_id, item.scope_group_id, item.source_node_id
+        _SOURCE_SCOPE, item.bot_id, item.scope_group_id, item.source_node_id, strict_group
     )
     return (
         source is not None

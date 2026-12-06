@@ -72,6 +72,49 @@ def _status_receipt(request: dict[str, Any], online: bool) -> dict[str, Any]:
     return {"echo": request["echo"], "status": "ok", "data": {"online": online, "good": True}}
 
 
+async def test_group_directory_uses_onebot_actions_and_tolerates_failures() -> None:
+    async with (
+        _gateway() as (gateway, client, url),
+        client.ws_connect(url, headers={"X-Self-ID": "101"}) as peer,
+        asyncio.timeout(3),
+    ):
+        listing = asyncio.create_task(gateway.get_group_list(101))
+        action = await peer.receive_json()
+        assert action["action"] == "get_group_list" and action["params"] == {}
+        await peer.send_json(
+            {
+                "echo": action["echo"],
+                "status": "ok",
+                "retcode": 0,
+                "data": [
+                    {"group_id": "9007199254740993", "group_name": " 测试群 "},
+                    {"group_id": 300, "group_name": "另一群"},
+                    {"group_id": "invalid", "group_name": "忽略"},
+                    {"group_id": 301, "group_name": ""},
+                ],
+            }
+        )
+        assert await listing == {9007199254740993: "测试群", 300: "另一群"}
+
+        for group_id, status in [(300, "ok"), (301, "failed")]:
+            info = asyncio.create_task(gateway.get_group_info(101, group_id))
+            action = await peer.receive_json()
+            assert action["action"] == "get_group_info" and action["params"] == {
+                "group_id": group_id
+            }
+            await peer.send_json(
+                {
+                    "echo": action["echo"],
+                    "status": status,
+                    "retcode": 0 if status == "ok" else 100,
+                    "data": {"group_name": "改名了"} if status == "ok" else None,
+                }
+            )
+            assert await info == ("改名了" if status == "ok" else None)
+        assert await gateway.get_group_list(999) == {}
+        assert await gateway.get_group_info(999, 300) is None
+
+
 @pytest.fixture(scope="module")
 def wss_contexts(tmp_path_factory: pytest.TempPathFactory) -> tuple[ssl.SSLContext, ssl.SSLContext]:
     openssl = shutil.which("openssl")

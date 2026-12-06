@@ -123,3 +123,43 @@ def test_concurrent_writers_share_one_quota(tmp_path: Path) -> None:
     assert outcomes.count(None) == 1
     assert sum(isinstance(outcome, WorkspaceQuotaError) for outcome in outcomes) == 1
     assert first.usage()["files"] == 1
+
+
+def test_content_addressed_reuses_file_at_quota_and_rejects_unsafe_extension(
+    tmp_path: Path,
+) -> None:
+    workspace = _workspace(tmp_path, max_files=1, max_file_bytes=5, max_total_bytes=5)
+    digest, entry = workspace.write_content_addressed(b"abcde", "PNG", caption="first")
+    assert entry.rel_path == f"media/{digest[:2]}/{digest}.png"
+    assert workspace.write_content_addressed(b"abcde", ".png", caption="other") == (digest, entry)
+    assert workspace.list_files("media") == [entry]
+    assert workspace.read_file(entry.rel_path) == b"abcde"
+    assert workspace.usage()["files"] == 1
+    for data in (b"f", b"123456"):
+        with pytest.raises(WorkspaceQuotaError):
+            workspace.write_content_addressed(data, ".png")
+    with pytest.raises(WorkspacePathError):
+        workspace.write_content_addressed(b"abcde", "../escape")
+    workspace.delete_file(entry.rel_path)
+    assert workspace.list_files("media") == []
+
+
+def test_content_addressed_checks_digest_path_and_directory_links(tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    _, entry = workspace.write_content_addressed(b"image", ".png")
+    file = workspace.resolve_path(entry.rel_path)
+    file.write_bytes(b"altered")
+    with pytest.raises(WorkspacePathError, match="digest"):
+        workspace.write_content_addressed(b"image", ".png")
+    file.unlink()
+    external = tmp_path / "external.png"
+    external.write_bytes(b"image")
+    file.symlink_to(external)
+    with pytest.raises(WorkspacePathError):
+        workspace.write_content_addressed(b"image", ".png")
+    file.unlink()
+    file.parent.rmdir()
+    file.parent.symlink_to(tmp_path, target_is_directory=True)
+    with pytest.raises(WorkspacePathError):
+        workspace.write_content_addressed(b"image", ".png")
+    assert external.read_bytes() == b"image"

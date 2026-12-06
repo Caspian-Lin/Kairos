@@ -17,6 +17,22 @@ from kairos.config import (
 from kairos.models import GateAction, GateDecision, GateReactIntent
 
 
+def test_action_protocol_and_group_names_load_with_and_without_new_fields(
+    config_tree: Path,
+) -> None:
+    config = yaml.safe_load(config_tree.read_text())
+    l2 = config["bot"]["anya"]["l2"]
+    l2.pop("action_protocol")
+    config["bot"].pop("group_names")
+    profile = load_bot_profile(GlobalConfig.model_validate(config))
+    assert profile.action_protocol == "text_tags" and profile.group_names == {}
+    l2["action_protocol"] = "native_tools"
+    config["bot"]["group_names"] = {123456: "测试群"}
+    profile = load_bot_profile(GlobalConfig.model_validate(config))
+    assert profile.action_protocol == "native_tools"
+    assert profile.group_names == {123456: "测试群"}
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -122,6 +138,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
     assert profile.worker_model_key is None
     assert profile.gate.model_dump(exclude={"decision_prompt"}) == {
         "enabled": True,
+        "enable_gate_reactions": False,
         "recent_messages_limit": 12,
         "timeout_seconds": 6.0,
         "first_text_timeout_seconds": 10.0,
@@ -129,6 +146,14 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
         "fail_open": False,
         "pass_reason_to_main": True,
     }
+    assert profile.reaction_cooldown.model_dump() == {
+        "window_seconds": 300.0,
+        "max_per_window": 2,
+        "min_human_messages_between": 3,
+        "same_emoji_cooldown_seconds": 600.0,
+        "max_per_turn": 1,
+    }
+    assert profile.subagents.draw.autonomous_cooldown_seconds == 3600.0
     assert profile.compaction.model_dump() == {
         "enabled": False,
         "input_token_budget": 65536,
@@ -141,6 +166,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
         "epoch_trigger_messages": 65,
     }
     assert profile.memory.model_dump() == {
+        "isolation_mode": "strict_group",
         "enabled": False,
         "warm_trigger_messages": 0,
         "max_notes_recalled": 5,
@@ -192,6 +218,7 @@ def test_global_config_loads_shared_account_and_yaml_anya(config_tree: Path) -> 
         "refresh_interval_hours": 6,
         "inject_limit": 20,
         "fail_cooldown_days": 7,
+        "whitelist_limit": 16,
     }
 
 
@@ -631,11 +658,22 @@ def test_optional_memory_settings_resolve_from_legacy_yaml(config_tree: Path) ->
         "embedding",
     ):
         del behavior["m2"][field]
+    del behavior["m2"]["isolation_mode"]
+    del behavior["workspace"]["media"]
     del behavior["l4a"]["idle_extract_seconds"]
     del behavior["l4a"]["idle_extract_min_messages"]
     config_tree.write_text(yaml.safe_dump(settings), encoding="utf-8")
 
-    memory = load_bot_profile(load_global_config(config_tree)).memory
+    profile = load_bot_profile(load_global_config(config_tree))
+    memory = profile.memory
+    assert memory.isolation_mode == "strict_group"
+    assert profile.workspace.media.model_dump() == {
+        "recall_limit": 4,
+        "sticker_collect_enabled": False,
+        "sticker_review_model": "",
+        "sticker_collect_cooldown_seconds": 60.0,
+        "web_find_ttl_hours": 336,
+    }
     assert memory.m1_max_items == memory.m1_max_notes == 18
     assert memory.warm_trigger_messages == 0
     assert memory.on_demand_recall_enabled

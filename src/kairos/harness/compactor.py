@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Any
 
 import structlog
 
@@ -17,6 +18,23 @@ def estimate_tokens(text: str) -> int:
     """Approximate Latin words at four characters per token and other glyphs at one."""
     latin = sum(char.isspace() or (char.isascii() and char.isalnum()) for char in text)
     return (latin + 3) // 4 + len(text) - latin
+
+
+def compaction_trace_detail(outcome: CompactionOutcome, model_slot: str | None) -> dict[str, Any]:
+    summary = outcome.summary
+    return {
+        "attempts": outcome.attempts,
+        "result": outcome.status,
+        "reason": outcome.reason,
+        "model_slot": model_slot,
+        "summary_preview": summary.summary_text[:4000] if summary else "",
+        "summary_tokens": summary.token_estimate if summary else None,
+        "evicted_count": len(outcome.evicted_messages),
+        "evicted_preview": [
+            {"msg_id": msg.last_msg_id, "sender": msg.sender_alias, "text": msg.content[:300]}
+            for msg in outcome.evicted_messages[:20]
+        ],
+    }
 
 
 def clip_to_tokens(text: str, budget: int) -> str:

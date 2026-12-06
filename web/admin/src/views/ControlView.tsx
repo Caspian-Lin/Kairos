@@ -5,7 +5,7 @@ import { ContextActions } from "../components/ContextActions";
 import { GroupRuntimeStatus } from "../components/GroupRuntimeStatus";
 import type { GateStats } from "../types";
 import { useLiveStatus } from "../useLiveStatus";
-import { exactGroupId, formatBytes } from "../utils";
+import { exactGroupId, formatBytes, formatGroupLabel, groupNamesForStatus } from "../utils";
 
 function GateSummary({ stats }: { stats: GateStats }) {
   const total = stats.pass_count + stats.silent_count + stats.react_count;
@@ -128,13 +128,14 @@ export function ControlView({
                       <div className="group-controls">
                         {bot.groups.map((g, index) => {
                           const groupId = exactGroupId(g);
+                          const groupLabel = groupId ? formatGroupLabel(groupId, groupNamesForStatus({ bots: [bot] }), "群") : undefined;
                           return (
                             <div key={groupId ?? `missing:${index}`} className="group-controls-item">
                               <div className="mono">
-                                {groupId ? `群 ${groupId}` : "群号无法精确读取"}
+                                {groupLabel ?? "群号无法精确读取"}
                               </div>
                               <GroupRuntimeStatus group={g} />
-                              {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} onUpdated={refresh} />}
+                              {groupId && <ContextActions api={api} botId={bot.bot_id} groupId={groupId} groupLabel={groupLabel} onUpdated={refresh} />}
                             </div>
                           );
                         })}

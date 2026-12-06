@@ -13,12 +13,14 @@ from uuid import uuid4
 import structlog
 
 from kairos.config import BotProfile, CoalesceConfig
+from kairos.harness.emoji_catalog import EmojiKey, ReactionTarget
 from kairos.harness.normalizer import MessageNormalizer, UidAliasTable, clean_nickname
 from kairos.harness.thread_tracker import ThreadTracker
 from kairos.models import (
     BotFsmState,
     CoalesceTier,
     ContextSummary,
+    EmojiLikeNoticeEvent,
     NormalizedMessage,
     RawGroupEvent,
 )
@@ -227,6 +229,12 @@ class GroupSession:
                 profile.compaction.epoch_trigger_messages + profile.coalesce.burst_max_batch,
             )
         self.buffer: deque[NormalizedMessage] = deque(maxlen=ring_limit)
+        self.message_reactions: dict[str, dict[EmojiKey, set[int]]] = {}
+        self.bot_reacted_targets: set[ReactionTarget] = set()
+        self.human_messages_since_reaction = 0
+        self._has_reacted = False
+        self._recent_reaction_times: deque[float] = deque()
+        self._recent_reaction_emojis: dict[EmojiKey, float] = {}
         self.seq = 0
         self.alias_table = UidAliasTable()
         self.bot_msg_ids: deque[str] = deque(maxlen=100)
@@ -369,6 +377,7 @@ class GroupSession:
         self.llm_session_id = f"ses_{uuid4().hex}"
         self.buffer.clear()
         self.buffer.extend(retained)
+        self.prune_message_reactions()
         if self.thread_tracker is not None:
             self.thread_tracker = ThreadTracker()
             for message in retained:
@@ -466,6 +475,74 @@ class GroupSession:
             self.last_bot_reply_at = monotonic()
         return message
 
+    def has_message(self, msg_id: str) -> bool:
+        return any(
+            message.event_kind == "message" and msg_id in (message.msg_id, message.last_msg_id)
+            for message in self.buffer
+        )
+
+    def observe_reaction(self, notice: EmojiLikeNoticeEvent) -> None:
+        if notice.group_id != self.group_id or not self.has_message(notice.message_id):
+            return
+        key = notice.emoji_key
+        if notice.is_add:
+            self.message_reactions.setdefault(notice.message_id, {}).setdefault(key, set()).add(
+                notice.user_qq
+            )
+        elif (reactions := self.message_reactions.get(notice.message_id)) and key in reactions:
+            reactions[key].discard(notice.user_qq)
+            if not reactions[key]:
+                del reactions[key]
+            if not reactions:
+                del self.message_reactions[notice.message_id]
+
+    def prune_message_reactions(self) -> None:
+        message_ids = {
+            msg_id
+            for message in self.buffer
+            if message.event_kind == "message"
+            for msg_id in (message.msg_id, message.last_msg_id)
+        }
+        for msg_id in self.message_reactions.keys() - message_ids:
+            del self.message_reactions[msg_id]
+        self.bot_reacted_targets.intersection_update(
+            target for target in self.bot_reacted_targets if target[0] in message_ids
+        )
+
+    def reaction_budget_available(self, *, now: float | None = None) -> bool:
+        instant = monotonic() if now is None else now
+        config = self.profile.reaction_cooldown
+        while (
+            self._recent_reaction_times
+            and self._recent_reaction_times[0] <= instant - config.window_seconds
+        ):
+            self._recent_reaction_times.popleft()
+        return len(self._recent_reaction_times) < config.max_per_window and (
+            not self._has_reacted
+            or self.human_messages_since_reaction >= config.min_human_messages_between
+        )
+
+    def cooling_reaction_emojis(self, *, now: float | None = None) -> set[EmojiKey]:
+        instant = monotonic() if now is None else now
+        cutoff = instant - self.profile.reaction_cooldown.same_emoji_cooldown_seconds
+        self._recent_reaction_emojis = {
+            key: used_at
+            for key, used_at in self._recent_reaction_emojis.items()
+            if used_at > cutoff
+        }
+        return set(self._recent_reaction_emojis)
+
+    def remember_bot_reaction(
+        self, target: str, key: EmojiKey, *, now: float | None = None
+    ) -> None:
+        instant = monotonic() if now is None else now
+        self._has_reacted = True
+        self._recent_reaction_times.append(instant)
+        self._recent_reaction_emojis[key] = instant
+        self.human_messages_since_reaction = 0
+        if self.has_message(target):
+            self.bot_reacted_targets.add((target, *key))
+
     def evaluate_l1a_gate(
         self,
         latest_msg: NormalizedMessage,
@@ -537,7 +614,10 @@ class GroupSession:
 
     def _append_message(self, incoming: NormalizedMessage) -> None:
         self._latest_receipt = (incoming.latest_at, incoming.last_msg_id)
+        evicting = len(self.buffer) == self.buffer.maxlen
         self.buffer.append(incoming)
+        if evicting and (self.message_reactions or self.bot_reacted_targets):
+            self.prune_message_reactions()
         if self._arrivals_during_reset is not None:
             self._arrivals_during_reset += 1
         if incoming.event_kind == "reaction":
@@ -546,6 +626,8 @@ class GroupSession:
             self.thread_tracker.observe(incoming)
         if incoming.is_bot:
             self.bot_msg_ids.append(incoming.msg_id)
+        elif not incoming.is_peer_bot:
+            self.human_messages_since_reaction += 1
         self.seq += 1
 
     def _arm_timer(self) -> None:

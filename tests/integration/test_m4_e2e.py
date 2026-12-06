@@ -64,6 +64,7 @@ _MEMORY_TABLES = (
     "user_global_profiles",
     "user_impressions",
     "reaction_emoji_catalog",
+    "group_emoji_stats",
     "decision_audit_logs",
     "context_summaries",
     "group_messages",
@@ -104,17 +105,26 @@ class MemoryReplayStore(MemoryStore, PgStore):
     async def resolve_reset_watermark(self, watermark):
         return watermark
 
-    async def load_scratchpad(self, bot_id, group_id):
-        return list(self.scratch[bot_id, group_id])
+    async def load_scratchpad(self, bot_id, group_id, *, strict_group=False):
+        user_nodes = (
+            {node.id for node in self.nodes if node.scope_type == "user"} if strict_group else set()
+        )
+        return [
+            item for item in self.scratch[bot_id, group_id] if item.source_node_id not in user_nodes
+        ]
 
-    async def append_scratchpad(self, bot_id, group_id, items, config, *, watermark=None):
+    async def append_scratchpad(
+        self, bot_id, group_id, items, config, *, watermark=None, strict_group=None
+    ):
+        if strict_group is None:
+            strict_group = config.isolation_mode == "strict_group"
         previous = self.watermarks.get((bot_id, group_id))
         if (
             watermark is not None
             and previous is not None
             and watermark.covered_until_at <= previous.covered_until_at
         ):
-            return await self.load_scratchpad(bot_id, group_id)
+            return await self.load_scratchpad(bot_id, group_id, strict_group=strict_group)
         if watermark is not None:
             self.watermarks[bot_id, group_id] = watermark
         current = self.scratch[bot_id, group_id]
@@ -129,7 +139,7 @@ class MemoryReplayStore(MemoryStore, PgStore):
             if item.source_node_id is not None:
                 linked.add(item.source_node_id)
         self.scratch[bot_id, group_id] = bound_scratchpad(current, config)
-        return list(self.scratch[bot_id, group_id])
+        return await self.load_scratchpad(bot_id, group_id, strict_group=strict_group)
 
     async def replace_scratchpad(
         self, bot_id, group_id, items, config, *, watermark=None, replace_ids=None
@@ -239,12 +249,14 @@ class MemoryReplayStore(MemoryStore, PgStore):
     async def save_emoji_catalog_entry(self, bot_id, entry):
         self.catalog[bot_id, entry.emoji_id, entry.emoji_type] = entry
 
-    async def save_memory_attributions(self, records):
+    async def save_memory_attributions(self, records, *, strict_group=False):
         self.attributions.extend(
             record.model_copy(update={"id": next(self.next_id)}) for record in records
         )
 
-    async def load_ready_attributions(self, bot_id, at, allowed_groups, limit=50):
+    async def load_ready_attributions(
+        self, bot_id, at, allowed_groups, limit=50, *, strict_group=False
+    ):
         return [
             item
             for item in self.attributions
@@ -348,6 +360,10 @@ class Peer(OneBotPeer):
                 data = {"result": retcode == 0}
             elif kind == "get_status":
                 data = {"online": True}
+            elif kind == "get_group_list":
+                data = []
+            elif kind == "get_group_info":
+                data = {}
             else:
                 assert kind == "send_group_msg"
                 msg_id = next(self._ids)
@@ -665,7 +681,12 @@ async def test_noisy_burst_retains_absolute_window(replay_store):
 async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
     async with _replay(
         *replay_store,
-        gate={"enabled": True, "decision_prompt": "及时回应引用"},
+        gate={"enabled": True, "enable_gate_reactions": True, "decision_prompt": "及时回应引用"},
+        reaction_cooldown={
+            "max_per_turn": 2,
+            "min_human_messages_between": 0,
+            "same_emoji_cooldown_seconds": 0,
+        },
         system_rules={"l1b": "只做门控判断。", "l1c": "只做候选映射。", "l2": "只生成群聊正文。"},
         system_reminders={"l1c": "优先温和表情", "l2": "先回答追问"},
     ) as case:
@@ -692,12 +713,13 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
         _, reaction = case.models.requests[2]
         _, chat = case.models.requests[3]
         assert "is_reply_to_bot=true" in _model_text(gate)
-        assert all(
-            turn["role"] == "assistant" and "[贴表情：" in turn["content"]
-            for turn in chat["messages"][-3:-1]
-        )
+        gate_history = gate["messages"][1:-1]
+        chat_history = chat["messages"][1:-1]
+        assert [turn["role"] for turn in chat_history] == ["user", "assistant", "user"]
+        assert chat_history[1] == gate_history[1]
+        for index in (0, 2):
+            assert chat_history[index]["content"] == gate_history[index]["content"] + " [我贴了:赞]"
         assert "引用了刚才的话" in _model_text(chat)
-        assert gate["messages"][1:-1] == chat["messages"][1:-3]
         for request, rules in (
             (gate, "只做门控判断。"),
             (reaction, "只做候选映射。"),
@@ -728,7 +750,9 @@ async def test_quote_uses_one_gate_and_one_mapping_then_shared_l2(replay_store):
 @pytest.mark.parametrize("replay_store", [pytest.param("pg", marks=pytest.mark.pg)], indirect=True)
 async def test_postgres_history_paginates_receipts_and_warms_a_cold_context(replay_store):
     bot_id, store = replay_store
-    async with _replay(bot_id, store) as case:
+    async with _replay(
+        bot_id, store, gate={"enabled": True, "enable_gate_reactions": True}
+    ) as case:
         case.models.plan("gate", _plan(False, [(1, "赞")]))
         case.models.plan("reaction", _choices(1))
         await case.peer.message(-1779156606, "这一条保存给下次启动。")
@@ -759,8 +783,8 @@ async def test_postgres_history_paginates_receipts_and_warms_a_cold_context(repl
         preview = await cold.api(f"{path}/context")
         assert preview["has_session"]
         history = [turn for turn in preview["turns"] if not turn.get("stage_tail")]
-        assert [turn["role"] for turn in history] == ["user", "assistant"]
-        assert "回复 #1" in history[1]["content"] and "1779156606" not in str(history)
+        assert [turn["role"] for turn in history] == ["user"]
+        assert "[我贴了:赞]" in history[0]["content"] and "1779156606" not in str(history)
         await cold.runtime.manual_reset_group_context(_GROUP_A)
         reset = await cold.api(f"{path}/context")
         assert not any(turn["role"] == "assistant" for turn in reset["turns"])
@@ -845,7 +869,9 @@ async def test_gate_header_timeout_keeps_new_arrivals_for_the_next_turn(replay_s
 
 
 async def test_passive_emoji_discovery_then_two_failures_cool_down(replay_store):
-    async with _replay(*replay_store) as case:
+    async with _replay(
+        *replay_store, gate={"enabled": True, "enable_gate_reactions": True}
+    ) as case:
         await case.peer.notice("444")
         await _stored(
             lambda: case.store.load_emoji_catalog(case.bot_id),
@@ -1053,6 +1079,7 @@ async def test_cross_group_identity_uses_current_alias_and_hides_group_node(repl
         store,
         memory={
             "enabled": True,
+            "isolation_mode": "scoped_shared",
             "dreaming_mode": "off",
             "warm_trigger_messages": 1,
         },

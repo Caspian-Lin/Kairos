@@ -72,10 +72,13 @@ class _IntentOutput(_ModelOutput):
     mood: str = Field(min_length=1, max_length=80)
 
 
-class _GatePlanOutput(_ModelOutput):
+class _GateSpeakOutput(_ModelOutput):
     speak: bool
-    react_intents: list[_IntentOutput] = Field(max_length=2)
     reason: str = Field(min_length=1, max_length=120)
+
+
+class _GatePlanOutput(_GateSpeakOutput):
+    react_intents: list[_IntentOutput] = Field(default_factory=list, max_length=2)
 
 
 class _MappedReaction(_ModelOutput):
@@ -537,7 +540,7 @@ class ModelGate(PreparedGateHook):
                 model_key,
                 list(context),
                 session_id,
-                _GatePlanOutput,
+                _GatePlanOutput if profile.gate.enable_gate_reactions else _GateSpeakOutput,
                 tools=tools,
                 deadlines=CompletionDeadlines(
                     profile.gate.timeout_seconds,

@@ -200,6 +200,44 @@ async def test_missing_stage_model_does_not_call_another_slot() -> None:
     client.chat_completion.assert_not_awaited()
 
 
+async def test_group_whitelist_learns_human_usage_and_ranks_feedback(tmp_path: Path) -> None:
+    config = runtime_config(EmojiCatalogConfig, qface_index_path=str(tmp_path / "missing.json"))
+    catalog = EmojiCatalogManager("bot", config)
+    core = catalog.group_whitelist(1)
+    assert len(core) == 14 and all(entry.alias and entry.caption and entry.avoid for entry in core)
+    hug = catalog.resolve_reaction_token(1, "抱抱")
+    assert hug is not None and hug.emoji_id == "49"
+    assert (
+        catalog.resolve_reaction_token(1, "49") == catalog.resolve_reaction_token(1, "拥抱") == hug
+    )
+
+    for emoji_id, count in (("53", 3), ("285", 2), ("63", 2), ("444", 5), ("14", 5), ("39", 5)):
+        for index in range(count):
+            notice = EmojiLikeNoticeEvent(
+                self_id=100,
+                group_id=1,
+                message_id=str(index),
+                user_qq=101,
+                emoji_id=emoji_id,
+                emoji_type="1",
+                is_add=True,
+            )
+            await catalog.observe_group_reaction(1, notice, bot_reacted_targets={("0", "285", "1")})
+    await catalog.record_reaction_feedback(1, "63", "1", positive=False)
+    await catalog.record_reaction_feedback(1, "63", "1", positive=False)
+    for count in range(3):
+        await catalog.record_bot_reaction(1, "20", "1")
+    learned = [entry.emoji_id for entry in catalog.group_whitelist(1) if entry not in core]
+    assert learned == ["285", "53"]
+    assert catalog.group_whitelist(2) == core
+    assert "285" not in {
+        entry.emoji_id for entry in catalog.group_whitelist(1, excluded_keys={("285", "1")})
+    }
+    await catalog.record_result("285", "1", success=False)
+    await catalog.record_result("285", "1", success=False)
+    assert "285" not in {entry.emoji_id for entry in catalog.group_whitelist(1)}
+
+
 @pytest.mark.parametrize("mapped", [False, True])
 async def test_catalog_excludes_removed_faces_and_learns_verified_notices(
     tmp_path: Path, mapped: bool

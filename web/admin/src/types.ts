@@ -133,6 +133,11 @@ export interface HistoryPage {
   next_before: string | null;
 }
 
+export interface HistoryGroups {
+  group_ids: string[];
+  groups?: { group_id: string; group_name: string | null }[];
+}
+
 export interface LogEntry {
   id: number;
   timestamp: string;
@@ -146,6 +151,7 @@ export type BotFsmState = "CHATTING" | "BROWSING" | "SLEEPING";
 export interface BotGroupStatus {
   group_id: number;
   group_id_text?: string;
+  group_name?: string;
   coalesce_tier?: "calm" | "active" | "burst" | "fast";
   coalesce_pending?: boolean;
   quiet_wait_seconds?: number;
@@ -223,6 +229,7 @@ export interface BotStatus {
   online: boolean;
   active_sessions: number;
   groups: BotGroupStatus[];
+  group_names?: Record<string, string>;
   configured_group_ids?: string[];
   fsm_state: BotFsmState;
   gate_stats: GateStats;

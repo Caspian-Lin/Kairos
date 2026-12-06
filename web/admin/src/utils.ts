@@ -1,4 +1,4 @@
-import type { BotGroupStatus, BotStatus, PipelineStep } from "./types";
+import type { BotGroupStatus, BotStatus, PipelineStep, StatusPayload } from "./types";
 
 export const EMOJI_LABELS: Record<string, string> = {
   "76": "赞",
@@ -226,6 +226,28 @@ export function groupIdsForBot(bot: BotStatus | undefined): string[] {
     ...bot.groups.map(exactGroupId),
     ...(bot.configured_group_ids ?? []).map(parseGroupId),
   ].filter((id): id is string => id !== null))];
+}
+
+export function formatGroupLabel(
+  groupId: string, groupNames?: Record<string, string>, prefix?: string,
+): string {
+  const name = groupNames?.[groupId]?.trim();
+  return name ? `${name} (${groupId})` : [prefix, groupId].filter(Boolean).join(" ");
+}
+
+export function groupNamesForStatus(
+  status?: Pick<StatusPayload, "bots"> | null, botId?: string,
+): Record<string, string> {
+  const names: Record<string, string> = {};
+  for (const bot of status?.bots ?? []) {
+    if (botId && bot.bot_id !== botId) continue;
+    for (const group of bot.groups) {
+      const id = exactGroupId(group);
+      if (id && group.group_name) names[id] = group.group_name;
+    }
+    Object.assign(names, bot.group_names);
+  }
+  return names;
 }
 
 export function formatTime(iso: string): string {

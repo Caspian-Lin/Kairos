@@ -15,9 +15,11 @@ from kairos.models import (
     DreamingAuditRecord,
     EmojiCatalogEntry,
     GateDecision,
+    GroupEmojiStats,
     InspirationItem,
     InspirationStatus,
     LLMResult,
+    MediaAsset,
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
     MemoryExtractionWatermark,
@@ -67,6 +69,13 @@ class OneBotSender(Protocol):
     ) -> str | None: ...
 
 
+@runtime_checkable
+class OneBotGroupDirectory(Protocol):
+    async def get_group_list(self, self_id: int) -> dict[int, str]: ...
+
+    async def get_group_info(self, self_id: int, group_id: int) -> str | None: ...
+
+
 class WorkspaceSandboxProtocol(Protocol):
     @property
     def root(self) -> Path: ...
@@ -76,6 +85,10 @@ class WorkspaceSandboxProtocol(Protocol):
     def write_file(
         self, rel_path: str, data: bytes, *, caption: str = "", tags: Sequence[str] = ()
     ) -> WorkspaceFileEntry: ...
+
+    def write_content_addressed(
+        self, data: bytes, extension: str, *, caption: str = "", tags: Sequence[str] = ()
+    ) -> tuple[str, WorkspaceFileEntry]: ...
 
     def read_file(self, rel_path: str) -> bytes: ...
 
@@ -109,19 +122,60 @@ class ImageGenPlugin(Protocol):
     async def generate(self, prompt: str, config: ImageGenConfig) -> bytes: ...
 
 
+class MediaAssetStore(Protocol):
+    async def upsert_media_asset(self, asset: MediaAsset) -> MediaAsset: ...
+
+    async def get_media_asset(
+        self, bot_id: str, asset_id: int, *, group_id: int | None = None
+    ) -> MediaAsset | None: ...
+
+    async def get_media_asset_by_path(
+        self, bot_id: str, rel_path: str, *, group_id: int | None = None
+    ) -> MediaAsset | None: ...
+
+    async def get_media_asset_by_sha(
+        self,
+        bot_id: str,
+        sha256: str,
+        *,
+        origin_group_id: int | None = None,
+        any_group: bool = False,
+    ) -> MediaAsset | None: ...
+
+    async def list_visible_media_assets(
+        self,
+        bot_id: str,
+        group_id: int,
+        *,
+        asset_kinds: Sequence[str] | None = None,
+        limit: int = 200,
+    ) -> list[tuple[MediaAsset, int, datetime | None]]: ...
+
+    async def record_media_group_usage(
+        self, bot_id: str, group_id: int, asset_id: int, *, at: datetime | None = None
+    ) -> None: ...
+
+    async def prune_expired_media_assets(self, bot_id: str) -> list[str]: ...
+
+
 class InspirationStore(Protocol):
     async def save_inspirations(self, items: Sequence[InspirationItem]) -> None: ...
 
     async def recall_latent_inspirations(
-        self, bot_id: str, topics: Sequence[str], limit: int = 5
+        self, bot_id: str, topics: Sequence[str], limit: int = 5, *, group_id: int | None = None
     ) -> list[InspirationItem]: ...
 
     async def pick_shareable_inspiration(
-        self, bot_id: str, min_score: float
+        self, bot_id: str, min_score: float, *, group_id: int | None = None
     ) -> InspirationItem | None: ...
 
     async def mark_inspiration_status(
-        self, bot_id: str, inspiration_id: int, status: InspirationStatus
+        self,
+        bot_id: str,
+        inspiration_id: int,
+        status: InspirationStatus,
+        *,
+        group_id: int | None = None,
     ) -> bool: ...
 
     async def expire_inspirations(self, bot_id: str) -> int: ...
@@ -210,7 +264,9 @@ class AdaptiveMemoryStore(MemoryStore, Protocol):
         self, bot_id: str, user_qq: int
     ) -> list[ConsolidatedUserImpression]: ...
 
-    async def load_scratchpad(self, bot_id: str, group_id: int) -> list[MemoryScratchpadItem]: ...
+    async def load_scratchpad(
+        self, bot_id: str, group_id: int, *, strict_group: bool = False
+    ) -> list[MemoryScratchpadItem]: ...
 
     async def append_scratchpad(
         self,
@@ -220,6 +276,7 @@ class AdaptiveMemoryStore(MemoryStore, Protocol):
         config: MemoryConfig,
         *,
         watermark: MemoryExtractionWatermark | None = None,
+        strict_group: bool | None = None,
     ) -> list[MemoryScratchpadItem]: ...
 
     async def replace_scratchpad(
@@ -262,7 +319,7 @@ class AdaptiveMemoryStore(MemoryStore, Protocol):
     ) -> list[UserGlobalProfile]: ...
 
     async def save_memory_attributions(
-        self, records: Sequence[MemoryAttributionRecord]
+        self, records: Sequence[MemoryAttributionRecord], *, strict_group: bool = False
     ) -> None: ...
 
     async def load_memory_attributions(
@@ -290,6 +347,13 @@ class EmojiCatalogStore(Protocol):
     async def load_emoji_catalog(self, bot_id: str) -> list[EmojiCatalogEntry]: ...
 
     async def save_emoji_catalog_entry(self, bot_id: str, entry: EmojiCatalogEntry) -> None: ...
+
+
+@runtime_checkable
+class GroupEmojiStatsStore(Protocol):
+    async def load_group_emoji_stats(self, bot_id: str) -> list[GroupEmojiStats]: ...
+
+    async def increment_group_emoji_stats(self, bot_id: str, delta: GroupEmojiStats) -> None: ...
 
 
 class LLMClient(Protocol):

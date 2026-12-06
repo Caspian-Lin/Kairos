@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import {
   Activity,
@@ -47,7 +47,13 @@ import type {
   MemoryVerdict,
   StatusPayload,
 } from "../types";
-import { EVENT_LABELS, groupIdsForBot, OUTCOME_LABELS, parseGroupId, prettyJson } from "../utils";
+import { EVENT_LABELS, formatGroupLabel, groupIdsForBot, groupNamesForStatus, OUTCOME_LABELS, parseGroupId, prettyJson } from "../utils";
+
+const MemoryGroupNames = createContext<Record<string, string>>({});
+
+function MemoryGroupLabel({ id }: { id: string }) {
+  return formatGroupLabel(id, useContext(MemoryGroupNames), "群");
+}
 
 const ORIGINS: Record<MemoryOrigin, string> = {
   l4a_fact: "L4-a 事实",
@@ -438,7 +444,7 @@ function Overview({
           </span>
           <span className="badge">深挖 {config.deep_recall_mode}</span>
         </div>
-        {groupId && <span className="mono muted">当前群 {groupId}</span>}
+        {groupId && <span className="mono muted">当前 · <MemoryGroupLabel id={groupId} /></span>}
       </div>
 
       <ol className="memory-pipeline">
@@ -595,7 +601,7 @@ function AttributionList({ records }: { records: MemoryAttribution[] }) {
           <div className="memory-chips">
             <span className={`badge ${VERDICT_TONES[item.verdict]}`}>{VERDICTS[item.verdict]}</span>
             <span className="mono muted">
-              群 {item.group_id} · 回复 #{item.reply_msg_id}
+              <MemoryGroupLabel id={item.group_id} /> · 回复 #{item.reply_msg_id}
             </span>
           </div>
           {item.reply_text && <p className="memory-text">{item.reply_text}</p>}
@@ -646,7 +652,7 @@ function DreamingMutation({
     <li>
       <div className="memory-chips">
         <ActionBadge action={dreamingAction(change)} />
-        {groupId && <small className="mono muted">群 {groupId}</small>}
+        {groupId && <small className="mono muted"><MemoryGroupLabel id={groupId} /></small>}
         {change.status && <MemoryStatusBadge status={change.status} />}
         {change.from_cost !== undefined && (
           <small className="mono">
@@ -779,7 +785,7 @@ function EventList({ events }: { events: MemoryEvent[] }) {
           >
             <div className="memory-chips mono muted">
               <small>
-                {event.group_id === "0" ? "Bot 全局" : `群 ${event.group_id}`} · {event.trace_id}
+                {event.group_id === "0" ? "Bot 全局" : <MemoryGroupLabel id={event.group_id} />} · {event.trace_id}
               </small>
             </div>
             <ul className="memory-rows">
@@ -1085,7 +1091,7 @@ function UserCard({ user, onOpen }: { user: MemoryUser; onOpen: OpenTree }) {
             {aliases.map(alias => (
               <li key={`${alias.group_id}:${alias.alias}`}>
                 <strong>{alias.alias}</strong>{" "}
-                <small className="mono muted">群 {alias.group_id}</small>
+                <small className="mono muted"><MemoryGroupLabel id={alias.group_id} /></small>
                 <small className="muted">
                   {time(alias.first_seen_at, true)} 至 {time(alias.last_seen_at, true)}
                 </small>
@@ -1096,7 +1102,7 @@ function UserCard({ user, onOpen }: { user: MemoryUser; onOpen: OpenTree }) {
         {user.impressions?.map(impression => (
           <div className="memory-group-impression" key={impression.group_id}>
             <small className="mono muted">
-              群 {impression.group_id} · {impression.nickname}
+              <MemoryGroupLabel id={impression.group_id} /> · {impression.nickname}
             </small>
             <p className="memory-text">{impression.impression_summary}</p>
           </div>
@@ -1198,7 +1204,7 @@ function SearchResults({
               <span>
                 <strong className="memory-result-preview">{note.summary_text}</strong>
                 <small className="muted">
-                  {ORIGINS[note.origin]} · 群 {note.scope_group_id}
+                  {ORIGINS[note.origin]} · <MemoryGroupLabel id={note.scope_group_id} />
                 </small>
               </span>
               <ArrowUpRight size={14} />
@@ -1263,6 +1269,7 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
   const statusData = refreshedStatus.data ?? status.data;
   const bot = statusData?.bots.find(item => item.bot_id === selectedBot);
   const groupIds = groupIdsForBot(bot);
+  const groupNames = groupNamesForStatus(statusData, selectedBot);
   if (bot && !bot.configured_group_ids?.length) {
     for (const id of statusData?.trace_group_ids?.[bot.bot_id] ?? []) {
       if (!groupIds.includes(id)) groupIds.push(id);
@@ -1414,6 +1421,7 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
 
   return (
     <section className="memory-view">
+      <MemoryGroupNames.Provider value={groupNames}>
       <header className="memory-header">
         <h1>记忆观测台</h1>
         <div className="memory-selectors">
@@ -1442,7 +1450,7 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
               <option value="">全部群</option>
               {choices.map(id => (
                 <option key={id} value={id}>
-                  {id}
+                  {formatGroupLabel(id, groupNames)}
                 </option>
               ))}
             </select>
@@ -1720,6 +1728,9 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
 
               {tree.data ? (
                 <>
+                  {scope === "group" && <div className="memory-section-heading">
+                    <h2>M2 · {formatGroupLabel(scopeId, groupNames, "群")}</h2>
+                  </div>}
                   {nodeId && !selectedNode && <State>该节点已不在当前记忆树中。</State>}
                   <div className="memory-layout">
                     <MemoryTreeGraph
@@ -1759,6 +1770,9 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
 
           {tab === "scratchpad" && (
             <section className="memory-tab-body" aria-label={TABS.scratchpad.label}>
+              {selectedGroup && <div className="memory-section-heading">
+                <h2>M1 · {formatGroupLabel(selectedGroup, groupNames, "群")}</h2>
+              </div>}
               {overviewData?.m1 && (
                 <div className="memory-workbench-capacity">
                   <Capacity
@@ -1874,12 +1888,14 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
                     <h2 id="memory-m0-title">
                       <BookOpen size={16} /> M0 对话底库与抽取水位
                     </h2>
+                    {overviewData?.m0 && <small className="muted">
+                      {formatGroupLabel(overviewData.m0.group_id, groupNames, "群")}
+                    </small>}
                   </div>
                   {overviewData?.m0 ? (
                     <>
                       <KeyValues
                         entries={[
-                          ["群号", overviewData.m0.group_id],
                           [
                             "实时缓冲",
                             `${overviewData.m0.buffer_messages} / ${overviewData.m0.ring_buffer_size}`,
@@ -1931,7 +1947,7 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
                     <Activity size={16} /> 近期记忆流水线事件
                   </h2>
                   <small className="muted">
-                    {selectedGroup ? `群 ${selectedGroup} · 含 Bot 全局事件` : "全部授权群"}
+                    {selectedGroup ? `${formatGroupLabel(selectedGroup, groupNames, "群")} · 含 Bot 全局事件` : "全部授权群"}
                   </small>
                 </div>
                 {overviewData ? (
@@ -1958,6 +1974,7 @@ function MemoryWorkspace({ api, selectedBot, onSelectBot, onError }: MemoryViewP
           )}
         </div>
       )}
+      </MemoryGroupNames.Provider>
     </section>
   );
 }

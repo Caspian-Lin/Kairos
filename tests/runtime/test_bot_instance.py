@@ -38,6 +38,7 @@ from kairos.models import (
     AuditRecord,
     BotFsmState,
     ContextSummary,
+    EmojiLikeNoticeEvent,
     InspirationItem,
     InspirationStatus,
     LLMResult,
@@ -127,6 +128,14 @@ def _result(text: str = _REPLY) -> LLMResult:
     return LLMResult(
         content=text, model="mock", latency_ms=1, prompt_tokens=None, completion_tokens=None
     )
+
+
+def _native_call(name: str, **arguments) -> ToolCall:
+    return ToolCall(id=name, name=name, arguments=arguments)
+
+
+def _native_result(text: str, *calls: ToolCall) -> LLMResult:
+    return _result(text).model_copy(update={"tool_calls": list(calls)})
 
 
 def _history(msg_id: str, sender: int, alias: str, text: str) -> NormalizedMessage:
@@ -229,6 +238,232 @@ async def test_online_only_sends_configured_greeting(make_case, greeting: str) -
         assert case.sends.get_nowait() == (1, _GROUP, greeting, None)
     else:
         case.sender.send_group_msg.assert_not_awaited()
+
+
+async def test_group_names_refresh_and_throttle_missing_groups(make_case, monkeypatch) -> None:
+    profile = _profile()
+    profile.group_names = {_GROUP: "静态测试群", 20: "离线群"}
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    clock = 10.0
+    monkeypatch.setattr(bot_instance, "monotonic", lambda: clock)
+    case.sender.get_group_list = AsyncMock(return_value={_GROUP: "当前测试群"})
+    case.sender.get_group_info = AsyncMock(side_effect=["临时群", None, "后来找到的群"])
+
+    runtime.ensure_group_name(21)
+    assert runtime.group_names() == {str(_GROUP): "静态测试群", "20": "离线群"}
+    case.sender.get_group_info.assert_not_called()
+    await runtime.handle_online()
+    await asyncio.gather(*runtime._background)
+    case.sender.get_group_list.assert_awaited_once_with(1)
+    assert runtime.group_names()[str(_GROUP)] == "当前测试群"
+    for group_id in [21, 21, 22, 22, 20]:
+        runtime.ensure_group_name(group_id)
+    await asyncio.gather(*runtime._background)
+    runtime.ensure_group_name(22)
+    assert [call.args for call in case.sender.get_group_info.await_args_list] == [(1, 21), (1, 22)]
+    clock += 301
+    runtime.ensure_group_name(22)
+    await asyncio.gather(*runtime._background)
+    assert runtime.group_names()["22"] == "后来找到的群"
+    await runtime._get_session(21)
+    assert runtime.group_status()[0]["group_name"] == "临时群"
+
+
+@pytest.mark.parametrize(
+    ("call", "action", "expected_reactions"),
+    [
+        (_native_call("stay_silent"), "silent", 0),
+        (
+            _native_call("react_emoji", target_ref="#1", emoji_name="抱抱", react_only=True),
+            "react",
+            1,
+        ),
+    ],
+)
+async def test_native_silence_and_react_only_are_single_round(
+    make_case, call, action, expected_reactions
+) -> None:
+    profile = _profile()
+    profile.action_protocol = "native_tools"
+    profile.system_reminders.l2 = "使用 <|act:silent|> 保持沉默。"
+    case = make_case([profile])
+    case.llm.chat_completion.return_value = _native_result("", call)
+    await case.manager.handle_group_event(_event("10"))
+    audit = await case.next_audit()
+    assert audit.action_type == action and audit.main_vetoed == (action == "silent")
+    case.llm.chat_completion.assert_awaited_once()
+    case.sender.send_group_msg.assert_not_awaited()
+    assert case.sender.set_msg_emoji_like.await_count == expected_reactions
+    if expected_reactions:
+        assert case.sender.set_msg_emoji_like.await_args.args[1] == "10"
+    kwargs = case.llm.chat_completion.await_args.kwargs
+    react = next(tool for tool in kwargs["tools"] if tool.name == "react_emoji")
+    assert "抱抱" in react.description and "忌" in react.description
+    tail = case.llm.chat_completion.await_args.args[1][-1].content
+    assert "<回复 #34>" in tail and "<|act:" not in tail and "<|tool:" not in tail
+    await case.manager.shutdown()
+    (trace,) = case.traces.list_recent(limit=1)
+    for step in trace.steps:
+        if step.stage in {"postprocess", "L2_context_build"}:
+            assert step.detail["action_protocol"] == "native_tools"
+
+
+@pytest.mark.parametrize("side_effect_only", [False, True])
+async def test_native_reply_with_note_and_reaction(
+    make_case, monkeypatch, side_effect_only
+) -> None:
+    profile = _profile()
+    profile.action_protocol = "native_tools"
+    profile.memory.enabled = True
+    case = make_case([profile])
+    schedule_note = Mock()
+    monkeypatch.setattr(case.manager.memory_worker, "schedule_note", schedule_note)
+    first = _native_result(
+        "" if side_effect_only else _REPLY,
+        _native_call("save_note", content="周五回访"),
+        _native_call("react_emoji", target_ref="#1", emoji_name="抱抱", react_only=False),
+    )
+    # Responses from the tool-free round cannot request additional side effects.
+    followup = _native_result(_REPLY, _native_call("web_search", query="忽略"))
+    case.llm.chat_completion.side_effect = [first, followup]
+    await case.manager.handle_group_event(_event("10", mention=True))
+    audit = await case.next_audit()
+    await case.manager.shutdown()
+    schedule_note.assert_called_once_with(profile, _GROUP, "周五回访")
+    assert audit.final_reply == _REPLY
+    case.sender.set_msg_emoji_like.assert_awaited_once()
+    first_call, *followup_calls = case.llm.chat_completion.await_args_list
+    assert "stay_silent" not in [tool.name for tool in first_call.kwargs["tools"]]
+    assert len(followup_calls) == side_effect_only
+    if side_effect_only:
+        (call,) = followup_calls
+        assert "tools" not in call.kwargs
+        assert "<tool_facts>" in call.args[1][-1].content
+        assert "已受理贴表情 / 记便签" in call.args[1][-1].content
+
+
+@pytest.mark.parametrize("with_note", [False, True])
+async def test_native_recall_updates_working_memory_and_unmounts_recall(
+    make_case, monkeypatch, with_note
+) -> None:
+    profile = _profile()
+    profile.action_protocol = "native_tools"
+    profile.memory.enabled = True
+    profile.memory.on_demand_recall_enabled = False
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    note = MemoryScratchpadItem(
+        bot_id=profile.bot_id,
+        scope_group_id=_GROUP,
+        origin="m2_recalled",
+        summary_text="聚餐在松林餐厅。",
+    )
+
+    async def recall(*args):
+        assert args[2] == "聚餐 地点"
+        worker._put_scratchpad(profile.bot_id, _GROUP, [note])
+        return [note]
+
+    search = AsyncMock(side_effect=recall)
+    monkeypatch.setattr(worker, "recall_deep", search)
+    schedule_note = Mock()
+    monkeypatch.setattr(worker, "schedule_note", schedule_note)
+    calls = [_native_call("recall_memory", query="聚餐   地点")]
+    if with_note:
+        calls.append(_native_call("save_note", content="聚餐安排待确认"))
+    case.llm.chat_completion.side_effect = [
+        _native_result("", *calls),
+        _native_result(note.summary_text, _native_call("recall_memory", query="再试一次")),
+    ]
+    await case.manager.handle_group_event(_event("10", mention=True, text="聚餐地点？"))
+    audit = await case.next_audit()
+    first, second = case.llm.chat_completion.await_args_list
+    assert "recall_memory" in {tool.name for tool in first.kwargs["tools"]}
+    assert "recall_memory" not in {tool.name for tool in second.kwargs.get("tools", [])}
+    if with_note:
+        assert "tools" not in second.kwargs
+        assert "已受理记便签" in second.args[1][-1].content
+        schedule_note.assert_called_once_with(profile, _GROUP, "聚餐安排待确认")
+    assert note.summary_text in second.args[1][-1].content
+    assert audit.final_reply == note.summary_text
+    search.assert_awaited_once()
+
+
+async def test_native_and_sandbox_calls_share_one_tool_free_followup(
+    make_case, monkeypatch
+) -> None:
+    profile = _profile()
+    profile.action_protocol = "native_tools"
+    profile.enabled_tools = ["current_time"]
+    profile.memory.enabled = True
+    case = make_case([profile])
+    worker = case.manager.memory_worker
+    assert worker is not None
+    schedule_note = Mock()
+    monkeypatch.setattr(worker, "schedule_note", schedule_note)
+    case.llm.chat_completion.side_effect = [
+        _native_result(
+            "", _native_call("current_time"), _native_call("save_note", content="周五回访")
+        ),
+        _result("好，我记下啦。"),
+    ]
+    await case.manager.handle_group_event(_event("10", mention=True))
+    assert (await case.next_audit()).final_reply == "好，我记下啦。"
+    first, second = case.llm.chat_completion.await_args_list
+    assert {"current_time", "save_note"} <= {tool.name for tool in first.kwargs["tools"]}
+    assert "tools" not in second.kwargs
+    assert "<tools>" not in second.args[1][0].content
+    tail = second.args[1][-1].content
+    assert "<tool_facts>" in tail and "已受理记便签" in tail and "current_time:" in tail
+    schedule_note.assert_called_once_with(profile, _GROUP, "周五回访")
+
+
+async def test_native_autonomous_draw_uses_shared_cooldown(make_case, tmp_path) -> None:
+    from kairos.subagent.manager import AsyncToolManager
+
+    profile = _profile()
+    profile.action_protocol = "native_tools"
+    profile.subagents.enabled = profile.subagents.draw.enabled = True
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    started = asyncio.Event()
+
+    async def draw(request):
+        assert request.job.initiator == "bot_autonomous"
+        assert request.job.request_text == "橘猫在雨夜"
+        started.set()
+        await asyncio.Future()
+
+    runner = Mock(run=AsyncMock(side_effect=draw))
+    profile.subagents.max_concurrent_draw_per_group = 2
+    runtime.async_tool_manager = AsyncToolManager(
+        profile.bot_id,
+        profile.subagents,
+        {"draw": runner},
+        root=tmp_path,
+    )
+    action = _native_call("draw_artwork", prompt="橘猫在雨夜", initiator="bot_autonomous")
+    case.llm.chat_completion.side_effect = [
+        _native_result("", action),
+        _result("我想把刚才那一幕画下来。"),
+        _native_result("我再画一张。", action),
+    ]
+    await case.manager.handle_group_event(_event("10", mention=True))
+    assert (await case.next_audit()).final_reply == "我想把刚才那一幕画下来。"
+    await asyncio.wait_for(started.wait(), 2)
+    assert not runtime.async_tool_manager.autonomous_draw_ready(_GROUP)
+    await case.manager.handle_group_event(_event("11", mention=True))
+    assert "等会儿再试吧" in (await case.next_audit()).final_reply
+    runner.run.assert_awaited_once()
+    first, followup, cooled = case.llm.chat_completion.await_args_list
+    assert "tools" not in followup.kwargs
+    [tool] = [item for item in first.kwargs["tools"] if item.name == "draw_artwork"]
+    assert tool.parameters["properties"]["initiator"]["enum"] == ["user_request", "bot_autonomous"]
+    assert all("自己主动创作分享" not in item.description for item in cooled.kwargs["tools"])
 
 
 @pytest.mark.parametrize("fallback_text", ["听到啦。", ""])
@@ -536,9 +771,10 @@ async def test_slow_failing_audit_does_not_block_other_group_sends(make_case) ->
     assert "private database diagnostic" not in str(warnings)
 
 
-def _gated_profile() -> BotProfile:
+def _gated_profile(*, enable_gate_reactions: bool = False) -> BotProfile:
     profile = _profile()
     profile.gate.enabled = True
+    profile.gate.enable_gate_reactions = enable_gate_reactions
     profile.gate_model_key = "gate"
     profile.reaction_model_key = "reaction"
     return profile
@@ -569,7 +805,7 @@ def _gate_mapping(target: str) -> LLMResult:
 
 @pytest.mark.parametrize("target", [None, "9", "10", "999"])
 async def test_model_gate_short_circuits_the_main_model_with_audit(make_case, target) -> None:
-    case = make_case([_gated_profile()])
+    case = make_case([_gated_profile(enable_gate_reactions=True)])
     case.store.load_recent_messages.return_value = [_history("9", 43, "U1", "另一条")]
     valid = target in {"9", "10"}
     reference = {"9": "#1", "10": "#2", "999": "#99"}.get(target)
@@ -636,10 +872,105 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
     ids = [message.msg_id for message in messages if message.event_kind == "message"]
     assert ids == (["10", "1001"] if action == "reply" else ["10"])
     if outcome == "MAIN_REACT":
-        case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76")
+        case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76", emoji_type="1")
         assert messages[-1].event_kind == "reaction" and messages[-1].reply_to_msg_id == "10"
     else:
         case.sender.set_msg_emoji_like.assert_not_awaited()
+
+
+@pytest.mark.parametrize("legacy_intent", [False, True])
+async def test_default_gate_is_speak_only_even_with_a_legacy_intent(make_case, legacy_intent):
+    case = make_case([_gated_profile()])
+    case.llm.chat_completion.return_value = (
+        _gate_plan(False, "#1") if legacy_intent else _result('{"speak":false,"reason":"闲聊"}')
+    )
+    await case.manager.handle_group_event(_event("10"))
+    assert (await case.next_audit()).stale_action == "GATE_SILENT"
+    case.llm.chat_completion.assert_awaited_once()
+    case.sender.set_msg_emoji_like.assert_not_awaited()
+    prompt = case.llm.chat_completion.await_args.args[1][-1].content
+    assert '"speak":true,"reason"' in prompt and "react_intents" not in prompt
+
+
+async def test_l2_reaction_budget_and_group_notices_in_dialogue(make_case):
+    case = make_case([_gated_profile()])
+    runtime = case.manager.runtimes[1]
+
+    async def turn(msg_id, output):
+        case.llm.chat_completion.side_effect = [
+            _result('{"speak":true,"reason":"朋友群"}'),
+            _result(output),
+        ]
+        await case.manager.handle_group_event(_event(msg_id, text=f"群友发言 {msg_id}"))
+        audit = await case.next_audit()
+        return audit, case.llm.chat_completion.await_args.args[1]
+
+    audit, messages = await turn("10", "<|act:react:#1:抱抱|>")
+    assert audit.stale_action == "MAIN_REACT"
+    assert "抱抱（张臂安慰 / 忌强求亲近）" in messages[-1].content
+    case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "49", emoji_type="1")
+    case.sender.send_group_msg.assert_not_awaited()
+
+    notice = EmojiLikeNoticeEvent(
+        self_id=1,
+        group_id=_GROUP,
+        message_id="10",
+        user_qq=42,
+        emoji_id="49",
+        emoji_type="1",
+        is_add=True,
+    )
+    await case.manager.handle_emoji_like_notice(notice)
+    eyes = notice.model_copy(update={"emoji_id": "128064", "emoji_type": "2"})
+    await case.manager.handle_emoji_like_notice(eyes)
+    await case.manager.handle_emoji_like_notice(eyes.model_copy(update={"user_qq": 43}))
+
+    audit, messages = await turn("11", "我也在听。<|act:react:#1:赞|>")
+    assert audit.final_reply == "我也在听。"
+    assert "<|act:react:" not in messages[-1].content
+    assert "[我贴了:抱抱]" in messages[1].content
+    assert "群友贴表情:" in messages[1].content and "暗中观察×2" in messages[1].content
+    assert all(message.role != "assistant" for message in messages)
+    assert case.sender.set_msg_emoji_like.await_count == 1
+
+    bot_notice = notice.model_copy(update={"message_id": "1001", "emoji_id": "182"})
+    await case.manager.handle_emoji_like_notice(bot_notice)
+    await case.manager.handle_emoji_like_notice(notice.model_copy(update={"is_add": False}))
+    _, messages = await turn("12", "<|act:silent|>")
+    assert any(
+        message.role == "assistant" and "[群友贴表情: 笑哭×1]" in message.content
+        for message in messages
+    )
+    assert "抱抱×" not in messages[1].content
+
+    audit, messages = await turn("13", "这个我也喜欢！<|act:react:#1:暗中观察|><|act:react:#4:赞|>")
+    assert audit.final_reply == "这个我也喜欢！" and audit.target_msg_id is None
+    assert "抱抱（" not in messages[-1].content
+    assert case.sender.set_msg_emoji_like.await_count == 2
+    case.sender.set_msg_emoji_like.assert_awaited_with(1, "10", "128064", emoji_type="2")
+    assert runtime.sessions[_GROUP].bot_reacted_targets == {
+        ("10", "49", "1"),
+        ("10", "128064", "2"),
+    }
+
+    for msg_id in ("14", "15"):
+        await turn(msg_id, "<|act:silent|>")
+    audit, messages = await turn("16", "<|act:react:#1:赞|>")
+    assert audit.stale_action == "MAIN_REACT_BLOCKED"
+    assert "群表情白名单" not in messages[-1].content
+    assert case.sender.set_msg_emoji_like.await_count == 2
+
+
+async def test_duplicate_reaction_is_blocked_even_with_a_fresh_window(make_case):
+    profile = _gated_profile()
+    profile.reaction_cooldown.min_human_messages_between = 0
+    profile.reaction_cooldown.same_emoji_cooldown_seconds = 0
+    case = make_case([profile])
+    for msg_id, expected in (("10", "MAIN_REACT"), ("11", "MAIN_REACT_BLOCKED")):
+        case.llm.chat_completion.side_effect = [_gate_plan(), _result("<|act:react:m10:赞|>")]
+        await case.manager.handle_group_event(_event(msg_id))
+        assert (await case.next_audit()).stale_action == expected
+    case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76", emoji_type="1")
 
 
 @pytest.mark.parametrize(
@@ -661,7 +992,7 @@ async def test_gate_pass_keeps_the_main_models_action_choice(
 async def test_failed_reaction_records_audit_without_group_error_notice(
     make_case, responses: list[LLMResult], expected_outcome: str
 ) -> None:
-    case = make_case([_gated_profile()])
+    case = make_case([_gated_profile(enable_gate_reactions=expected_outcome.startswith("GATE"))])
     case.llm.chat_completion.side_effect = responses
     case.sender.set_msg_emoji_like.side_effect = OneBotSendError("unsupported emoji")
     with capture_logs() as logs:
@@ -1002,20 +1333,20 @@ async def test_shared_memory_worker_uses_each_bots_own_llm_client(make_case) -> 
     } == {bot_id: f"{bot_id} 的纪元摘要" for bot_id in clients}
 
 
-async def test_m1_restores_reset_boundary_and_preserves_literal_action_text(make_case) -> None:
+async def test_m1_restores_reset_boundary_and_accepts_legacy_reaction_target(make_case) -> None:
     case = make_case([_profile()])
     marker = "<|act:react:10:76|>"
     case.llm.chat_completion.return_value = _result(marker)
     await case.manager.handle_group_event(_event("10"))
     audit = await case.next_audit()
     assert case.manager.memory_worker is None
-    assert audit.final_reply == marker and audit.action_type == "reply"
+    assert audit.stale_action == "MAIN_REACT" and audit.action_type == "react"
     case.llm.chat_completion.assert_awaited_once()
     case.store.load_recent_messages.assert_awaited_once()
     case.store.load_recent_summaries.assert_awaited_once_with("first", _GROUP, limit=3)
     case.store.recall_memory_notes.assert_not_awaited()
     case.store.load_user_impressions.assert_not_awaited()
-    case.sender.set_msg_emoji_like.assert_not_awaited()
+    case.sender.set_msg_emoji_like.assert_awaited_once_with(1, "10", "76", emoji_type="1")
 
 
 async def test_manual_reset_persists_before_erasing_context_with_compaction_disabled(
@@ -1156,6 +1487,51 @@ async def test_manual_compaction_preserves_model_context_with_automatic_features
     assert "已经商量过周五的安排" not in context
 
 
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_epoch_trace_contains_summary_and_llm_operations(
+    make_case, trace_router, automatic
+) -> None:
+    profile = _profile()
+    profile.worker_model_key = "worker"
+    profile.compaction.enabled = automatic
+    profile.compaction.epoch_soft_messages = 1
+    profile.compaction.epoch_trigger_messages = 2
+    profile.compaction.keep_recent_messages = 1
+    summary = "大家决定周五见"
+    router = trace_router("worker", summary)
+    case = make_case([profile], {profile.bot_id: router})
+    case.store.load_recent_messages.return_value = [
+        _history("1", 42, "U1", "已经商量过周五的安排"),
+        _history("2", 43, "U2", "第二件事"),
+        _history("3", 44, "U3", "最近消息"),
+    ]
+    if automatic:
+        runtime = case.manager.runtimes[1]
+        session = await runtime._get_session(_GROUP)
+        assert session is not None
+        runtime._queue_epoch(session)
+        await runtime._epoch_tasks[_GROUP]
+    else:
+        result = await case.manager.manual_compact_group_context("first", _GROUP)
+        assert result.status == "succeeded"
+    (trace,) = case.traces.list_recent(event_type="epoch")
+    compact, commit = trace.steps
+    assert compact.detail["summary_preview"] == commit.detail["summary_preview"] == summary
+    assert compact.detail["summary_tokens"] > 0 and compact.detail["model_slot"] == "worker"
+    assert compact.detail["evicted_preview"][0] == {
+        "msg_id": "1",
+        "sender": "U1",
+        "text": "已经商量过周五的安排",
+    }
+    assert compact.detail["evicted_count"] == commit.detail["evicted"] == 2
+    assert commit.detail["remaining_messages"] == 1
+    (operation,) = [item for item in trace.operations if item["kind"] == "llm"]
+    assert operation["stage"] == "epoch_compact" and operation["output"] == summary
+    assert "已经商量过周五的安排" in operation["request_context"]["turns"][-1]["content"]
+    assert (operation["prompt_tokens"], operation["completion_tokens"]) == (27, 13)
+    assert operation["attempts"][0]["response_json"]["choices"]
+
+
 async def test_cold_context_load_retries_before_replaying_history_if_watermark_query_fails(
     make_case,
 ) -> None:
@@ -1243,7 +1619,9 @@ async def test_proactive_receipt_does_not_block_next_chat_turn(tmp_path: Path, m
         release.set()
         await job
         await runtime.shutdown()
-    store.mark_inspiration_status.assert_awaited_once_with("first", 7, InspirationStatus.SHARED)
+    store.mark_inspiration_status.assert_awaited_once_with(
+        "first", 7, InspirationStatus.SHARED, group_id=_GROUP
+    )
 
 
 @pytest.mark.parametrize("start_fails, restart", [(False, False), (True, False), (False, True)])
@@ -1411,7 +1789,7 @@ async def test_enabled_tools_share_the_gate_and_main_snapshot(make_case) -> None
 
 @pytest.mark.parametrize("mode", ["filtered", "silent", "react", "error"])
 async def test_tracing_keeps_short_circuits_and_errors(make_case, mode: str) -> None:
-    profile = _gated_profile()
+    profile = _gated_profile(enable_gate_reactions=mode == "react")
     if mode == "filtered":
         profile.trigger_mode = "mention_only"
         profile.gate.enabled = False
@@ -1867,7 +2245,7 @@ async def test_async_tool_callback_keeps_group_live_and_does_not_reenter(
         assert origin_traces
         origin_steps = {step.stage: step for step in origin_traces[0].steps}
         assert origin_steps["postprocess"].detail["async_tools"] == [
-            {"name": "web", "text": "促销日期", "status": "admitted"}
+            {"name": "web", "text": "促销日期", "initiator": "user_request", "status": "admitted"}
         ]
         assert origin_steps["postprocess"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
         assert origin_steps["dispatch"].detail["submitted_jobs"][0]["job_id"] == waiting_job.id
@@ -2022,8 +2400,19 @@ def test_draw_is_not_registered_when_workspace_is_disabled(make_case) -> None:
     assert case.manager._draw_http_client is None
 
 
+@pytest.mark.parametrize(
+    ("autonomous", "explicit_quote", "expected_quote"),
+    [(False, False, None), (True, False, None), (True, True, "origin")],
+)
+@pytest.mark.parametrize("protocol", ["text_tags", "native_tools"])
 async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(
-    make_case, tmp_path
+    make_case,
+    tmp_path,
+    autonomous,
+    explicit_quote,
+    expected_quote,
+    protocol,
+    monkeypatch,
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -2033,32 +2422,56 @@ async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(
     from kairos.subagent.types import SubAgentRunResult
 
     profile = _profile()
+    profile.action_protocol = protocol
+    profile.memory.enabled = protocol == "native_tools"
     profile.trigger_mode = "mention_only"
     profile.workspace.enabled = True
     profile.workspace.root_dir = str(tmp_path)
     profile.subagents.enabled = True
     profile.subagents.draw.enabled = True
     case = make_case([profile])
+    note_recorded = asyncio.Event()
+    schedule_note = Mock(side_effect=lambda *_: note_recorded.set())
+    if case.manager.memory_worker is not None:
+        monkeypatch.setattr(case.manager.memory_worker, "schedule_note", schedule_note)
     runtime = case.manager.runtimes[1]
     root = runtime.workspace.root
-    artwork = root / "artworks" / "rain.png"
+    artwork = root / "artworks" / "moss-1234abcd.png"
     artwork.parent.mkdir(parents=True)
     Image.new("RGB", (32, 32)).save(artwork)
     receipt = asyncio.Event()
+    prepared = asyncio.Event()
+    finish = asyncio.Event()
+    media_id = None
 
     async def send_image(*_args, **_kwargs):
         receipt.set()
         return "artwork-auto"
 
     case.sender.send_group_image = AsyncMock(side_effect=send_image)
-    runner = Mock(
-        run=AsyncMock(
-            return_value=SubAgentRunResult(
-                "雨夜小猫画好了",
-                {"artwork_path": "artworks/rain.png"},
-            )
+
+    async def draw(request):
+        nonlocal media_id
+        assert request.job.initiator == ("bot_autonomous" if autonomous else "user_request")
+        assert request.job.request_text == "雨夜小猫"
+        prepared.set()
+        await finish.wait()
+        asset = await runtime.media_service.ingest_artwork(
+            profile.bot_id,
+            artwork.read_bytes(),
+            ".png",
+            caption="雨夜小猫",
+            tags=["小猫"],
+            origin_source="draw_subagent",
+            group_id=request.job.group_id,
+            legacy_rel_path="artworks/moss-1234abcd.png",
         )
-    )
+        media_id = asset.id
+        return SubAgentRunResult(
+            "雨夜小猫画好了", {"artwork_path": asset.rel_path, "media_asset_id": asset.id}
+        )
+
+    runner = Mock(run=AsyncMock(side_effect=draw))
     runtime.async_tool_manager = AsyncToolManager(
         profile.bot_id,
         profile.subagents,
@@ -2066,14 +2479,45 @@ async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(
         root=tmp_path,
     )
 
-    async def reply(_slot, messages, **_overrides):
-        if "<tool_callback " in messages[-1].content:
-            return _result("画好啦，我把背景调暖了一点。")
-        return _result("行，我去画。<|tool:draw:雨夜小猫|>")
+    async def reply(_slot, messages, **overrides):
+        tail = messages[-1].content
+        if "<tool_callback " in tail:
+            assert "作品媒体 ID" in tail
+            if protocol == "native_tools":
+                assert "<|act:" not in tail and "<|tool:" not in tail
+                if tools := overrides.get("tools"):
+                    assert {tool.name for tool in tools} == {"send_media", "save_note"}
+                    return _native_result(
+                        "",
+                        _native_call("send_media", asset_id=media_id),
+                        _native_call("save_note", content="画完雨夜小猫"),
+                        _native_call("draw_artwork", prompt="禁止循环", initiator="bot_autonomous"),
+                    )
+                assert "<tool_facts>" in tail
+            else:
+                assert "<|act:media:ID|>" in tail
+            if autonomous:
+                assert "主动想画" in tail and "请求者" not in tail and "原消息" not in tail
+            else:
+                assert "请求者" in tail and "原消息 origin" in tail
+            return _result(
+                ("<回复 #1> " if explicit_quote else "") + "画好啦，我把背景调暖了一点。"
+            )
+        if protocol == "native_tools":
+            initiator = "bot_autonomous" if autonomous else "user_request"
+            return _native_result(
+                "行，我去画。", _native_call("draw_artwork", prompt="雨夜小猫", initiator=initiator)
+            )
+        return _result("行，我去画。<|tool:draw:" + ("self:" if autonomous else "") + "雨夜小猫|>")
 
     case.llm.chat_completion.side_effect = reply
     await case.manager.handle_group_event(_event("origin", mention=True, text="画张雨夜小猫"))
     await asyncio.wait_for(case.sends.get(), timeout=2)
+    await asyncio.wait_for(prepared.wait(), timeout=2)
+    if autonomous:
+        await case.manager.handle_group_event(_event("next1", text="群友继续聊"))
+        await case.manager.handle_group_event(_event("next2", text="群友又聊了一句"))
+    finish.set()
     await asyncio.wait_for(receipt.wait(), timeout=2)
     case.sender.send_group_image.assert_awaited_once_with(
         1,
@@ -2081,5 +2525,125 @@ async def test_draw_callback_auto_attaches_artwork_when_l2_omits_image_tag(
         artwork,
         workspace_root=root,
         caption="画好啦，我把背景调暖了一点。",
-        reply_to_msg_id=None,
+        reply_to_msg_id=expected_quote,
     )
+    if protocol == "native_tools":
+        await asyncio.wait_for(note_recorded.wait(), timeout=2)
+        schedule_note.assert_called_once_with(profile, _GROUP, "画完雨夜小猫")
+    runner.run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("protocol", ["text_tags", "native_tools"])
+async def test_l2_media_actions_recall_and_dispatch_only_within_origin_group(
+    tmp_path, make_case, protocol
+) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    profile = _profile()
+    profile.action_protocol = protocol
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    case = make_case([profile])
+    runtime = case.manager.runtimes[1]
+    service = runtime.media_service
+    assert service is not None
+    image = BytesIO()
+    Image.new("RGB", (32, 32), "green").save(image, format="PNG")
+    asset = await service.ingest_artwork(
+        profile.bot_id,
+        image.getvalue(),
+        ".png",
+        caption="雨夜小猫",
+        tags=["雨夜"],
+        origin_source="draw_subagent",
+        group_id=_GROUP,
+        legacy_rel_path="artworks/moss-00112233.png",
+    )
+    sticker = BytesIO()
+    Image.new("RGB", (32, 32), "blue").save(sticker, format="PNG")
+    sticker_asset = await service.collect_group_sticker(
+        profile, _GROUP, 42, sticker.getvalue(), summary="雨夜小猫表情", is_mface=True
+    )
+    assert asset.id is not None and sticker_asset is not None and sticker_asset.id is not None
+    case.sender.send_group_image = AsyncMock(return_value="9000")
+    case.llm.chat_completion.side_effect = [
+        _result(f"<|act:media:{asset.id}|>"),
+        _result(f"换个话题 <|act:media:{asset.id}|>"),
+        _result(f"就不发啦 <|act:image:{asset.rel_path}|>"),
+        _result(f"看看文字 <|act:media:{sticker_asset.id}|>"),
+    ]
+    if protocol == "native_tools":
+        # Give the foreign group one candidate so send_media is attached there too.
+        public = await service.ingest_artwork(
+            profile.bot_id,
+            sticker.getvalue(),
+            ".png",
+            caption="雨夜也能看的公开图片",
+            tags=["雨夜"],
+            origin_source="image_gen",
+        )
+        case.llm.chat_completion.side_effect = [
+            _native_result("雨夜小猫。", _native_call("send_media", asset_id=asset.id)),
+            _native_result("换个话题", _native_call("send_media", asset_id=asset.id)),
+            _result(f"就不发啦 <|act:image:{asset.rel_path}|>"),
+            _native_result("看看文字", _native_call("send_media", asset_id=sticker_asset.id)),
+        ]
+    for turn, group_id in enumerate([_GROUP, _GROUP + 1, _GROUP + 1, _GROUP + 1], 10):
+        await case.manager.handle_group_event(
+            _event(str(turn), group_id=group_id, mention=True, text="雨夜小猫")
+        )
+        await case.next_audit()
+    case.sender.send_group_image.assert_awaited_once()
+    assert case.sender.send_group_image.await_args.args[1] == _GROUP
+    assert case.sender.send_group_msg.await_count == 3
+    first, *foreign = [
+        call.args[1][-1].content for call in case.llm.chat_completion.await_args_list
+    ]
+    assert f"[media:{asset.id}]" in first
+    assert ("<|act:media:ID|>" in first) == (protocol == "text_tags")
+    assert f"[media:{sticker_asset.id}]" in first
+    assert all(f"[media:{asset.id}]" not in tail and asset.rel_path not in tail for tail in foreign)
+    if protocol == "native_tools":
+        assert all(f"[media:{public.id}]" in tail for tail in foreign)
+        for call in case.llm.chat_completion.await_args_list:
+            assert "send_media" in {tool.name for tool in call.kwargs["tools"]}
+    await runtime.shutdown()
+    recalled = await service.recall_for_group(
+        profile.bot_id, _GROUP, [_history("new", 42, "U1:客人", "雨夜小猫")]
+    )
+    assert next(item.share_count for item in recalled if item.id == asset.id) == 1
+
+
+async def test_sticker_collection_does_not_block_chat_or_repeat_within_cooldown(
+    tmp_path, make_case, monkeypatch
+) -> None:
+    profile = _profile()
+    profile.workspace.enabled = True
+    profile.workspace.root_dir = str(tmp_path)
+    profile.workspace.media.sticker_collect_enabled = True
+    case = make_case([profile])
+    service = case.manager.runtimes[1].media_service
+    assert service is not None
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    collect = AsyncMock(side_effect=hold)
+    monkeypatch.setattr(service, "collect_group_sticker", collect)
+    case.llm.chat_completion.side_effect = [_result("第一条已收到"), _result("第二条已收到")]
+    try:
+        for msg_id, expected in (("10", "第一条已收到"), ("11", "第二条已收到")):
+            event = _event(msg_id, mention=True)
+            event.segments.append(
+                MessageSegment(type="mface", data={"url": "https://gchat.qpic.cn/example"})
+            )
+            await case.manager.handle_group_event(event)
+            await asyncio.wait_for(started.wait(), 1)
+            assert (await case.next_audit()).final_reply == expected
+        collect.assert_awaited_once()
+    finally:
+        release.set()

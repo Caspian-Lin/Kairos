@@ -55,10 +55,9 @@ def supports_vision(config: LLMModelConfig) -> bool:
     model = config.model.rsplit("/", 1)[-1].casefold()
     if any(kind in model for kind in _TEXT_OR_OTHER_MODELS):
         return False
-    if config.provider in {"openai_compatible", "opencode_go"} and model in {
-        "kimi-k2.5",
-        "kimi-k2.6",
-    }:
+    if config.provider in {"openai_compatible", "opencode_go"} and (
+        model in {"kimi-k2.5", "kimi-k2.6"} or model.startswith("deepseek-v4")
+    ):
         return True
     match config.request_format:
         case "gemini_generate_content":
@@ -92,10 +91,10 @@ async def prepare_images(
     )
     selected = list(reversed(list(islice(recent_images, MAX_CHAT_IMAGES))))
 
-    def key(image: MessageImage) -> tuple[Path | None, Path | None, int | None, str]:
+    def key(image: MessageImage) -> tuple[Path | bytes | None, Path | None, int | None, str]:
         if image.local_path is not None:
             return image.local_path, image.allowed_root, image.max_edge, ""
-        return None, None, None, image.url
+        return image.data, None, image.max_edge, image.url
 
     unique = {key(image): image for _, image in selected}
     prepared = await asyncio.gather(
@@ -122,6 +121,10 @@ async def _prepare_image(
                 loop = asyncio.get_running_loop()
                 if image.local_path is not None:
                     decode = loop.run_in_executor(_IMAGE_DECODER, _local_image, image)
+                elif image.data is not None and len(image.data) <= _MAX_SOURCE_BYTES:
+                    decode = loop.run_in_executor(
+                        _IMAGE_DECODER, _static_image, image.data, image.max_edge or _MAX_EDGE
+                    )
                 elif (data := await _download_image(client, image.url)) is not None:
                     decode = loop.run_in_executor(_IMAGE_DECODER, _static_image, data)
                 return await asyncio.shield(decode) if decode is not None else None

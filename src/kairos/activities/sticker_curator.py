@@ -5,17 +5,23 @@ import re
 from pathlib import PurePosixPath
 
 from kairos.config import BotProfile
+from kairos.media import MediaIntakeService
 from kairos.models import InspirationItem, WorkspaceFileEntry
 from kairos.protocols import WorkspaceSandboxProtocol
 from kairos.sandbox.workspace import is_workspace_image
 
 
 class StickerCurator:
+    def __init__(self, media_service: MediaIntakeService | None = None) -> None:
+        self._media_service = media_service
+
     async def run(
         self, profile: BotProfile, workspace: WorkspaceSandboxProtocol
     ) -> list[InspirationItem]:
         if profile.workspace.enabled:
             await self.directory_summary(workspace)
+            if self._media_service is not None:
+                await self._media_service.sync_operator_files(profile.bot_id)
         return []
 
     async def directory_summary(

@@ -213,6 +213,12 @@ class OneBotPeer:
                     {"status": "ok", "retcode": 0, "data": {"online": True}, "echo": action["echo"]}
                 )
                 continue
+            if action["action"] in {"get_group_list", "get_group_info"}:
+                data = [] if action["action"] == "get_group_list" else {}
+                await self._socket.send_json(
+                    {"status": "ok", "retcode": 0, "data": data, "echo": action["echo"]}
+                )
+                continue
             if action["action"] == "set_msg_emoji_like":
                 await self._socket.send_json(
                     {"status": "ok", "retcode": 0, "data": {"result": True}, "echo": action["echo"]}
@@ -760,7 +766,7 @@ async def test_model_gate_silence_bypasses_chat_and_onebot_actions(make_replay) 
 async def test_gate_reacts_over_websocket_and_persists_receipt_and_audit(
     make_replay,
 ) -> None:
-    case = await make_replay(lin_options=_gate_options())
+    case = await make_replay(lin_options=_gate_options(enable_gate_reactions=True))
     case.model.plan(
         _GATE_MODEL,
         '{"speak":false,"react_intents":[{"target_msg_id":"#1","mood":"祝贺"}],"reason":"表示祝贺"}',
@@ -816,7 +822,12 @@ async def test_chat_model_can_veto_or_react_after_gate_pass(make_replay, answer:
     else:
         reaction = await case.lin.next_reaction()
         assert reaction["action"] == "set_msg_emoji_like"
-        assert reaction["params"] == {"message_id": "102", "emoji_id": "66", "set": True}
+        assert reaction["params"] == {
+            "message_id": "102",
+            "emoji_id": "66",
+            "emoji_type": "1",
+            "set": True,
+        }
         assert (audit.stale_action, audit.action_type, audit.target_msg_id, audit.emoji_id) == (
             "MAIN_REACT",
             "react",

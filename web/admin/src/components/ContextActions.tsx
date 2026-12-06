@@ -6,10 +6,11 @@ interface ContextActionsProps {
   api: ApiClient;
   botId: string;
   groupId: string;
+  groupLabel?: string;
   onUpdated: () => void;
 }
 
-export function ContextActions({ api, botId, groupId, onUpdated }: ContextActionsProps) {
+export function ContextActions({ api, botId, groupId, groupLabel, onUpdated }: ContextActionsProps) {
   const [confirming, setConfirming] = useState(false);
   const [clearHot, setClearHot] = useState(false);
   const [busy, setBusy] = useState<"reset" | "compact" | null>(null);
@@ -55,7 +56,7 @@ export function ContextActions({ api, botId, groupId, onUpdated }: ContextAction
       </div>
       {confirming && (
         <div className="context-confirm" role="group" aria-label="确认重置上下文">
-          <p>清空群 {groupId} 的对话和滚动摘要，之后的对话将从新上下文开始。</p>
+          <p>清空{groupLabel ?? `群 ${groupId}`}的对话和滚动摘要，之后的对话将从新上下文开始。</p>
           <label className="toggle-row">
             <input type="checkbox" checked={clearHot} onChange={(e) => setClearHot(e.target.checked)} />
             同时清除该群热缓存

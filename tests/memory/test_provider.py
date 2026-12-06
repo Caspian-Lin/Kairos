@@ -324,7 +324,10 @@ async def test_adaptive_impressions_use_requested_groups_name_even_with_mixed_hi
         )
     ]
     provider = PgMemoryProvider(
-        store, None, adaptive_store=store, memory_config=runtime_config(MemoryConfig)
+        store,
+        None,
+        adaptive_store=store,
+        memory_config=runtime_config(MemoryConfig, isolation_mode="scoped_shared"),
     )
     msg = _message("显卡")
     foreign = msg.model_copy(update={"group_id": 201, "sender_alias": "外群昵称"})

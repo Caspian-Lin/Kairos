@@ -14,6 +14,7 @@ from PIL import Image
 from pydantic import ValidationError
 
 from kairos.config import DrawSubAgentConfig, WorkspaceConfig
+from kairos.media import MediaIntakeService
 from kairos.models import LLMResult, ToolCall
 from kairos.protocols import LLMClient
 from kairos.runtime.local_service import ManagedLocalService
@@ -342,10 +343,15 @@ async def test_managed_draw_cold_start_is_outside_the_generation_deadline(worksp
     assert not leased and not slot.locked()
 
 
+@pytest.mark.parametrize("autonomous", [False, True])
 async def test_draw_reviews_actual_drafts_and_publishes_only_the_approved_artwork(
-    workspaces, tmp_path
+    workspaces,
+    tmp_path,
+    autonomous,
 ) -> None:
     request, workspace = workspaces
+    if autonomous:
+        request.job.initiator = "bot_autonomous"
     note = tmp_path / "note.md"
     note.write_text("# 构图与尺寸心得\n旧心得")
     config = DrawSubAgentConfig(note_path=str(note))
@@ -360,6 +366,10 @@ async def test_draw_reviews_actual_drafts_and_publishes_only_the_approved_artwor
         turns += 1
         names = {tool.name for tool in kwargs["tools"]}
         assert {"read_drawing_note", "update_drawing_note"} <= names
+        assert ("主动创作" in messages[0].content) is autonomous
+        note_tool = next(tool for tool in kwargs["tools"] if tool.name == "update_drawing_note")
+        for word in ("群名", "群友昵称", "特定用户 OC", "群内私密设定"):
+            assert word in messages[0].content and word in note_tool.description
         assert "<persona>\n水彩画师" in messages[0].content
         assert "Qwen3.5" in messages[0].content
         assert "旧心得" in messages[0].content
@@ -385,9 +395,19 @@ async def test_draw_reviews_actual_drafts_and_publishes_only_the_approved_artwor
         )
 
     llm.chat_completion.side_effect = reply
+    service = MediaIntakeService(workspace)
     result = await DrawSubAgent(
-        llm, "vision", config, backend, workspace, persona_prompt="水彩画师"
+        llm, "vision", config, backend, workspace, persona_prompt="水彩画师", media_service=service
     ).run(request)
+    asset_id = result.payload["media_asset_id"]
+    registered = await service.get_visible_asset(request.job.bot_id, request.job.group_id, asset_id)
+    assert registered is not None
+    assert registered.origin_user_qq == (None if autonomous else request.job.requester_qq)
+    assert registered.visibility == "private_group"
+    assert (
+        await service.get_visible_asset(request.job.bot_id, request.job.group_id + 1, asset_id)
+        is None
+    )
     assert result.error_type is None and turns == 3
     assert result.payload["attempts"] == 2
     assert result.payload["tags"] == ["猫", "绘本"]

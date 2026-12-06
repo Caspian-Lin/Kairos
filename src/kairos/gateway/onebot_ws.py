@@ -392,6 +392,40 @@ class OneBotWSGateway:
             return
         await self._dispatch_status(self_id, socket, lambda: callback(self_id))
 
+    async def get_group_list(self, self_id: int) -> dict[int, str]:
+        data = await self._group_directory_action(self_id, "get_group_list", {})
+        names: dict[int, str] = {}
+        if isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict) or not (name := _text(row.get("group_name")).strip()):
+                    continue
+                try:
+                    group_id = _integer(row.get("group_id"))
+                except ValueError:
+                    continue
+                if 0 < group_id < 2**63:
+                    names[group_id] = name
+        return names
+
+    async def get_group_info(self, self_id: int, group_id: int) -> str | None:
+        data = await self._group_directory_action(self_id, "get_group_info", {"group_id": group_id})
+        return (_text(data.get("group_name")).strip() or None) if isinstance(data, dict) else None
+
+    async def _group_directory_action(
+        self, self_id: int, action: str, params: dict[str, Any]
+    ) -> Any:
+        try:
+            response = await self._call_action(self_id, action, params, "read group names")
+        except OneBotSendError as exc:
+            _log.debug(
+                "onebot_group_lookup_failed",
+                self_id=self_id,
+                action=action,
+                error_type=type(exc).__name__,
+            )
+            return None
+        return response.get("data")
+
     async def send_group_msg(
         self, self_id: int, group_id: int, text: str, reply_to_msg_id: str | None = None
     ) -> str | None:
