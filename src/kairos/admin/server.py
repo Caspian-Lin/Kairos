@@ -399,14 +399,10 @@ class AdminServer:
 
     async def _read_yaml(self, _request: web.Request) -> web.Response:
         try:
-            source, revision = await asyncio.to_thread(self._yaml.read)
+            source, revision, error = await asyncio.to_thread(self._yaml.read_for_admin)
         except (OSError, ValueError):
             raise web.HTTPBadRequest(text="无法读取 UTF-8 YAML 配置文件") from None
-        diagnostic = None
-        try:
-            await asyncio.to_thread(self._yaml.validate, source)
-        except ValueError as exc:
-            diagnostic = self._yaml_diagnostic(exc)
+        diagnostic = self._yaml_diagnostic(error) if error is not None else None
         return web.json_response({"source": source, "revision": revision, "diagnostic": diagnostic})
 
     async def _write_yaml(self, request: web.Request) -> web.Response:
@@ -682,6 +678,9 @@ class AdminServer:
             origins = Counter(item.origin for item in items)
             m1 = {
                 "total_items": len(items),
+                "staged_count": sum(
+                    item.origin == "l4a_fact" and item.consolidated_at is None for item in items
+                ),
                 "max_items": config["m1_max_items"],
                 "estimated_tokens": sum(estimate_tokens(item.summary_text) for item in items),
                 "max_tokens": config["m1_snapshot_max_tokens"],
@@ -1038,6 +1037,7 @@ def _memory_config(profile: BotProfile) -> dict[str, Any]:
             include={
                 "enabled",
                 "m1_max_items",
+                "m1_max_staged_items",
                 "m1_max_notes",
                 "warm_trigger_messages",
                 "on_demand_recall_enabled",

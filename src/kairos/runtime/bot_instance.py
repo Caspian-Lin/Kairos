@@ -50,6 +50,7 @@ from kairos.models import (
     InspirationStatus,
     LLMResult,
     MemoryScratchpadItem,
+    MessageImage,
     NormalizedMessage,
     PipelineStep,
     PipelineTrace,
@@ -79,6 +80,8 @@ from kairos.protocols import (
 from kairos.runtime.fsm import BioRhythmFSM
 from kairos.runtime.group_session import GroupSession, RuntimeGateHook
 from kairos.runtime.stale_check import evaluate_stale
+from kairos.subagent.manager import AsyncToolManager
+from kairos.subagent.types import ToolJobRecord
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.operations import (
     Operation,
@@ -341,6 +344,7 @@ class BotRuntime:
         slow_llm: LLMClient | None = None,
         activities: Sequence[ActivityPlugin] = (),
         emoji_catalog: EmojiCatalogManager | None = None,
+        async_tool_manager: AsyncToolManager | None = None,
     ) -> None:
         self.profile = profile
         self.sessions: dict[int, GroupSession] = {}
@@ -357,6 +361,7 @@ class BotRuntime:
         self._tool_registry = tool_registry
         self._trace_store = trace_store
         self._tool_sandbox = tool_sandbox
+        self.async_tool_manager = async_tool_manager
         self.fsm = BioRhythmFSM(profile.schedule)
         self.workspace = workspace
         self._inspiration_store = inspiration_store
@@ -503,6 +508,8 @@ class BotRuntime:
 
     async def shutdown(self) -> None:
         self._closing = True
+        if self.async_tool_manager is not None:
+            await self.async_tool_manager.shutdown()
         if self._dreaming_task is not None:
             self._dreaming_task.cancel()
             await asyncio.gather(self._dreaming_task, return_exceptions=True)
@@ -667,7 +674,7 @@ class BotRuntime:
         decision = self._gate_decisions.get(group_id) if group_id is not None else None
         latest_user = next((message for message in reversed(history) if not message.is_bot), None)
         tools = self._configured_tools()
-        memory = self._working_memory(session, history) if session else WarmMemory()
+        memory = self._working_memory(session) if session else WarmMemory()
         snapshot = self._prepare_context(group_id, history, memory, tools)
         return {
             **ContextBuilder.inspect_context(
@@ -1345,7 +1352,7 @@ class BotRuntime:
             if self._context_superseded(session, generation):
                 trace.end("skipped", on_demand_recalled=True, reason="context_reset")
                 return "CONTEXT_RESET"
-        memory = self._working_memory(session, history)
+        memory = self._working_memory(session)
         tools = self._configured_tools()
         recall_trace = (
             worker.last_recall_trace(profile.bot_id, group_id)
@@ -1445,6 +1452,8 @@ class BotRuntime:
 
         trace.start("L2_context_build")
         deep_recall_note: str | None = None
+        async_manager = self.async_tool_manager
+        tool_acks = async_manager.acknowledgements if async_manager is not None else {}
 
         def build_context(
             *,
@@ -1464,6 +1473,7 @@ class BotRuntime:
                 allow_recall_action=worker is not None,
                 deep_recall_note=deep_recall_note,
                 metadata_echo_warning=session.recent_metadata_echo,
+                async_tools=tuple(tool_acks),
                 now=context_time,
             )
 
@@ -1526,6 +1536,7 @@ class BotRuntime:
             max_bubbles=profile.reply_max_bubbles,
             note_max_chars=profile.memory.note_max_chars,
             think_max_chars=profile.memory.associative_hint_max_chars,
+            async_tool_acks=tool_acks,
             enable_react=not forced_reply and session.m2_enabled,
             strict=profile.prompt_style == "strict",
             split_lines=True,
@@ -1552,7 +1563,7 @@ class BotRuntime:
             if self._context_superseded(session, generation):
                 trace.end("skipped", reason="context_reset", **recall_detail)
                 return "CONTEXT_RESET"
-            memory = self._working_memory(session, history)
+            memory = self._working_memory(session)
             snapshot = self._prepare_context(group_id, history, memory, tools, now=context_time)
             deep_recall_note = (
                 "深度记忆检索失败。" if error else f"已完成深度记忆检索，命中 {len(hits)} 条。"
@@ -1613,6 +1624,18 @@ class BotRuntime:
         if empty_after_retry:
             processed = process_output(fallback or SILENT_ACTION)
         reply_text, media = await self._resolve_media(processed.content)
+        jobs = tuple(job for job in processed.async_tools if job.name in tool_acks)
+        admitted = (
+            tuple(job for job in jobs if async_manager.has_capacity(group_id, job.name))
+            if async_manager is not None
+            else ()
+        )
+        if jobs and not admitted:
+            reply_text, media = "这个任务现在排满了，等会儿再试吧。", None
+        elif admitted and not (reply_text or media):
+            reply_text = " ".join(tool_acks[job.name] for job in admitted)
+        if admitted and len(admitted) < len(jobs):
+            reply_text = (reply_text + " 还有一项任务现在排满了。").strip()
         if self._context_superseded(session, generation):
             trace.end("skipped", reason="context_reset")
             return "CONTEXT_RESET"
@@ -1641,6 +1664,20 @@ class BotRuntime:
             note_text=processed.note_text,
             recall_query=processed.recall_query,
             stripped_metadata=processed.stripped_metadata,
+            async_tools=[
+                {
+                    "name": tool.name,
+                    "text": tool.text,
+                    "status": (
+                        "admitted"
+                        if tool in admitted
+                        else "disabled"
+                        if tool.name not in tool_acks
+                        else "queue_full"
+                    ),
+                }
+                for tool in processed.async_tools
+            ],
         )
         if action_type in {ActionType.THINK, ActionType.NOTE}:
             self._schedule_output_memory(
@@ -1726,10 +1763,385 @@ class BotRuntime:
             return (
                 "CONTEXT_RESET" if self._context_superseded(session, generation) else "FSM_SLEEPING"
             )
+        if (
+            admitted
+            and async_manager is not None
+            and not self._context_superseded(session, generation)
+        ):
+            excerpt = "\n".join(
+                f"{message.sender_alias}: {message.content[:200]}"
+                for message in history[-8:]
+                if not message.is_kairos_notice
+            )
+            origin_trace_id = trace.trace.trace_id if trace.trace is not None else ""
+            submitted_jobs: list[dict[str, Any]] = []
+            for job in admitted:
+                submitted = async_manager.submit(
+                    job,
+                    trigger,
+                    generation,
+                    trigger_seq,
+                    excerpt,
+                    self.handle_tool_completion,
+                    origin_trace_id=origin_trace_id,
+                )
+                if submitted is not None:
+                    submitted_jobs.append(
+                        {
+                            "job_id": submitted.id,
+                            "tool": submitted.tool_name,
+                            "request_text": submitted.request_text,
+                            "job_trace_id": f"{submitted.id}-job",
+                            "callback_trace_id": f"{submitted.id}-callback",
+                        }
+                    )
+            if submitted_jobs:
+                trace.set_step_detail("postprocess", submitted_jobs=submitted_jobs)
+                trace.set_step_detail("dispatch", submitted_jobs=submitted_jobs)
         self._schedule_output_memory(group_id, history, processed.think_hint, processed.note_text)
         if audit.final_reply is not None:
             self._record_mentioned_inspirations(memory.inspirations, audit.final_reply, media)
         return action
+
+    async def handle_tool_completion(self, job: ToolJobRecord) -> None:
+        """Deliver a background result against the group's current context."""
+        manager = self.async_tool_manager
+        if manager is None or job.bot_id != self.profile.bot_id:
+            return
+        started_at = datetime.now(UTC)
+        started = monotonic()
+        outcome = "CANCELLED"
+        base_links: dict[str, Any] = {
+            "job_id": job.id,
+            "tool": job.tool_name,
+            "origin_msg_id": job.origin_msg_id,
+            "origin_trace_id": job.origin_trace_id or None,
+            "job_trace_id": f"{job.id}-job",
+        }
+        detail: dict[str, Any] = dict(base_links)
+        steps: list[PipelineStep] = []
+        operations: list[dict[str, Any]] = []
+        callback_request_context: dict[str, Any] | None = None
+        session = self.sessions.get(job.group_id)
+        try:
+            if session is None:
+                if job.delivered_msg_id is None:
+                    await manager.suppress_delivery(job)
+                return
+            with capture_operations(operations):
+                async with session.pipeline_lock:
+                    if job.delivered_msg_id is not None:
+                        outcome = "ALREADY_DELIVERED"
+                        return
+                    if job.status not in {"succeeded", "failed"}:
+                        return
+                    if self._closing or self._context_superseded(
+                        session, job.origin_context_generation
+                    ):
+                        await manager.suppress_delivery(job)
+                        return
+                    remaining = (job.expires_at - datetime.now(UTC)).total_seconds()
+                    if remaining <= 0:
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    ctx_started = monotonic()
+                    ctx_offset = max(0, round((ctx_started - started) * 1000))
+                    set_operation_stage("callback_context")
+                    history = list(session.buffer)
+                    memory = self._working_memory(session)
+                    snapshot = self._prepare_context(
+                        job.group_id, history, memory, self._configured_tools()
+                    )
+                    callback, images = await self._prepare_tool_callback(job)
+                    messages = snapshot.build_messages(
+                        self.profile,
+                        tool_callback=callback,
+                        callback_images=images,
+                    )
+                    inspected = ContextBuilder.inspect_context(
+                        self.profile,
+                        snapshot=snapshot.without_tools(),
+                        stage="main",
+                        attached_tools=(),
+                        request_messages=messages,
+                    )
+                    callback_request_context = inspected
+                    artwork_relpath = callback.result_payload.get("artwork_path")
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_context",
+                            status="ok",
+                            latency_ms=round((monotonic() - ctx_started) * 1000),
+                            offset_ms=ctx_offset,
+                            detail={
+                                **base_links,
+                                "job_status": job.status,
+                                "request_text": job.request_text[:400],
+                                "result_summary": callback.result_summary[:600],
+                                "artwork_path": artwork_relpath
+                                if isinstance(artwork_relpath, str)
+                                else None,
+                                "image_count": len(images),
+                                "turns": len(messages),
+                                "estimated_usage": inspected["total_tokens"],
+                            },
+                        )
+                    )
+                    llm_started = monotonic()
+                    llm_offset = max(0, round((llm_started - started) * 1000))
+                    set_operation_stage("callback_llm")
+                    try:
+                        async with asyncio.timeout_at(
+                            asyncio.get_running_loop().time()
+                            + max(0.0, (job.expires_at - datetime.now(UTC)).total_seconds())
+                        ):
+                            result = await self._llm.chat_completion(
+                                self.profile.chat_model_key,
+                                messages,
+                                session_id=session.llm_session_id,
+                            )
+                    except TimeoutError:
+                        steps.append(
+                            PipelineStep(
+                                stage="callback_llm",
+                                status="error",
+                                latency_ms=round((monotonic() - llm_started) * 1000),
+                                offset_ms=llm_offset,
+                                detail={**base_links, "error_type": "TimeoutError"},
+                            )
+                        )
+                        if datetime.now(UTC) < job.expires_at:
+                            raise
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    detail.update(
+                        model=result.model,
+                        prompt_tokens=result.prompt_tokens,
+                        completion_tokens=result.completion_tokens,
+                        llm_latency_ms=result.latency_ms,
+                    )
+                    processed = process_llm_output(
+                        result.content,
+                        [],
+                        similarity_threshold=1.0,
+                        max_bubbles=self.profile.reply_max_bubbles,
+                        note_max_chars=self.profile.memory.note_max_chars,
+                        think_max_chars=self.profile.memory.associative_hint_max_chars,
+                        strict=self.profile.prompt_style == "strict",
+                        split_lines=True,
+                        # The callback path strips async tags and has no submission step.
+                    )
+                    content, media = await self._resolve_media(processed.content)
+                    if media is not None and (
+                        media.kind != "image" or media.relpath != artwork_relpath
+                    ):
+                        media = None
+                    if (
+                        media is None
+                        and job.tool_name == "draw"
+                        and job.status == "succeeded"
+                        and isinstance(artwork_relpath, str)
+                        and images
+                        and images[0].local_path is not None
+                    ):
+                        media = _Media("image", artwork_relpath, images[0].local_path)
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_llm",
+                            status="ok",
+                            latency_ms=round((monotonic() - llm_started) * 1000),
+                            offset_ms=llm_offset,
+                            detail={
+                                **base_links,
+                                "model": result.model,
+                                "model_slot": self.profile.chat_model_key,
+                                "prompt_tokens": result.prompt_tokens,
+                                "completion_tokens": result.completion_tokens,
+                                "llm_latency_ms": result.latency_ms,
+                                "output_chars": len(result.content),
+                                "raw_output_preview": result.content[:600],
+                                "reply_preview": content[:400],
+                                "note_text": processed.note_text,
+                                "think_hint": processed.think_hint,
+                            },
+                        )
+                    )
+                    if self._closing or self._context_superseded(
+                        session, job.origin_context_generation
+                    ):
+                        await manager.suppress_delivery(job)
+                        return
+                    if datetime.now(UTC) >= job.expires_at:
+                        outcome = "EXPIRED"
+                        await manager.suppress_delivery(job, expired=True)
+                        return
+                    if not (content or media):
+                        content = (
+                            "这项任务没能完成。"
+                            if job.status == "failed"
+                            else "任务结束了，结果暂时没能整理出来。"
+                        )
+                    delta = session.seq - job.origin_seq
+                    reply_to = (
+                        job.origin_msg_id
+                        if delta >= 2
+                        else snapshot.reply_targets.get(processed.action.target_msg_id or "")
+                    )
+                    bubbles = (
+                        split_reply_bubbles(
+                            content,
+                            max_bubbles=self.profile.reply_max_bubbles,
+                            strict=self.profile.prompt_style == "strict",
+                            split_lines=True,
+                        )
+                        if content
+                        else [""]
+                    )
+                    dispatch_started = monotonic()
+                    dispatch_offset = max(0, round((dispatch_started - started) * 1000))
+                    set_operation_stage("callback_dispatch")
+                    sent_ids: list[str] = []
+                    for index, bubble in enumerate(bubbles):
+                        if index > 0:
+                            await asyncio.sleep(min(1.2, max(0.5, len(bubble) * 0.04)))
+                            if self._closing or self._context_superseded(
+                                session, job.origin_context_generation
+                            ):
+                                break
+                        sent_id = await self._send_bubble(
+                            session,
+                            bubble,
+                            media if index == 0 else None,
+                            reply_to if index == 0 else None,
+                        )
+                        sent_ids.append(sent_id)
+                    if not sent_ids:
+                        steps.append(
+                            PipelineStep(
+                                stage="callback_dispatch",
+                                status="skipped",
+                                latency_ms=round((monotonic() - dispatch_started) * 1000),
+                                offset_ms=dispatch_offset,
+                                detail={**base_links, "reason": "context_superseded"},
+                            )
+                        )
+                        await manager.suppress_delivery(job)
+                        return
+                    msg_id = sent_ids[-1]
+                    outcome = "DELIVERED"
+                    detail.update(
+                        message_id=msg_id,
+                        message_ids=sent_ids,
+                        reply_to_msg_id=reply_to,
+                        delta=delta,
+                        media_relpath=media.relpath if media is not None else None,
+                        sent_preview=content[:400],
+                        sent_bubbles=len(sent_ids),
+                    )
+                    steps.append(
+                        PipelineStep(
+                            stage="callback_dispatch",
+                            status="ok",
+                            latency_ms=round((monotonic() - dispatch_started) * 1000),
+                            offset_ms=dispatch_offset,
+                            detail={
+                                **base_links,
+                                "action": "DELIVERED",
+                                "message_id": msg_id,
+                                "message_ids": sent_ids,
+                                "reply_to_msg_id": reply_to,
+                                "delta": delta,
+                                "media_relpath": media.relpath if media is not None else None,
+                                "media_kind": media.kind if media is not None else None,
+                                "sent_preview": content[:400],
+                                "sent_bubbles": len(sent_ids),
+                                "planned_bubbles": len(bubbles),
+                            },
+                        )
+                    )
+                    # The gateway has acknowledged delivery. Finish recording it during shutdown.
+                    receipt = asyncio.create_task(manager.mark_delivered(job, msg_id))
+                    try:
+                        await asyncio.shield(receipt)
+                    except asyncio.CancelledError:
+                        await receipt
+                        raise
+                    self._schedule_output_memory(
+                        job.group_id, history, processed.think_hint, processed.note_text
+                    )
+                    self._queue_epoch(session)
+        except Exception as exc:  # noqa: BLE001 - Callback errors stay off the ingress pipeline.
+            outcome = "ERROR"
+            detail["error_type"] = type(exc).__name__
+        finally:
+            set_operation_stage("")
+            if self._trace_store is not None:
+                if not steps or outcome not in {"DELIVERED"}:
+                    steps.append(
+                        PipelineStep(
+                            stage="tool_callback",
+                            status="ok"
+                            if outcome == "DELIVERED"
+                            else "error"
+                            if outcome == "ERROR"
+                            else "skipped",
+                            detail=detail,
+                        )
+                    )
+                self._trace_store.record(
+                    PipelineTrace(
+                        trace_id=f"{job.id}-callback",
+                        bot_id=job.bot_id,
+                        group_id=job.group_id,
+                        msg_id=job.origin_msg_id,
+                        sender_alias=job.requester_alias,
+                        input_preview=job.request_text[:300],
+                        started_at=started_at,
+                        event_type="tool_callback",
+                        outcome=outcome,
+                        total_latency_ms=round((monotonic() - started) * 1000),
+                        steps=steps,
+                        request_context=callback_request_context,
+                        operations=operations,
+                    )
+                )
+
+    async def _prepare_tool_callback(
+        self,
+        job: ToolJobRecord,
+    ) -> tuple[ToolJobRecord, tuple[MessageImage, ...]]:
+        artwork = job.result_payload.get("artwork_path")
+        if artwork is None:
+            return job, ()
+        if (
+            job.tool_name == "draw"
+            and job.status == "succeeded"
+            and isinstance(artwork, str)
+            and artwork.startswith("artworks/")
+            and self.workspace is not None
+        ):
+            try:
+                path = await asyncio.to_thread(self.workspace.resolve_path, artwork)
+            except (OSError, ValueError):
+                pass
+            else:
+                return job, (
+                    MessageImage(
+                        job.id,
+                        local_path=path,
+                        allowed_root=self.workspace.root,
+                        label="本次绘画作品",
+                    ),
+                )
+        return job.model_copy(
+            update={
+                "result_payload": {
+                    key: value for key, value in job.result_payload.items() if key != "artwork_path"
+                }
+            }
+        ), ()
 
     def _schedule_output_memory(
         self,
@@ -2162,14 +2574,12 @@ class BotRuntime:
             keep += 1
         return session.reset_context(keep_latest=keep)
 
-    def _working_memory(
-        self, session: GroupSession, history: list[NormalizedMessage]
-    ) -> WarmMemory:
+    def _working_memory(self, session: GroupSession) -> WarmMemory:
         memory = (
             self._memory_worker.get_warm_memory(
                 self.profile.bot_id,
                 session.group_id,
-                recent_messages=history,
+                render=False,
             )
             if self._memory_worker is not None
             else WarmMemory()
@@ -2200,9 +2610,7 @@ class BotRuntime:
     def _hot_context(
         self, session: GroupSession, history: list[NormalizedMessage], threads: list[ThreadSummary]
     ) -> tuple[WarmMemory, list[NormalizedMessage]]:
-        return self._working_memory(session, history).model_copy(
-            update={"threads": threads}
-        ), history
+        return self._working_memory(session).model_copy(update={"threads": threads}), history
 
     async def _react(
         self,

@@ -81,10 +81,21 @@ llm_models:
     # 有限数值或 null，范围取决于模型。引用此槽的阶段统一使用该温度，null 省略请求参数。
     max_tokens: null
     # 正整数或 null，输出 token 上限。null 用协议或服务商默认值。
+    reasoning_model: false
+    # true 时，本槽的 max_tokens 是单次请求的最低预算，给思维链和正文预留空间。
     thinking_level: null
     # 小写枚举 minimal、low、medium、high 或 null。仅 Gemini GenerateContent 支持，null 省略参数。
     stream: null
     # 布尔值 true 流式，false 非流式。null 由 provider 选择，google_ai_studio 默认流式。
+
+  # OpenCode Go 订阅推理槽示例。省略 base_url 使用 /inference/go/openai/v1。
+  # reasoning:
+  #   provider: opencode_go
+  #   api_key: "${OPENCODE_API_KEY}"
+  #   model: deepseek-v4.1-flash
+  #   reasoning_model: true
+  #   max_tokens: 8192
+  #   stream: true
 
 bot:
 # 必填映射。两套预设共用账号和群白名单，运行时只选中一套。
@@ -232,7 +243,8 @@ bot:
       model: ""
       # llm_models 槽名。省略或 "" 跳过本阶段模型调用。
       system_rules: |-
-        压缩群聊时，用简洁中文保留正在推进的核心事实、观点归属与未决事项，丢弃无关闲聊和已在长期记忆里的稳定事实。提取记忆时，仅保留有证据的短期印象、有用约定、数字、纠正和 Bot 承诺。
+        压缩纪元时，用简洁中文保留核心事实、观点归属与未决事项。
+        提取记忆时，以中立的群聊记录员身份记录所有有信息量的事件、经历、动态、观点、讨论结论、实体提及、约定、习惯偏好和纠正。保留一次性已发生的事件，不按 Bot 的兴趣或关联程度筛选。仅过滤纯寒暄、表情、单字语气词和无意义刷屏。
       # 字符串，Epoch 压缩和记忆提取的系统规则正文。省略或 "" 留空，|- 保留正文内换行。
       enabled: false
       # 布尔值，true 自动压缩，false 不自动压缩。
@@ -290,7 +302,7 @@ bot:
       model: ""
       # llm_models 槽名。省略或 "" 跳过该模型调用。
       system_rules: |-
-        把有证据的短期事实按主题合并，忽略已过期约定和重复回忆。只有同一事实才选择已有节点 ID。
+        将有信息量的群聊事件、日常经历和已发生的一次性事件按主题写入群长期记忆。只有同一事实才选择已有节点 ID。drop_ids 仅用于没有增量信息的完全重复条目和误提取的纯水内容。
       # 字符串，定时记忆整理的系统规则正文。省略或 "" 留空，|- 保留正文内换行。
       mode: dry_run
       # 小写枚举 off、dry_run、active。分别为关闭、试运行、落实记忆整理。省略时关闭。
@@ -307,7 +319,9 @@ bot:
       enabled: false
       # 布尔值，true 启用记忆处理，false 关闭。
       max_items: null
-      # M1 暂存条目总数上限。null 默认取 2 * m0.ring_buffer_size。
+      # M1 热工作台展示条数上限。null 默认取 2 * m0.ring_buffer_size。
+      max_staged_items: 500
+      # 等待 Dreaming 的未固化事实安全上限。优先保留纠错。
       max_notes: 3
       # 非负整数，便签条数上限，不能大于 max_items。0 不保留便签。
       note_max_chars: 80
@@ -328,6 +342,14 @@ bot:
       deep_recall_mode: action
       # action 使用召回动作，tool 使用工具调用，off 关闭深度召回。
       embedding:
+        # 本地 llama.cpp bge-base-zh-v1.5 推荐参数：
+        # base_url: http://127.0.0.1:18081/v1
+        # model: bge-base-zh-v1.5
+        # dimensions: null
+        # query_prefix: "为这个句子生成表示以用于检索相关文章："
+        # max_input_chars: 450
+        # min_similarity: 0.58
+        # timeout_seconds: 15.0
         enabled: false
         provider: zhipu
         base_url: https://open.bigmodel.cn/api/paas/v4/embeddings
@@ -341,6 +363,15 @@ bot:
         max_input_chars: 1200
         # 正整数，单条输入的最大字符截断长度，防止超长文本触发本地服务报错。
         min_similarity: 0.56
+        managed_service:
+          enabled: false # true 时，在本地嵌入缓存未命中时按需启动。
+          command: [] # 命令和参数列表，直接执行。
+          # command: [llama-server, --model, /path/to/bge-base-zh-v1.5.gguf, --alias, bge-base-zh-v1.5, --embedding, --pooling, cls, --host, 127.0.0.1, --port, "18081"]
+          cwd: "" # 空值沿用 Kairos 进程的工作目录。
+          health_url: "" # 例如 http://127.0.0.1:18081/health。须为本机 HTTP 地址，探活须返回 200。
+          startup_timeout_seconds: 30.0 # 冷启动等待时间。
+          idle_shutdown_seconds: 1800.0 # 无请求后的停机等待时间。0 表示随 Kairos 关闭。
+          shutdown_grace_seconds: 3.0 # 发送 SIGTERM 后，在强制停止前等待的秒数。
       max_notes_recalled: 5
       # 非负整数，召回便签条数上限。0 不召回。
       max_impressions_recalled: 10
@@ -420,6 +451,56 @@ bot:
       timeout_seconds: 30.0
       # 正数，单次生成的超时秒数。
 
+    subagents: &subagents
+      enabled: false
+      model: "" # Web 和 Draw 共用的默认模型槽。空值沿用 L2 模型槽。
+      max_concurrent_web_per_group: 2
+      max_concurrent_draw_per_group: 1
+      job_ttl_minutes: 15
+      workspace_keep_recent: 20
+      web:
+        enabled: false
+        model: "" # 单独指定 Web 模型槽，例如 reasoning。空值沿用 subagents.model，再沿用 L2 模型槽。
+        provider: tavily
+        base_url: null # custom_http 填写兼容 Tavily Search 的基础 URL
+        api_key: "" # 启用 Tavily 时可填写 "${TAVILY_API_KEY}"
+        max_turns: 8
+        max_fetches: 5
+        timeout_seconds: 60.0
+        skill_path: ""
+        fallback_ack: "我去查一下，稍等。"
+      draw:
+        enabled: false # 同时开启 subagents.enabled 和 workspace.enabled。
+        model: "" # 绘画自审的视觉模型槽。空值沿用 subagents.model，再沿用 L2 模型槽。
+        backend: sd_cpp_server # 当前实现的绘画后端
+        endpoint: "http://127.0.0.1:17860"
+        server_model: sd-cpp-local # 出图服务 /v1/models 返回的模型 ID。
+        managed_service:
+          enabled: false # true 时按需启动，也可手动运行 scripts/start_moss_server.sh。
+          command: [bash, scripts/start_moss_server.sh] # 命令和参数列表，直接执行。
+          cwd: "" # 空值沿用 Kairos 进程的工作目录。
+          health_url: "http://127.0.0.1:17860/v1/models" # 须为本机 HTTP 地址，探活须返回 200。
+          startup_timeout_seconds: 120.0 # MOSS 冷启动等待时间，独立于单次出图超时。
+          idle_shutdown_seconds: 1800.0 # 无请求后的停机等待时间。0 表示随 Kairos 关闭。
+          shutdown_grace_seconds: 3.0 # 等待脚本退出并清理临时沙箱的秒数。
+        require_empty_loras: true # 出图前后均要求服务的 LoRA 列表为空
+        default_width: 512
+        default_height: 512
+        max_width: 1024
+        max_height: 1024
+        # sd_cpp_server 的采样步数和 CFG 由服务端启动参数控制。
+        default_steps: 20
+        max_steps: 40
+        default_cfg_scale: 3.0
+        per_generation_timeout_seconds: 120.0
+        max_generations: 3
+        max_turns: 10
+        timeout_seconds: 300.0 # 整个绘画任务的预算，包含冷启动和模型调用。
+        skill_path: "" # 空值使用内置只读绘画技能
+        note_path: "" # 可填写绘画笔记路径以启用迭代，模板见 docs/drawing/note.md
+        note_max_chars: 4000
+        fallback_ack: "我去画一张，稍等一下。"
+
   strict:
   # 验收预设。别名共用上方同一阶段的配置。需独立设置时，可在该阶段用 << 合并别名并覆写 system_rules。
     nickname: 验收测试员
@@ -479,4 +560,5 @@ bot:
     activity: *activity
     # 采用上方活动设置。
     image_gen: *image_gen
+    subagents: *subagents
     # 采用上方图片生成设置。

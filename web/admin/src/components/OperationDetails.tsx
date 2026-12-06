@@ -7,6 +7,9 @@ const operationNames: Record<string, string> = {
   set_msg_emoji_like: "贴表情",
   group_messages: "写入群消息记录",
   decision_audit_logs: "写入决策审计",
+  sd_cpp_generate: "MOSS-Image 生图",
+  web_search: "外部网页搜索",
+  web_fetch: "抓取网页正文",
 };
 
 const markLabels: Record<string, string> = {
@@ -315,7 +318,10 @@ interface OperationDetailsProps {
 }
 
 export function OperationDetails({ operations, mainContext, step }: OperationDetailsProps) {
-  const mainCalls = operations.filter((operation) => operation.stage === "main_llm" && operation.kind === "llm");
+  const mainCalls = operations.filter(
+    (operation) => (operation.stage === "main_llm" || operation.stage === "callback_llm") && operation.kind === "llm",
+  );
+  const autoOpenLlm = step.stage === "callback_llm" || step.stage.startsWith("subagent_llm");
   let groupSendNumber = 0;
   return (
     <div className="operation-list">
@@ -334,7 +340,11 @@ export function OperationDetails({ operations, mainContext, step }: OperationDet
         const status = operation.write_result === "duplicate" ? "已存在，跳过写入"
           : timedOut ? "超时" : statusLabels[operation.status] ?? operation.status;
         return (
-          <details key={`${operation.kind}-${index}`} className="section-box operation" open={operation.status === "error" || timedOut}>
+          <details
+            key={`${operation.kind}-${index}`}
+            className="section-box operation"
+            open={operation.status === "error" || timedOut || (autoOpenLlm && operation.kind === "llm")}
+          >
             <summary>
               <span>{operationTitle(operation)}</span>
               {operation.model && operation.model !== operation.name && <span className="operation-model">{operation.model}</span>}

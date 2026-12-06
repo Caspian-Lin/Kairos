@@ -153,3 +153,52 @@ def test_bare_and_trailing_chat_metadata_are_stripped_and_flagged() -> None:
     assert clean.content == "好呀"
     assert clean.action.target_msg_id == "#34"
     assert clean.stripped_metadata is False
+
+
+def test_async_tags_keep_opening_memory_actions_and_media() -> None:
+    result = process_llm_output(
+        "我先看看 <|tool:web:  发布 日期  |><|act:think:联想|><|act:note:查完再聊|>"
+        "<|act:image:artworks/test.png|>",
+        [],
+        async_tool_acks={"web": "我去查一下。"},
+    )
+    assert result.content == "我先看看 <|act:image:artworks/test.png|>"
+    assert [(tool.name, tool.text) for tool in result.action.async_tools] == [("web", "发布 日期")]
+    assert result.think_hint == "联想" and result.note_text == "查完再聊"
+
+
+def test_async_standalone_ack_and_malformed_tags() -> None:
+    acks = {"web": "去查查。", "draw": "开画啦。"}
+    result = process_llm_output("<|tool:draw:小猫|>", [], async_tool_acks=acks)
+    assert result.content == "开画啦。"
+    assert result.action.async_tools[0].text == "小猫"
+    result = process_llm_output(
+        "开场 <|tool:web:未闭合<|tool:draw|><|act:note:保留|>",
+        [],
+        async_tool_acks=acks,
+    )
+    assert result.content == "开场"
+    assert not result.action.async_tools and result.note_text == "保留"
+    recall = process_llm_output("<|tool:recall:旧消息|>", [], async_tool_acks=acks)
+    assert recall.action.action is ActionType.RECALL and recall.recall_query == "旧消息"
+    assert process_llm_output("<|tool:web:禁用|>", []).content == ""
+    assert process_llm_output("<|tool:web:忽略|><|act:silent|>", [], async_tool_acks=acks).vetoed
+    assert (
+        process_llm_output(
+            "<|act:react:#1:123|><|tool:web:忽略|>",
+            [],
+            async_tool_acks=acks,
+        ).action.action
+        is ActionType.REACT
+    )
+
+
+def test_double_angle_bracket_prefix_on_tool_and_reply() -> None:
+    acks = {"draw": "开画啦。"}
+    res = process_llm_output("<<|tool:draw:蓝色虎鲸娘|>", [], async_tool_acks=acks)
+    assert res.content == "开画啦。"
+    assert [(t.name, t.text) for t in res.action.async_tools] == [("draw", "蓝色虎鲸娘")]
+
+    reply = process_llm_output("<<回复 #28> 画好了。", [], async_tool_acks=acks)
+    assert reply.action.target_msg_id == "#28"
+    assert reply.content == "画好了。"

@@ -23,7 +23,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 
 from kairos.config import BotProfile, MemoryConfig, PostgresConfig
 from kairos.memory.async_worker import AsyncMemoryWorker
-from kairos.memory.pg_store import MAX_ACTIVE_LEAVES_PER_TOPIC, MemoryPromotion, PgStore
+from kairos.memory.pg_store import (
+    MAX_ACTIVE_LEAVES_PER_TOPIC,
+    MIN_RETAINED_LEAVES_PER_TOPIC,
+    MemoryPromotion,
+    PgStore,
+)
 from kairos.memory.provider import PgMemoryProvider, memory_path_costs
 from kairos.models import (
     AuditRecord,
@@ -292,21 +297,49 @@ async def test_dreaming_aggregates_topic_cues_and_persists_embeddings_on_merge_a
 
 
 @pytest.mark.pg
-async def test_pg_scratchpad_enforces_configured_item_and_snapshot_limits(
+async def test_pg_scratchpad_keeps_full_staged_facts_with_independent_capacity(
     m4_store: tuple[PgStore, str],
 ) -> None:
     store, bot_id = m4_store
-    config = runtime_config(MemoryConfig, m1_max_items=80, memory_snapshot_max_tokens=100)
+    config = runtime_config(
+        MemoryConfig,
+        m1_max_items=2,
+        m1_max_notes=1,
+        m1_max_staged_items=5,
+        memory_snapshot_max_tokens=20,
+    )
+    now = datetime.now(UTC)
     fact = MemoryScratchpadItem(
-        bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="猫"
+        bot_id=bot_id,
+        scope_group_id=200,
+        origin="l4a_fact",
+        summary_text="猫" * 100,
+        created_at=now,
     )
+    correction = fact.model_copy(update={"summary_text": "纠正", "corrected": True})
+    facts = [
+        fact.model_copy(
+            update={
+                "summary_text": f"{i}{fact.summary_text}",
+                "created_at": now + timedelta(seconds=i),
+            }
+        )
+        for i in range(6)
+    ]
+    note = fact.model_copy(update={"origin": "l2_note", "summary_text": "便签"})
+    expired = note.model_copy(update={"created_at": now - timedelta(hours=5)})
     appended = await store.append_scratchpad(
-        bot_id, 200, [fact.model_copy() for _ in range(81)], config
+        bot_id, 200, [correction, *facts, note, expired], config
     )
-    assert len(appended) == 80
-    config.memory_snapshot_max_tokens = 20
-    replaced = await store.replace_scratchpad(bot_id, 200, appended, config)
-    assert len(replaced) == 20
+    assert [item.summary_text for item in appended] == [
+        "纠正",
+        *(item.summary_text for item in facts[2:]),
+        "便签",
+    ]
+    assert appended[-1].expires_at == now + timedelta(hours=4)
+    config.memory_snapshot_max_tokens = 1
+    replaced = await store.replace_scratchpad(bot_id, 200, [], config)
+    assert replaced == appended[:-1]
     assert await store.load_scratchpad(bot_id, 200) == replaced
 
 
@@ -331,7 +364,7 @@ async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgS
         await store.save_memory_edge(
             MemoryTreeEdge(bot_id=bot_id, parent_id=root_a, child_id=local.id)
         )
-    settings = runtime_config(MemoryConfig, m1_max_items=3, m1_max_notes=2)
+    settings = runtime_config(MemoryConfig, m1_max_items=2, m1_max_notes=2)
     scoped = _message(bot_id=bot_id, group_id=201, created_at=now).model_copy(
         update={"sender_alias": "U2:本群昵称", "content": "显卡"}
     )
@@ -425,7 +458,7 @@ async def test_m4_atomic_extraction_retains_concurrent_note_and_receipt_order(
         watermark=marker,
         replace_ids=[old.id],
     )
-    assert [row.summary_text for row in updated] == ["新便签", "新事实"]
+    assert [row.summary_text for row in updated] == ["旧事实", "新便签", "新事实"]
     assert await store.replace_scratchpad(bot_id, 200, [], config, watermark=marker) == updated
     assert await store.prepare_extraction(bot_id, 200, [first, second]) == ([], None)
     assert await store.load_unextracted_messages(bot_id, 200, 65) == []
@@ -437,11 +470,19 @@ async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
 ) -> None:
     store, bot_id = m4_store
     now = datetime.now(UTC)
-    root, cold = await _leaf(store, bot_id, "旧显卡", cost=9.4, created_at=now - timedelta(days=20))
+    root, cold = await _leaf(store, bot_id, "旧显卡", cost=9.4, created_at=now - timedelta(days=30))
     _, hot = await _leaf(store, bot_id, "常用显卡", created_at=now)
     _, wrong = await _leaf(store, bot_id, "错误的事实", created_at=now)
-    assert cold.id is not None and hot.id is not None and wrong.id is not None
-    for index, node_id in enumerate([hot.id, hot.id, hot.id, wrong.id]):
+    _, ignored = await _leaf(store, bot_id, "未采用的事实", created_at=now - timedelta(days=13))
+    wrong = await store.save_memory_node(wrong.model_copy(update={"utility_score": 5}))
+    ignored = await store.save_memory_node(ignored.model_copy(update={"utility_score": 2}))
+    verdicts = {
+        hot.id: MemoryAttributionVerdict.USED_POSITIVE,
+        wrong.id: MemoryAttributionVerdict.CONTRADICTED,
+        ignored.id: MemoryAttributionVerdict.IGNORED,
+    }
+    for index, node_id in enumerate([hot.id, hot.id, hot.id, wrong.id, ignored.id, ignored.id]):
+        assert node_id is not None
         await store.save_memory_attributions(
             [
                 MemoryAttributionRecord(
@@ -455,17 +496,15 @@ async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
             ]
         )
     ready = await store.load_ready_attributions(bot_id, now, [200])
-    assert len(ready) == 4
+    assert len(ready) == 6
     for event in ready:
         assert event.id is not None
-        verdict = (
-            MemoryAttributionVerdict.CONTRADICTED
-            if event.source_node_id == wrong.id
-            else MemoryAttributionVerdict.USED_POSITIVE
+        assert await store.decide_memory_attribution(
+            bot_id, event.id, verdicts[event.source_node_id], "验证"
         )
-        assert await store.decide_memory_attribution(bot_id, event.id, verdict, "验证")
     old = await store.load_memory_tree(bot_id, "group", 200)
-    assert next(node for node in old[0] if node.id == wrong.id).status == "superseded"
+    contradicted = next(node for node in old[0] if node.id == wrong.id)
+    assert contradicted.status == "superseded" and contradicted.utility_score == 0
     assert next(edge for edge in old[1] if edge.child_id == wrong.id).edge_cost == 20
     fact = MemoryScratchpadItem(
         bot_id=bot_id, scope_group_id=200, origin="l4a_fact", summary_text="可以晋升"
@@ -516,11 +555,27 @@ async def test_m4_dreaming_dry_run_decay_hot_shortcut_and_atomic_once(
         edge.parent_id == root and edge.child_id == hot.id and edge.edge_kind == "shortcut"
         for edge in edges
     )
-    assert next(node for node in nodes if node.id == hot.id).last_used_at is not None
+    used = next(node for node in nodes if node.id == hot.id)
+    assert used.last_used_at is not None
+    assert used.utility_score == 3.0
+    assert next(edge.edge_cost for edge in edges if edge.child_id == cold.id) == pytest.approx(9.6)
+    assert next(node.utility_score for node in nodes if node.id == ignored.id) == pytest.approx(1.8)
+    assert next(edge.edge_cost for edge in edges if edge.child_id == ignored.id) == pytest.approx(
+        2.6
+    )
     assert {record.mode for record in await store.load_dreaming_logs(bot_id)} == {
         "dry_run",
         "active",
     }
+    following = active.model_copy(
+        update={"local_date": now.date() + timedelta(days=1), "created_at": now + timedelta(days=1)}
+    )
+    assert await store.apply_dreaming(following, []) is not None
+    nodes, edges = await store.load_memory_tree(bot_id, "group", 200)
+    assert next(node.utility_score for node in nodes if node.id == ignored.id) == pytest.approx(1.8)
+    assert next(edge.edge_cost for edge in edges if edge.child_id == ignored.id) == pytest.approx(
+        2.8
+    )
 
 
 @pytest.mark.pg
@@ -711,7 +766,9 @@ async def test_dreaming_compacts_overfull_topic_and_keeps_shortcuts_and_provenan
         (compaction_preview,) = [
             change for change in dry_run.changes if change["action"] == "compact_topic"
         ]
-        selected = leaves[1:8]
+        kept = MIN_RETAINED_LEAVES_PER_TOPIC
+        through_index = len(leaves) - kept + 1
+        selected = leaves[1:through_index]
         assert compaction_preview["compacted_leaf_ids"] == [node.id for node in selected]
         assert compaction_preview["new_leaf_id"] is None
         assert await store.load_memory_tree(bot_id, "group", 200) == old_tree
@@ -730,15 +787,19 @@ async def test_dreaming_compacts_overfull_topic_and_keeps_shortcuts_and_provenan
         assert merged.source_msg_ids == evidence_ids[-40:]
         assert len(await store.load_memory_evidence(bot_id, 200, evidence_ids)) == len(evidence_ids)
         assert merged.entity_qqs == [300, 301]
-        assert merged.cue_terms == ["选片", "场次", *(f"活动 {i}" for i in range(1, 8))]
+        assert merged.cue_terms == ["选片", "场次", *(f"活动 {i}" for i in range(1, through_index))]
         assert by_id[topic.id].summary_text == "轮流筹备群内放映"
         assert by_id[hot.id].status == "hot_shortcut"
         assert any(e.edge_kind == "shortcut" and e.child_id == hot.id for e in edges)
         assert any(e.parent_id == topic.id and e.child_id == merged.id for e in edges)
         for ident in compacted["compacted_leaf_ids"]:
-            assert by_id[ident].status == "superseded" and by_id[ident].superseded_by == merged.id
-            assert all(e.edge_cost == 20.0 for e in edges if e.child_id == ident)
-        assert all(by_id[leaf.id].status == "active" for leaf in [leaves[0], *leaves[8:]])
+            assert by_id[ident].status == "folded_archive" and by_id[ident].superseded_by is None
+            assert all(e.edge_cost == 12.0 for e in edges if e.child_id == ident)
+            assert ident not in memory_path_costs(nodes, edges, 10)
+            assert ident in memory_path_costs(nodes, edges, 30, deep_recall=True)
+        assert all(
+            by_id[leaf.id].status == "active" for leaf in [leaves[0], *leaves[through_index:]]
+        )
     finally:
         await worker.shutdown()
 
@@ -1125,6 +1186,9 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
 
     upgrade(config, "head", sql=True)
     upgrade_sql = output.getvalue()
+    assert "CREATE TABLE tool_jobs" in upgrade_sql
+    assert "ON tool_jobs (bot_id, group_id, created_at DESC)" in upgrade_sql
+    assert "ON tool_jobs (bot_id, status)" in upgrade_sql
     assert "CREATE TABLE group_messages" in upgrade_sql
     assert "CREATE TABLE decision_audit_logs" in upgrade_sql
     assert "uq_group_messages_bot_group_msgid UNIQUE (bot_id, group_id, msg_id)" in upgrade_sql
@@ -1142,6 +1206,7 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     output.truncate()
     downgrade(config, "head:base", sql=True)
     downgrade_sql = output.getvalue()
+    assert "DROP TABLE tool_jobs" in downgrade_sql
     assert "DROP INDEX idx_audit_logs_bot_group_ts" in downgrade_sql
     assert "DROP TABLE decision_audit_logs" in downgrade_sql
     assert "DROP INDEX idx_group_messages_bot_group_ts" in downgrade_sql
@@ -1690,3 +1755,221 @@ async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_re
         finally:
             await observer.execute("DELETE FROM context_summaries WHERE bot_id = $1", bot_id)
             await observer.execute("DELETE FROM group_messages WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_tool_jobs_lifecycle_and_interrupted_recovery(m4_store) -> None:
+    from kairos.subagent.types import ToolJobRecord
+
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    first = ToolJobRecord(
+        id=uuid4().hex,
+        bot_id=bot_id,
+        group_id=200,
+        tool_name="web",
+        request_text="research",
+        requester_qq=10,
+        requester_alias="requester",
+        origin_msg_id="2",
+        origin_context_generation=5,
+        origin_seq=17,
+        created_at=now,
+        expires_at=now + timedelta(minutes=3),
+    )
+    second = first.model_copy(update={"id": uuid4().hex, "created_at": now + timedelta(seconds=1)})
+    expired = first.model_copy(update={"id": uuid4().hex, "expires_at": now - timedelta(seconds=1)})
+    try:
+        for job in (first, second, expired):
+            await store.create_tool_job(job)
+        first.started_at = second.started_at = expired.started_at = now
+        assert await store.mark_tool_job_running(first)
+        assert await store.mark_tool_job_running(second)
+        assert not await store.mark_tool_job_running(expired)
+        first.status = "succeeded"
+        first.finished_at = now
+        first.result_summary = "verified"
+        first.result_payload = {"sources": ["https://example.com"]}
+        assert await store.finish_tool_job(first)
+        assert not await store.finish_tool_job(first)
+        assert await store.mark_tool_job_delivered(first.id, "receipt")
+        assert await store.mark_tool_job_delivered(first.id, "receipt")
+        assert not await store.mark_tool_job_delivered(first.id, "different")
+        assert await store.cancel_stale_tool_jobs(bot_id) == 2
+        recent = await store.list_recent_tool_jobs(bot_id, 200)
+        assert recent[0].id == second.id and recent[0].status == "cancelled"
+        records = {job.id: job for job in recent}
+        assert records[expired.id].status == "expired"
+        assert records[first.id].delivered_msg_id == "receipt"
+        assert records[first.id].result_payload == first.result_payload
+        assert not await store.list_recent_tool_jobs(bot_id, 201)
+    finally:
+        await store._connected_pool().execute("DELETE FROM tool_jobs WHERE bot_id = $1", bot_id)
+
+
+@pytest.mark.pg
+async def test_dreaming_sweeps_receipts_and_promotes_each_shard(
+    m4_store: tuple[PgStore, str],
+) -> None:
+    store, bot_id = m4_store
+    profile = _dreaming_profile(bot_id)
+    profile.compaction.epoch_trigger_messages = 20
+    profile.memory.m1_max_items = 3
+    profile.memory.memory_snapshot_max_tokens = 20
+    now = datetime.now(UTC)
+    messages = [
+        _message(
+            str(index),
+            bot_id=bot_id,
+            created_at=now - timedelta(seconds=5 if index > 37 else 3600 + index),
+        ).model_copy(update={"content": f"周末徒步第 {index} 次记录"})
+        for index in range(1, 47)
+    ]
+    for msg in messages:
+        await store.save_message(msg)
+    assert await store.load_unextracted_messages_page(bot_id, 200, 5) == messages[:5]
+
+    extraction_batches: list[list[str]] = []
+    promotion_sizes: list[int] = []
+
+    async def respond(model_key, prompt, **_kwargs):
+        payload = json.loads(prompt[-1].content)
+        if model_key == "worker":
+            evicted = payload["evicted_messages"]
+            extraction_batches.append([item["id"] for item in evicted])
+            return _dreaming_response(
+                {
+                    "facts": [
+                        {"summary_text": item["text"], "source_msg_ids": [item["id"]]}
+                        for item in evicted
+                    ],
+                    "retain_ids": [],
+                }
+            )
+        facts = payload["facts"]
+        if promotion_sizes:
+            assert [topic["title"] for topic in payload["existing_topics"]] == ["Hiking"]
+            assert payload["group_tree"]
+        promotion_sizes.append(len(facts))
+        return _dreaming_response(
+            {
+                "promotions": [
+                    {
+                        "item_id": item["id"],
+                        "topic": "Hiking" if len(promotion_sizes) == 1 else "HIKING",
+                        "summary_text": item["summary_text"],
+                    }
+                    for item in facts
+                ]
+            }
+        )
+
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.side_effect = respond
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    try:
+        # A later live epoch can arrive after an earlier model failure.
+        assert await worker.extract_epoch(profile, 200, [messages[4]])
+        assert (await store.load_unextracted_messages(bot_id, 200, 20)) == messages[5:25]
+
+        audit = await worker.run_dreaming(profile, at=now)
+        assert audit is not None
+        assert extraction_batches == [
+            [msg.msg_id for msg in batch]
+            for batch in (messages[:5], messages[5:25], messages[25:45])
+        ]
+        assert promotion_sizes == [16, 16, 13]
+        assert (await store.load_unextracted_messages_page(bot_id, 200, 20)) == messages[45:]
+        assert (await worker.run_dreaming(profile, at=now + timedelta(days=1))) is not None
+        assert extraction_batches[-1] == ["46"]
+        assert await store.load_unextracted_messages_page(bot_id, 200, 20) == []
+        nodes, _ = await store.load_memory_tree(bot_id, "group", 200)
+        assert [node.title for node in nodes if node.node_type == "topic"] == ["Hiking"]
+        assert {tuple(node.source_msg_ids) for node in nodes if node.node_type == "leaf"} == {
+            (msg.msg_id,) for msg in messages
+        }
+    finally:
+        await worker.shutdown()
+
+
+@pytest.mark.pg
+async def test_full_vector_recall_finds_old_nodes_and_refreshes_after_updates(
+    m4_store: tuple[PgStore, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, bot_id = m4_store
+    root_id, seed = await _leaf(store, bot_id, "徒步走到了灯塔")
+    assert seed.id is not None
+    target = await store.save_memory_node(
+        seed.model_copy(update={"embedding_json": [1, 0, 0], "updated_at": _NOW})
+    )
+    topic = await store.save_memory_node(
+        seed.model_copy(update={"id": None, "node_type": "topic", "title": "旅行"})
+    )
+    assert topic.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=root_id, child_id=topic.id, edge_cost=3)
+    )
+    archived = await store.save_memory_node(
+        seed.model_copy(
+            update={
+                "id": None,
+                "status": "folded_archive",
+                "summary_text": "在沙洲捡贝壳",
+                "embedding_json": [0, 1, 0],
+                "updated_at": _NOW,
+            }
+        )
+    )
+    assert archived.id is not None
+    await store.save_memory_edge(
+        MemoryTreeEdge(bot_id=bot_id, parent_id=topic.id, child_id=archived.id, edge_cost=12)
+    )
+    for index in range(130):
+        row = await store.save_memory_node(
+            seed.model_copy(
+                update={
+                    "id": None,
+                    "summary_text": f"今日整理档案 {index}",
+                    "utility_score": 5,
+                    "embedding_json": [0, 0, 1],
+                    "updated_at": _NOW + timedelta(days=1),
+                }
+            )
+        )
+        assert row.id is not None
+        await store.save_memory_edge(
+            MemoryTreeEdge(bot_id=bot_id, parent_id=root_id, child_id=row.id)
+        )
+    fallback, _ = await store.load_memory_tree_candidates(
+        bot_id, "group", 200, has_embedding_query=True
+    )
+    assert target.id not in {node.id for node in fallback}
+
+    load_vectors = AsyncMock(wraps=store.load_memory_tree_vectors)
+    monkeypatch.setattr(store, "load_memory_tree_vectors", load_vectors)
+    embedding = AsyncMock(spec=EmbeddingClient, **{"embed.return_value": [[1, 0, 0]]})
+    provider = PgMemoryProvider(
+        store,
+        None,
+        adaptive_store=store,
+        embedding_client=embedding,
+        memory_config=runtime_config(MemoryConfig),
+    )
+    query = "where did we go"
+    for _ in range(2):
+        hits = await provider.recall_memory_tree(bot_id, 200, [], [], query=query)
+        assert [hit.node.id for hit in hits] == [target.id]
+    load_vectors.assert_awaited_once()
+
+    await store.save_memory_node(
+        target.model_copy(
+            update={"embedding_json": [0, 0, 1], "updated_at": _NOW + timedelta(days=2)}
+        )
+    )
+    assert await provider.recall_memory_tree(bot_id, 200, [], [], query=query) == []
+    assert load_vectors.await_count == 2
+
+    embedding.embed.return_value = [[0, 1, 0]]
+    assert await provider.recall_memory_tree(bot_id, 200, [], [], query=query) == []
+    hits = await provider.recall_memory_tree(bot_id, 200, [], [], query=query, deep_recall=True)
+    assert [(hit.node.id, hit.path_cost) for hit in hits] == [(archived.id, 15)]

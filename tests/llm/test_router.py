@@ -10,6 +10,7 @@ from hpack import Encoder
 
 from kairos.config import LLMAPIFormat, LLMModelConfig, LLMProvider
 from kairos.llm import LLMConfigError, LLMRequestError, LLMResponseError, LLMRouter, router
+from kairos.llm.formats import build_request
 from kairos.llm.router import CompletionDeadlines, CompletionTimeout
 from kairos.models import ChatMessage, ToolCall, ToolDefinition
 from kairos.telemetry.operations import capture_operations, set_operation_stage
@@ -298,6 +299,103 @@ async def test_go_uses_conversation_id_only_for_its_own_requests(
         await client.chat_completion("go", _MESSAGES, session_id=group)
     await client.chat_completion("legacy", _MESSAGES, session_id="ses_group_a")
     assert sessions == ["ses_group_a", "ses_group_a", "ses_group_b", None]
+
+
+@pytest.mark.parametrize(
+    ("reasoning_model", "configured", "overrides", "expected"),
+    [
+        (True, 8192, {"max_tokens": 900}, 8192),
+        (True, 8192, {"max_tokens": 16000}, 16000),
+        (True, 8192, {}, 8192),
+        (True, 8192, {"max_tokens": None}, 8192),
+        (True, None, {"max_tokens": 900}, 900),
+        (False, 8192, {"max_tokens": 900}, 900),
+        (False, 8192, {"max_tokens": None}, None),
+    ],
+)
+def test_reasoning_model_token_budget_floor(reasoning_model, configured, overrides, expected):
+    model = _CHAT.model_copy(update={"reasoning_model": reasoning_model, "max_tokens": configured})
+    request = build_request(model, _MESSAGES, overrides, session_id=None)
+    if expected is None:
+        assert "max_tokens" not in request.body
+    else:
+        assert request.body["max_tokens"] == expected
+
+
+@pytest.mark.parametrize("stream", [None, True])
+@pytest.mark.parametrize("tool_call", [False, True])
+async def test_go_deepseek_flash_parses_answers_after_reasoning(make_router, stream, tool_call):
+    model = LLMModelConfig(
+        provider="opencode_go",
+        api_key=_API_KEY,
+        model="deepseek-v4.1-flash",
+        reasoning_model=True,
+        max_tokens=8192,
+        stream=stream,
+    )
+    expected_json = '{"answer":"pass"}'
+    function = {"name": "lookup", "arguments": '{"topic":"weather"}'}
+    call = {"id": "call_1", "type": "function", "function": function}
+
+    def handle(request):
+        assert str(request.url) == "https://opencode.ai/inference/go/openai/v1/chat/completions"
+        assert request.headers["authorization"] == f"Bearer {_API_KEY}"
+        assert request.headers["user-agent"] == "Kairos"
+        assert request.headers["x-opencode-session"] == "conversation-1"
+        body = json.loads(request.content)
+        assert body["model"] == model.model and body["max_tokens"] == 8192
+        assert body.get("stream") is stream
+        usage = {"completion_tokens": 2011, "completion_tokens_details": {"reasoning_tokens": 2000}}
+        if stream:
+            deltas = [{"reasoning_content": "thinking"}]
+            if tool_call:
+                deltas.extend(
+                    [
+                        {
+                            "tool_calls": [
+                                {
+                                    **call,
+                                    "index": 0,
+                                    "function": {"name": "lookup", "arguments": "{"},
+                                }
+                            ]
+                        },
+                        {
+                            "tool_calls": [
+                                {"index": 0, "function": {"arguments": function["arguments"][1:]}}
+                            ]
+                        },
+                    ]
+                )
+            else:
+                deltas.extend([{"content": expected_json[:5]}, {"content": expected_json[5:]}])
+            events = [{"choices": [{"delta": delta}]} for delta in deltas]
+            events.append(
+                {
+                    "choices": [
+                        {"delta": {}, "finish_reason": "tool_calls" if tool_call else "stop"}
+                    ],
+                    "usage": usage,
+                }
+            )
+            sse = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=sse)
+        message = {"content": None if tool_call else expected_json, "reasoning_content": "thinking"}
+        if tool_call:
+            message["tool_calls"] = [call]
+        return httpx.Response(200, json={"choices": [{"message": message}], "usage": usage})
+
+    result = await make_router(handle, {"go": model}).chat_completion(
+        "go", _MESSAGES, session_id="conversation-1", max_tokens=900
+    )
+    assert result.completion_tokens == 2011
+    if tool_call:
+        assert result.content == ""
+        assert result.tool_calls == [
+            ToolCall(id="call_1", name="lookup", arguments={"topic": "weather"})
+        ]
+    else:
+        assert result.content == expected_json and result.tool_calls == []
 
 
 async def test_gemini_preset_maps_history_and_excludes_thought_parts(

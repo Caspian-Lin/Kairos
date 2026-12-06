@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
+import { ArrowRight, Maximize2, Minimize2, Pause, Play, RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import { ContextInspector } from "../components/ContextInspector";
 import { GroupRuntimeStatus } from "../components/GroupRuntimeStatus";
@@ -9,7 +9,10 @@ import { StageDetailPanel } from "../components/StageDetailPanel";
 import { StageTimings } from "../components/StageTimings";
 import type { PipelineStep, PipelineTrace } from "../types";
 import { useLiveStatus } from "../useLiveStatus";
-import { EVENT_LABELS, OUTCOME_LABELS, exactGroupId, formatMs, formatTime, groupIdsForBot } from "../utils";
+import {
+  EVENT_LABELS, OUTCOME_LABELS, TOOL_LABELS,
+  exactGroupId, formatMs, formatTime, groupIdsForBot, stepKey,
+} from "../utils";
 
 interface TracesViewProps {
   api: ApiClient;
@@ -35,6 +38,12 @@ const OUTCOME_OPTIONS = [
   "DROP_STALE",
   "FILTERED",
   "ERROR",
+  "succeeded",
+  "failed",
+  "expired",
+  "DELIVERED",
+  "EXPIRED",
+  "CANCELLED",
   "COMPACTED",
   "COMPACTION_SKIPPED",
   "BACKGROUND_COMPLETED",
@@ -42,15 +51,152 @@ const OUTCOME_OPTIONS = [
   "CONTEXT_RESET",
 ];
 
-function pickDefaultStage(trace: PipelineTrace): string {
-  const errorStep = trace.steps.find((s) => s.status === "error");
-  if (errorStep) return errorStep.stage;
-  const filteredStep = trace.steps.find((s) => s.status === "filtered");
-  if (filteredStep) return filteredStep.stage;
+function pickDefaultStepKey(trace: PipelineTrace): string {
+  const errorIdx = trace.steps.findIndex((s) => s.status === "error");
+  if (errorIdx >= 0) return stepKey(trace.steps[errorIdx], errorIdx);
+  const filteredIdx = trace.steps.findIndex((s) => s.status === "filtered");
+  if (filteredIdx >= 0) return stepKey(trace.steps[filteredIdx], filteredIdx);
   for (let i = trace.steps.length - 1; i >= 0; i--) {
-    if (trace.steps[i].status !== "skipped" && trace.steps[i].stage !== "archive") return trace.steps[i].stage;
+    if (trace.steps[i].status !== "skipped" && trace.steps[i].stage !== "archive") {
+      return stepKey(trace.steps[i], i);
+    }
   }
-  return trace.steps[0]?.stage ?? "L0_ingest";
+  return trace.steps[0] ? stepKey(trace.steps[0], 0) : "L0_ingest::0";
+}
+
+function inferToolName(trace: PipelineTrace): string {
+  for (const step of trace.steps) {
+    const tool = step.detail?.tool;
+    if (typeof tool === "string" && tool) return tool;
+  }
+  return "";
+}
+
+function traceTitle(trace: PipelineTrace): string {
+  if (!trace.event_type || trace.event_type === "message") {
+    return `消息 ${trace.msg_id}`;
+  }
+  const tool = inferToolName(trace);
+  const toolLabel = tool ? TOOL_LABELS[tool] ?? tool : "";
+  if (trace.event_type === "tool_job") {
+    return toolLabel ? `${toolLabel}任务` : EVENT_LABELS.tool_job;
+  }
+  if (trace.event_type === "tool_callback") {
+    return toolLabel ? `${toolLabel}回调` : EVENT_LABELS.tool_callback;
+  }
+  return EVENT_LABELS[trace.event_type] ?? trace.event_type;
+}
+
+interface RelatedNode {
+  role: "message" | "tool_job" | "tool_callback";
+  label: string;
+  traceId: string;
+  outcome?: string;
+  active: boolean;
+}
+
+function buildRelatedChain(detail: PipelineTrace, pool: PipelineTrace[]): RelatedNode[] {
+  const byId = new Map<string, PipelineTrace>();
+  for (const item of pool) byId.set(item.trace_id, item);
+  byId.set(detail.trace_id, detail);
+
+  const findDetailString = (key: string): string => {
+    for (const step of detail.steps) {
+      const value = step.detail?.[key];
+      if (typeof value === "string" && value) return value;
+    }
+    return "";
+  };
+
+  let originTraceId = findDetailString("origin_trace_id");
+  let jobId = findDetailString("job_id");
+  const submittedJobs: { jobId: string; tool: string }[] = [];
+
+  if (!detail.event_type || detail.event_type === "message") {
+    originTraceId = detail.trace_id;
+    for (const step of detail.steps) {
+      const list = step.detail?.submitted_jobs;
+      if (Array.isArray(list)) {
+        for (const row of list) {
+          if (row && typeof row === "object" && typeof (row as Record<string, unknown>).job_id === "string") {
+            const id = String((row as Record<string, unknown>).job_id);
+            if (!submittedJobs.some((item) => item.jobId === id)) {
+              submittedJobs.push({ jobId: id, tool: String((row as Record<string, unknown>).tool ?? "") });
+            }
+          }
+        }
+      }
+    }
+    if (submittedJobs.length === 0 && detail.msg_id) {
+      for (const item of pool) {
+        if (
+          item.event_type === "tool_job" &&
+          item.msg_id === detail.msg_id &&
+          exactGroupId(item) === exactGroupId(detail)
+        ) {
+          const id = item.trace_id.replace(/-job$/, "");
+          if (id && !submittedJobs.some((entry) => entry.jobId === id)) {
+            submittedJobs.push({ jobId: id, tool: inferToolName(item) });
+          }
+        }
+      }
+    }
+    if (submittedJobs.length === 0) return [];
+    const primary = submittedJobs[0];
+    jobId = primary.jobId;
+  } else if (detail.event_type === "tool_job" || detail.event_type === "tool_callback") {
+    if (!jobId) {
+      jobId = detail.trace_id.replace(/-(job|callback)$/, "");
+    }
+    if (!originTraceId && detail.msg_id) {
+      const match = pool.find(
+        (item) =>
+          (!item.event_type || item.event_type === "message") &&
+          item.msg_id === detail.msg_id &&
+          exactGroupId(item) === exactGroupId(detail),
+      );
+      if (match) originTraceId = match.trace_id;
+    }
+  } else {
+    return [];
+  }
+
+  const nodes: RelatedNode[] = [];
+  if (originTraceId) {
+    const msgTrace = byId.get(originTraceId);
+    nodes.push({
+      role: "message",
+      label: `① 触发消息 ${detail.msg_id ? `m${detail.msg_id}` : ""}`.trim(),
+      traceId: originTraceId,
+      outcome: msgTrace?.outcome,
+      active: detail.trace_id === originTraceId,
+    });
+  }
+  if (jobId) {
+    const jobTraceId = `${jobId}-job`;
+    const jobTrace = byId.get(jobTraceId);
+    const tool = inferToolName(jobTrace ?? detail);
+    const toolText = tool ? ` (${TOOL_LABELS[tool] ?? tool})` : "";
+    nodes.push({
+      role: "tool_job",
+      label: `② 后台任务${toolText}`,
+      traceId: jobTraceId,
+      outcome: jobTrace?.outcome,
+      active: detail.trace_id === jobTraceId,
+    });
+    const callbackTraceId = `${jobId}-callback`;
+    const cbTrace = byId.get(callbackTraceId);
+    if (cbTrace || detail.trace_id === callbackTraceId || jobTrace?.outcome === "succeeded" || jobTrace?.outcome === "failed") {
+      nodes.push({
+        role: "tool_callback",
+        label: "③ 回调发言",
+        traceId: callbackTraceId,
+        outcome: cbTrace?.outcome,
+        active: detail.trace_id === callbackTraceId,
+      });
+    }
+  }
+  return nodes;
 }
 
 export function TracesView({
@@ -78,7 +224,7 @@ export function TracesView({
   const [loadedDetail, setDetail] = useState<PipelineTrace | null>(null);
   const [detailError, setDetailError] = useState("");
   const [loadingDetail, setLoadingDetail] = useState(false);
-  const [selectedStage, setSelectedStage] = useState<string>("L0_ingest");
+  const [selectedStepKey, setSelectedStepKey] = useState<string>("L0_ingest::0");
   const focusButton = useRef<HTMLButtonElement>(null);
   const stageDetails = useRef<HTMLElement>(null);
   const detail = loadedDetail?.trace_id === selectedId ? loadedDetail : null;
@@ -105,7 +251,7 @@ export function TracesView({
 
   useEffect(() => {
     if (stageDetails.current) stageDetails.current.scrollTop = 0;
-  }, [detail?.trace_id, selectedStage]);
+  }, [detail?.trace_id, selectedStepKey]);
 
   const [botOptions, groupOptions] = useMemo(() => {
     const bots = new Map<string, string>();
@@ -148,7 +294,7 @@ export function TracesView({
         const full = await api.getTraceDetail(traceId, signal);
         if (signal?.aborted) return;
         setDetail(full);
-        setSelectedStage(pickDefaultStage(full));
+        setSelectedStepKey(pickDefaultStepKey(full));
       } catch (err) {
         if ((err as Error).name !== "AbortError") {
           setDetailError("无法读取这条流程图，记录可能已移出缓存。");
@@ -159,6 +305,12 @@ export function TracesView({
     },
     [api]
   );
+
+  const openRelatedTrace = useCallback((traceId: string) => {
+    if (!traceId) return;
+    setPinnedId(traceId);
+    setSelectedId(traceId);
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -218,6 +370,7 @@ export function TracesView({
         t.input_preview.toLowerCase().includes(q) ||
         t.sender_alias.toLowerCase().includes(q) ||
         t.msg_id.toLowerCase().includes(q) ||
+        traceTitle(t).toLowerCase().includes(q) ||
         (EVENT_LABELS[t.event_type ?? "message"] ?? "").includes(q) ||
         t.outcome.toLowerCase().includes(q)
     );
@@ -225,12 +378,15 @@ export function TracesView({
 
   const activeStep: PipelineStep | null = useMemo(() => {
     if (!detail) return null;
-    return (
-      detail.steps.find((s) => s.stage === selectedStage) ??
-      detail.steps[0] ??
-      null
-    );
-  }, [detail, selectedStage]);
+    const matched = detail.steps.find((s, idx) => stepKey(s, idx) === selectedStepKey);
+    if (matched) return matched;
+    return detail.steps.find((s) => s.stage === selectedStepKey) ?? detail.steps[0] ?? null;
+  }, [detail, selectedStepKey]);
+
+  const relatedChain = useMemo(
+    () => (detail ? buildRelatedChain(detail, items) : []),
+    [detail, items],
+  );
 
   const clearSelection = () => {
     setItems([]);
@@ -239,8 +395,8 @@ export function TracesView({
   };
   const operations = detail?.operations ?? [];
   const activeOperations = operations.filter((operation) => operation.stage === activeStep?.stage);
-  const isMain = activeStep?.stage === "main_llm";
-  const showLegacyMain = isMain && activeStep.status === "ok" &&
+  const isMainOrCallbackLlm = activeStep?.stage === "main_llm" || activeStep?.stage === "callback_llm";
+  const showLegacyMain = isMainOrCallbackLlm && activeStep.status === "ok" &&
     !activeOperations.some((operation) => operation.kind === "llm");
   const special = detail?.event_type !== undefined && detail.event_type !== "message";
   const group = detail ? exactGroupId(detail) : null;
@@ -358,8 +514,10 @@ export function TracesView({
               >
                 <div className="trace-item-head">
                   <span className="trace-item-id mono">
-                    {item.event_type && item.event_type !== "message"
-                      ? EVENT_LABELS[item.event_type] ?? item.event_type : `消息 ${item.msg_id}`}
+                    {traceTitle(item)}
+                    {(item.event_type === "tool_job" || item.event_type === "tool_callback") && item.msg_id && (
+                      <span className="trace-origin-ref"> ← m{item.msg_id}</span>
+                    )}
                   </span>
                   <span className={`badge ${item.outcome}`}>
                     {OUTCOME_LABELS[item.outcome] ?? item.outcome}
@@ -375,9 +533,9 @@ export function TracesView({
                     {formatMs(item.total_latency_ms)}
                   </span>
                   <span className="mini-dots" title="各阶段执行状态">
-                    {item.steps.map((s) => (
+                    {item.steps.map((s, idx) => (
                       <span
-                        key={s.stage}
+                        key={`${s.stage}-${idx}`}
                         className="mini-dot"
                         data-status={s.status}
                         title={`${s.stage}: ${s.status}`}
@@ -395,7 +553,7 @@ export function TracesView({
             {detail && (
               <section className="panel trace-overview" aria-label="本次执行">
                 <div className="trace-overview-title">
-                  <h2>{special ? EVENT_LABELS[detail.event_type ?? ""] ?? detail.event_type : `消息 ${detail.msg_id}`}</h2>
+                  <h2>{traceTitle(detail)}</h2>
                   <span className={`badge ${detail.outcome}`}>{OUTCOME_LABELS[detail.outcome] ?? detail.outcome}</span>
                   {focused && activeStep && <a className="trace-jump-details" href="#trace-stage-details">阶段详情</a>}
                 </div>
@@ -403,9 +561,35 @@ export function TracesView({
                   <span>Bot {detail.bot_id}</span>
                   {group && <span>群 {group}</span>}
                   {detail.sender_alias && <span>{detail.sender_alias}</span>}
-                  {special && detail.msg_id && <span>来源消息 {detail.msg_id}</span>}
+                  {special && detail.msg_id && <span>来源消息 m{detail.msg_id}</span>}
                   <time dateTime={detail.started_at}>{formatTime(detail.started_at)}</time>
                 </div>
+                {relatedChain.length > 0 && (
+                  <nav className="trace-chain" aria-label="关联执行链路">
+                    <span className="trace-chain-label">关联链路</span>
+                    {relatedChain.map((node, index) => (
+                      <span key={node.traceId} className="trace-chain-segment">
+                        <button
+                          type="button"
+                          className={`trace-chain-node ${node.active ? "active" : ""}`}
+                          aria-current={node.active ? "step" : undefined}
+                          disabled={node.active}
+                          onClick={() => openRelatedTrace(node.traceId)}
+                        >
+                          <span>{node.label}</span>
+                          {node.outcome && (
+                            <span className={`badge ${node.outcome}`}>
+                              {OUTCOME_LABELS[node.outcome] ?? node.outcome}
+                            </span>
+                          )}
+                        </button>
+                        {index < relatedChain.length - 1 && (
+                          <ArrowRight size={13} className="trace-chain-arrow" aria-hidden="true" />
+                        )}
+                      </span>
+                    ))}
+                  </nav>
+                )}
                 {groupStatus ? <GroupRuntimeStatus group={groupStatus} />
                   : status && group && <div className="group-runtime-status">当前无活跃会话</div>}
                 <p className="trace-overview-input">{detail.input_preview || "（空内容）"}</p>
@@ -416,30 +600,42 @@ export function TracesView({
             )}
             <PipelineFlowchart
               trace={detail}
-              selectedStage={selectedStage}
-              onSelectStage={setSelectedStage}
+              selectedStepKey={selectedStepKey}
+              onSelectStep={setSelectedStepKey}
             />
             {detail && (
               <StageTimings
                 trace={detail}
                 activeStep={activeStep}
                 activeOperations={activeOperations}
-                selectedStage={selectedStage}
-                onSelectStage={setSelectedStage}
+                selectedStepKey={selectedStepKey}
+                onSelectStep={setSelectedStepKey}
               />
             )}
           </div>
 
           {detail && activeStep && (
             <section ref={stageDetails} className="trace-selection" id="trace-stage-details" aria-label="阶段详情">
-              <StageDetailPanel key={`detail:${activeStep.stage}`} step={activeStep} api={api} trace={detail}
-                hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)}>
+              <StageDetailPanel
+                key={`detail:${detail.trace_id}:${selectedStepKey}`}
+                step={activeStep}
+                api={api}
+                trace={detail}
+                onOpenTrace={openRelatedTrace}
+                hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)}
+              >
                 {activeOperations.length > 0 && (
-                  <OperationDetails operations={activeOperations} step={activeStep}
-                    mainContext={isMain ? detail.request_context : undefined} />
+                  <OperationDetails
+                    operations={activeOperations}
+                    step={activeStep}
+                    mainContext={isMainOrCallbackLlm ? detail.request_context : undefined}
+                  />
                 )}
                 {showLegacyMain && detail.request_context && (
-                  <ContextInspector context={detail.request_context} label="本轮主模型请求" />
+                  <ContextInspector
+                    context={detail.request_context}
+                    label={activeStep.stage === "callback_llm" ? "本轮回调模型请求" : "本轮主模型请求"}
+                  />
                 )}
               </StageDetailPanel>
             </section>

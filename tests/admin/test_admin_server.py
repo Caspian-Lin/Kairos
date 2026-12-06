@@ -906,6 +906,8 @@ async def test_memory_overview_reports_scoped_pipeline_without_credentials(admin
     assert overview["m0"]["group_id"] == "42"
     assert overview["m0"]["watermark"]["covered_until_msg_id"] == "m100"
     assert overview["m1"]["total_items"] == overview["m1"]["by_origin"]["l4a_fact"] == 1
+    assert overview["m1"]["staged_count"] == 1
+    assert overview["config"]["m1_max_staged_items"] == 500
     assert overview["m1"]["corrected_count"] == overview["m1"]["expiring_count"] == 1
     assert overview["m1"]["estimated_tokens"] == 4
     assert overview["m2"] == {

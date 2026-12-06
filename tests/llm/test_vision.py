@@ -190,7 +190,11 @@ async def test_cancelled_image_request_keeps_slot_until_decode_finishes(
     monkeypatch.setattr(vision, "_static_image", decode)
     transport = httpx.MockTransport(lambda _request: httpx.Response(200, content=b"source"))
     async with httpx.AsyncClient(transport=transport) as client:
-        download = asyncio.create_task(vision._download_image(client, _IMAGE_URL, slots))
+        model = LLMModelConfig(provider="openai", model="gpt-4o", api_key="test")
+        turns = [
+            ChatMessage(role="user", content="test", images=(MessageImage("test", _IMAGE_URL),))
+        ]
+        download = asyncio.create_task(vision.prepare_images(client, model, turns, slots))
         try:
             await asyncio.wait_for(started.wait(), timeout=1)
             download.cancel()
@@ -202,3 +206,53 @@ async def test_cancelled_image_request_keeps_slot_until_decode_finishes(
 
         await asyncio.wait_for(slots.acquire(), timeout=1)
         slots.release()
+
+
+async def test_local_sandbox_image_is_bounded_and_never_fetched(tmp_path) -> None:
+    root = tmp_path / "job"
+    root.mkdir()
+    Image.new("RGB", (1800, 900), "blue").save(root / "art.png")
+    Image.new("RGB", (8, 8)).save(tmp_path / "outside.png")
+    (root / "link.png").symlink_to(root / "art.png")
+    (root / "linked").symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "root-link").symlink_to(root, target_is_directory=True)
+    (root / "oversize.png").touch()
+    with (root / "oversize.png").open("wb") as stream:
+        stream.truncate(vision._MAX_SOURCE_BYTES + 1)
+
+    def no_http(_request):
+        pytest.fail("Local artwork must use a descriptor under its allowed root")
+
+    model = LLMModelConfig(provider="openai", model="gpt-4o", api_key="test")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(no_http)) as client:
+        for index, path, allowed_root in [
+            ("link", root / "link.png", root),
+            ("ancestor-link", root / "linked/outside.png", root),
+            ("root-link", tmp_path / "root-link/art.png", tmp_path / "root-link"),
+            ("traversal", root / "../outside.png", root),
+            ("external", tmp_path / "outside.png", root),
+            ("no-root", root / "art.png", None),
+            ("oversize", root / "oversize.png", root),
+        ]:
+            turns = [
+                ChatMessage(
+                    role="user",
+                    content="test",
+                    images=(MessageImage(index, local_path=path, allowed_root=allowed_root),),
+                )
+            ]
+            assert not await vision.prepare_images(client, model, turns, asyncio.Semaphore(1))
+
+        for requested, expected in [(128, 128), (4096, 1024)]:
+            attachment = MessageImage(
+                "art",
+                local_path=root / "art.png",
+                allowed_root=root,
+                label="作品",
+                max_edge=requested,
+            )
+            turns = [ChatMessage(role="user", content="查看", images=(attachment,))]
+            prepared = await vision.prepare_images(client, model, turns, asyncio.Semaphore(1))
+            assert prepared[0][0].label == "作品"
+            with Image.open(BytesIO(base64.b64decode(prepared[0][0].data))) as image:
+                assert image.size == (expected, expected // 2)

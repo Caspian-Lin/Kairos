@@ -22,6 +22,7 @@ from kairos.config import (
     BotProfile,
     GlobalConfig,
     LoggingConfig,
+    ManagedLocalServiceConfig,
     load_bot_profile,
     load_global_config,
 )
@@ -32,12 +33,14 @@ from kairos.harness.gate import ModelGate
 from kairos.harness.tool_registry import ToolRegistry
 from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
 from kairos.llm.router import LLMRouter
+from kairos.llm.vision import supports_vision
 from kairos.memory import pg_store
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.memory.embedding import build_embedding_client
 from kairos.memory.pg_store import PgStore
 from kairos.memory.provider import PgMemoryProvider
 from kairos.models import (
+    AsyncToolName,
     ChatMessage,
     ContextOperationResult,
     EmojiLikeNoticeEvent,
@@ -60,12 +63,31 @@ from kairos.protocols import (
     ToolSandboxProtocol,
 )
 from kairos.runtime.bot_instance import BotRuntime
+from kairos.runtime.local_service import ManagedLocalService
 from kairos.sandbox.workspace import BotWorkspaceSandbox
+from kairos.subagent.draw_agent import (
+    GPU_DRAW_SLOT,
+    MAX_DRAW_IMAGE_BYTES,
+    DrawSubAgent,
+    SdCppServerBackend,
+)
+from kairos.subagent.manager import AsyncToolManager
+from kairos.subagent.types import SubAgentRunner
+from kairos.subagent.web_agent import TavilySearchProvider, WebSubAgent
 from kairos.telemetry.audit_logger import AuditLogger
 from kairos.telemetry.log_buffer import LogRingBuffer
 from kairos.telemetry.trace_store import PipelineTraceStore
 
 _log = structlog.get_logger(__name__)
+
+
+def _managed_local_service(
+    services: dict[str, ManagedLocalService], name: str, config: ManagedLocalServiceConfig
+) -> ManagedLocalService:
+    # Bots sharing an endpoint must share the active-use count as well.
+    if (service := services.get(config.health_url)) is None:
+        service = services[config.health_url] = ManagedLocalService(name, config)
+    return service
 
 
 async def _finish_context_change(
@@ -150,6 +172,7 @@ class MultiBotManager:
         )
         self._inspiration_store = inspiration_store
         self._activity_http_client = activity_http_client
+        self._draw_http_client: httpx.AsyncClient | None = None
         self._image_activity = (
             AsyncImageGenActivity(OpenAICompatibleImageGen(activity_http_client))
             if activity_http_client is not None
@@ -175,8 +198,13 @@ class MultiBotManager:
         self._context_operations = 0
         self._closing = False
         self._embedding_clients: dict[str, EmbeddingClient] = {}
+        self._local_services: dict[str, ManagedLocalService] = {}
         self.runtimes, self.memory_worker = self._build_runtimes(
-            profiles, bot_llm_clients or {}, slow_llm_clients or {}, self._embedding_clients
+            profiles,
+            bot_llm_clients or {},
+            slow_llm_clients or {},
+            self._embedding_clients,
+            self._local_services,
         )
 
     def _build_runtimes(
@@ -185,6 +213,7 @@ class MultiBotManager:
         bot_llm_clients: Mapping[str, LLMClient],
         slow_llm_clients: Mapping[str, LLMClient],
         embedding_clients: dict[str, EmbeddingClient],
+        local_services: dict[str, ManagedLocalService],
     ) -> tuple[dict[int, BotRuntime], AsyncMemoryWorker | None]:
         if not 1 <= len(profiles) <= 3:
             raise ValueError("Kairos requires between 1 and 3 active bot profiles.")
@@ -202,7 +231,14 @@ class MultiBotManager:
         }
         for profile in profiles:
             if profile.memory.enabled and profile.memory.embedding.enabled:
-                client = build_embedding_client(profile.memory.embedding)
+                config = profile.memory.embedding
+                if config.managed_service.enabled:
+                    service = _managed_local_service(
+                        local_services, f"{profile.bot_id}:embedding", config.managed_service
+                    )
+                    client = build_embedding_client(config, service=service)
+                else:
+                    client = build_embedding_client(config)
                 if client is not None:
                     embedding_clients[profile.bot_id] = client
         providers = {
@@ -241,6 +277,37 @@ class MultiBotManager:
                 if profile.workspace.enabled
                 else None
             )
+            tool_manager = None
+            if profile.subagents.enabled:
+                runners: dict[AsyncToolName, SubAgentRunner] = {}
+                model = profile.subagents.model or profile.chat_model_key
+                web = profile.subagents.web
+                if web.enabled and self._activity_http_client is not None:
+                    runners["web"] = WebSubAgent(
+                        workers[profile.bot_id],
+                        web.model or model,
+                        web,
+                        TavilySearchProvider(web, self._activity_http_client),
+                    )
+                if profile.subagents.draw.enabled:
+                    runner = self._build_draw_runner(
+                        profile,
+                        workers[profile.bot_id],
+                        profile.subagents.draw.model or model,
+                        workspace,
+                        local_services,
+                    )
+                    if runner is not None:
+                        runners["draw"] = runner
+                tool_manager = AsyncToolManager(
+                    profile.bot_id,
+                    profile.subagents,
+                    runners,
+                    root=Path(profile.workspace.root_dir),
+                    draw_max_file_bytes=min(MAX_DRAW_IMAGE_BYTES, profile.workspace.max_file_bytes),
+                    store=self._store,
+                    trace_store=self.trace_store,
+                )
             activities: list[ActivityPlugin] = []
             if workspace is not None:
                 if profile.activity.enabled and self._activity_http_client is not None:
@@ -279,8 +346,18 @@ class MultiBotManager:
                 inspiration_store=self._inspiration_store,
                 slow_llm=workers[profile.bot_id],
                 activities=activities,
+                async_tool_manager=tool_manager,
             )
         return runtimes, worker
+
+    async def start_tool_jobs(self) -> None:
+        await asyncio.gather(
+            *(
+                runtime.async_tool_manager.start()
+                for runtime in self.runtimes.values()
+                if runtime.async_tool_manager is not None
+            )
+        )
 
     def get_runtime(self, bot_id: str) -> BotRuntime:
         for runtime in self.runtimes.values():
@@ -332,29 +409,47 @@ class MultiBotManager:
                 settings = profile.model_dump(exclude_unset=True)
                 if profile.image_gen.api_key:
                     settings.setdefault("image_gen", {})["api_key"] = profile.image_gen.api_key
+                if profile.subagents.web.api_key:
+                    settings.setdefault("subagents", {}).setdefault("web", {})["api_key"] = (
+                        profile.subagents.web.api_key
+                    )
                 checked.append(BotProfile.model_validate(settings))
             for profile in checked:
-                if profile.llm and any(
-                    key is not None and key not in profile.llm
-                    for key in profile.model_slots().values()
-                ):
-                    raise ValueError("Unknown model slot in Bot profile")
+                for stage, key in profile.model_slots().items():
+                    if (
+                        key is not None
+                        and key not in profile.llm
+                        and (profile.llm or stage in {"subagents_web", "subagents_draw"})
+                    ):
+                        raise ValueError(f"Unknown model slot {key!r} for {stage}")
             embedding_clients: dict[str, EmbeddingClient] = {}
+            local_services: dict[str, ManagedLocalService] = {}
             try:
                 replacement = self._build_runtimes(
-                    checked, bot_llm_clients, slow_llm_clients or {}, embedding_clients
+                    checked,
+                    bot_llm_clients,
+                    slow_llm_clients or {},
+                    embedding_clients,
+                    local_services,
                 )
             except BaseException:
-                await self._stop_runtimes({}, None, embedding_clients)
+                await self._stop_runtimes({}, None, embedding_clients, local_services)
                 raise
-            previous = self.runtimes, self.memory_worker, self._embedding_clients
+            previous = (
+                self.runtimes,
+                self.memory_worker,
+                self._embedding_clients,
+                self._local_services,
+            )
             self._available.clear()
 
             async def replace() -> None:
                 await self._context_idle.wait()
                 self.runtimes, self.memory_worker = replacement
                 self._embedding_clients = embedding_clients
+                self._local_services = local_services
                 await self._stop_runtimes(*previous)
+                await self.start_tool_jobs()
                 activated = {
                     self_id
                     for self_id, runtime in previous[0].items()
@@ -394,20 +489,70 @@ class MultiBotManager:
         if (runtime := self.runtimes.get(self_id)) is not None:
             await runtime.handle_group_poke(group_id)
 
+    def _build_draw_runner(
+        self,
+        profile: BotProfile,
+        llm: LLMClient,
+        model: str,
+        workspace: BotWorkspaceSandbox | None,
+        local_services: dict[str, ManagedLocalService],
+    ) -> DrawSubAgent | None:
+        config = profile.subagents.draw
+        if workspace is None:
+            _log.warning("draw_workspace_required", bot_id=profile.bot_id)
+            return None
+        if config.backend != "sd_cpp_server":
+            _log.warning("draw_backend_unavailable", bot_id=profile.bot_id, backend=config.backend)
+            return None
+        if (model_config := profile.llm.get(model)) is not None and not supports_vision(
+            model_config
+        ):
+            _log.warning("draw_vision_model_required", bot_id=profile.bot_id, model_slot=model)
+            return None
+        if self._draw_http_client is None:
+            self._draw_http_client = httpx.AsyncClient(
+                trust_env=False, timeout=httpx.Timeout(None, connect=5.0)
+            )
+        service = (
+            _managed_local_service(local_services, f"{profile.bot_id}:draw", config.managed_service)
+            if config.managed_service.enabled
+            else None
+        )
+        backend = SdCppServerBackend(
+            config,
+            self._draw_http_client,
+            gpu_slot=GPU_DRAW_SLOT,
+            max_file_bytes=profile.workspace.max_file_bytes,
+            service=service,
+        )
+        return DrawSubAgent(
+            llm, model, config, backend, workspace, persona_prompt=profile.persona_prompt
+        )
+
     async def shutdown(self) -> None:
         async with self._reload_lock:
             self._closing = True
             await self._context_idle.wait()
             embedding_clients, self._embedding_clients = self._embedding_clients, {}
-            await self._stop_runtimes(self.runtimes, self.memory_worker, embedding_clients)
+            local_services, self._local_services = self._local_services, {}
+            try:
+                await self._stop_runtimes(
+                    self.runtimes, self.memory_worker, embedding_clients, local_services
+                )
+            finally:
+                if self._draw_http_client is not None:
+                    await self._draw_http_client.aclose()
 
     @staticmethod
     async def _stop_runtimes(
         runtimes: Mapping[int, BotRuntime],
         worker: AsyncMemoryWorker | None,
         embedding_clients: Mapping[str, EmbeddingClient],
+        local_services: Mapping[str, ManagedLocalService],
     ) -> None:
         async with AsyncExitStack() as resources:
+            for service in local_services.values():
+                resources.push_async_callback(service.aclose)
             for client in embedding_clients.values():
                 resources.push_async_callback(client.aclose)
             if worker is not None:
@@ -454,14 +599,18 @@ async def run(
     loop = asyncio.get_running_loop()
     controller = RestartController() if restart_controller is None else restart_controller
     stop = controller.stop
+    secrets = _admin_secrets(config, profiles)
     if config.admin_ui.enabled:
         config_path = Path(config_path).resolve()
-        secrets = _admin_secrets(config, profiles)
         if log_buffer is None:
             log_buffer = LogRingBuffer(config.admin_ui.log_buffer_size, secrets=secrets)
             _configure_logging(config.logging, log_buffer)
         if trace_store is None:
             trace_store = PipelineTraceStore(config.admin_ui.trace_buffer_size, secrets=secrets)
+    if log_buffer is not None:
+        log_buffer.set_secrets(secrets)
+    if trace_store is not None:
+        trace_store.set_secrets(secrets)
     async with AsyncExitStack() as resources:
         if os.name == "posix":
             for signum in (signal.SIGINT, signal.SIGTERM):
@@ -516,6 +665,8 @@ async def run(
             tool_secrets=lambda: _admin_secrets(config, active_profiles),
         )
         resources.push_async_callback(manager.shutdown)
+        if any(profile.subagents.enabled for profile in profiles):
+            await manager.start_tool_jobs()
         gateway.on_group_event = manager.handle_group_event
         gateway.on_bot_online = manager.handle_bot_online
         gateway.on_group_poke = manager.handle_group_poke
@@ -597,6 +748,13 @@ def _admin_secrets(config: GlobalConfig, profiles: Sequence[BotProfile]) -> set[
     values.update(model.api_key for model in config.llm_models.values())
     values.update(model.api_key for profile in profiles for model in profile.llm.values())
     values.update(profile.image_gen.api_key for profile in profiles)
+    values.update(profile.subagents.web.api_key for profile in profiles)
+    if config.bot is not None:
+        values.update(
+            preset.subagents.web.api_key
+            for preset in (config.bot.anya, config.bot.strict)
+            if preset is not None
+        )
     values.update(
         value
         for name, value in os.environ.items()
