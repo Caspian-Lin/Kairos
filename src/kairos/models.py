@@ -29,6 +29,7 @@ class MessageImage:
     allowed_root: Path | None = None
     label: str | None = None
     max_edge: int | None = None
+    data: bytes | None = field(default=None, repr=False, compare=False)
 
 
 class MessageSegment(BaseModel):
@@ -132,12 +133,19 @@ class ActionType(StrEnum):
 
 
 type AsyncToolName = Literal["web", "draw"]
+type ToolInitiator = Literal["user_request", "bot_autonomous"]
 ASYNC_TOOL_NAMES: tuple[AsyncToolName, ...] = ("web", "draw")
 
 
 class AsyncToolRequest(BaseModel):
     name: AsyncToolName
     text: str
+    initiator: ToolInitiator = "user_request"
+
+
+class BotReactionRequest(BaseModel):
+    target_msg_id: str
+    emoji_token: str
 
 
 class BotAction(BaseModel):
@@ -145,6 +153,7 @@ class BotAction(BaseModel):
     content: str = ""
     target_msg_id: str | None = None
     emoji_id: str | None = None
+    reactions: tuple[BotReactionRequest, ...] = ()
     think_hint: str | None = None
     note_text: str | None = None
     recall_query: str | None = None
@@ -230,13 +239,26 @@ class EmojiCatalogEntry(BaseModel):
     emoji_id: str
     emoji_type: str = "1"
     name: str
+    alias: str = ""
     mood: str = ""
     caption: str = ""
+    avoid: str = ""
     source: Literal["qface", "napcat", "unicode", "observed"] = "qface"
     verified: bool = False
     consecutive_failures: int = Field(default=0, ge=0)
     cooldown_until: datetime | None = None
     last_seen_at: datetime | None = None
+
+
+class GroupEmojiStats(BaseModel):
+    group_id: int
+    emoji_id: str
+    emoji_type: str
+    human_use_count: int = 0
+    bot_use_count: int = 0
+    positive_feedback_count: int = 0
+    negative_feedback_count: int = 0
+    last_used_at: datetime | None = None
 
 
 class EmojiLikeNoticeEvent(BaseModel):
@@ -247,6 +269,14 @@ class EmojiLikeNoticeEvent(BaseModel):
     emoji_id: str
     emoji_type: str | None = None
     is_add: bool
+
+    @property
+    def emoji_key(self) -> tuple[str, str]:
+        emoji_id = self.emoji_id.strip()
+        emoji_type = (self.emoji_type or "").strip()
+        if emoji_type not in {"1", "2"}:
+            emoji_type = "2" if len(emoji_id) > 3 else "1"
+        return emoji_id, emoji_type
 
 
 class PipelineStep(BaseModel):
@@ -329,6 +359,7 @@ class InspirationItem(BaseModel):
     inner_thought: str = ""
     url: str | None = None
     media_relpath: str | None = None
+    media_asset_id: int | None = None
     score: float = Field(ge=0, le=10)
     topics: list[str] = Field(default_factory=list)
     status: InspirationStatus = InspirationStatus.LATENT
@@ -336,7 +367,45 @@ class InspirationItem(BaseModel):
     expires_at: datetime
 
 
-type WorkspaceCategory = Literal["artworks", "stickers", "notes"]
+type MediaAssetKind = Literal["artwork", "web_find", "sticker"]
+type MediaOriginSource = Literal[
+    "draw_subagent", "image_gen", "twitter_rss", "social_browse", "group_collect", "operator"
+]
+type MediaVisibility = Literal["private_group", "bot_public", "quarantined"]
+
+
+class MediaAsset(BaseModel):
+    id: int | None = None
+    bot_id: str
+    sha256: str
+    rel_path: str
+    mime_type: str = ""
+    size_bytes: int
+    width: int | None = None
+    height: int | None = None
+    asset_kind: MediaAssetKind
+    origin_source: MediaOriginSource
+    origin_group_id: int | None = None
+    origin_user_qq: int | None = None
+    origin_url: str | None = None
+    visibility: MediaVisibility = "private_group"
+    caption: str = ""
+    usage_hint: str = ""
+    tags: list[str] = Field(default_factory=list)
+    embedding_json: list[float] | None = None
+    quality_score: float = 0.0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    expires_at: datetime | None = None
+
+
+class RecalledMediaAsset(MediaAsset):
+    id: int
+    share_count: int = 0
+    last_shared_at: datetime | None = None
+    score: float = 0.0
+
+
+type WorkspaceCategory = Literal["artworks", "stickers", "notes", "media"]
 
 
 class WorkspaceFileEntry(BaseModel):
@@ -532,6 +601,7 @@ class WarmMemory(BaseModel):
     threads: list[ThreadSummary] = Field(default_factory=list)
     inspirations: list[InspirationItem] = Field(default_factory=list)
     workspace_files: list[WorkspaceFileEntry] = Field(default_factory=list)
+    recalled_media: list[RecalledMediaAsset] = Field(default_factory=list)
 
 
 class StaleAction(StrEnum):

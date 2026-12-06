@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -59,6 +60,7 @@ class AsyncToolManager:
         self._store = store if isinstance(store, ToolJobStore) else None
         self._trace_store = trace_store
         self._active: Counter[tuple[str, int, AsyncToolName]] = Counter()
+        self._next_autonomous_draw: dict[int, float] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._startup = asyncio.Lock()
         self._workspace_lock = asyncio.Lock()
@@ -92,6 +94,16 @@ class AsyncToolManager:
             and self._active[self.bot_id, group_id, name] < limit
         )
 
+    def can_submit(self, group_id: int, tool: AsyncToolRequest) -> bool:
+        return self.has_capacity(group_id, tool.name) and (
+            tool.name != "draw"
+            or tool.initiator != "bot_autonomous"
+            or self.autonomous_draw_ready(group_id)
+        )
+
+    def autonomous_draw_ready(self, group_id: int) -> bool:
+        return monotonic() >= self._next_autonomous_draw.get(group_id, 0.0)
+
     def submit(
         self,
         tool: AsyncToolRequest,
@@ -103,7 +115,7 @@ class AsyncToolManager:
         *,
         origin_trace_id: str = "",
     ) -> ToolJobRecord | None:
-        if origin.bot_id != self.bot_id or not self.has_capacity(origin.group_id, tool.name):
+        if origin.bot_id != self.bot_id or not self.can_submit(origin.group_id, tool):
             return None
         job_id = uuid4().hex
         if tool.name == "draw" and self._draw_max_file_bytes is not None:
@@ -125,9 +137,10 @@ class AsyncToolManager:
             bot_id=self.bot_id,
             group_id=origin.group_id,
             tool_name=tool.name,
+            initiator=tool.initiator,
             request_text=tool.text,
-            requester_qq=origin.sender_qq,
-            requester_alias=origin.sender_alias,
+            requester_qq=origin.sender_qq if tool.initiator == "user_request" else 0,
+            requester_alias=origin.sender_alias if tool.initiator == "user_request" else "",
             origin_msg_id=origin.last_msg_id,
             origin_context_generation=context_generation,
             origin_seq=origin_seq,
@@ -144,6 +157,10 @@ class AsyncToolManager:
             name=f"tool-{tool.name}-{job_id}",
         )
         self._tasks[job_id] = task
+        if job.tool_name == "draw" and job.initiator == "bot_autonomous":
+            self._next_autonomous_draw[job.group_id] = (
+                monotonic() + self._config.draw.autonomous_cooldown_seconds
+            )
 
         def finished(done: asyncio.Task[None]) -> None:
             self._tasks.pop(job_id)
@@ -275,6 +292,7 @@ class AsyncToolManager:
                         detail={
                             "job_id": job.id,
                             "tool": job.tool_name,
+                            "initiator": job.initiator,
                             "request_text": job.request_text[:400],
                             "origin_msg_id": job.origin_msg_id,
                             "origin_trace_id": job.origin_trace_id or None,

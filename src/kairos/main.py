@@ -34,6 +34,7 @@ from kairos.harness.tool_registry import ToolRegistry
 from kairos.harness.tool_sandbox import EphemeralToolSandbox, make_default_tool_sandbox
 from kairos.llm.router import LLMRouter
 from kairos.llm.vision import supports_vision
+from kairos.media import MediaIntakeService
 from kairos.memory import pg_store
 from kairos.memory.async_worker import AsyncMemoryWorker
 from kairos.memory.embedding import build_embedding_client
@@ -158,6 +159,7 @@ class MultiBotManager:
         inspiration_store: InspirationStore | None = None,
         activity_http_client: httpx.AsyncClient | None = None,
         slow_llm_clients: Mapping[str, LLMClient] | None = None,
+        media_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._store = store
         self._llm_client = llm_client
@@ -173,11 +175,7 @@ class MultiBotManager:
         self._inspiration_store = inspiration_store
         self._activity_http_client = activity_http_client
         self._draw_http_client: httpx.AsyncClient | None = None
-        self._image_activity = (
-            AsyncImageGenActivity(OpenAICompatibleImageGen(activity_http_client))
-            if activity_http_client is not None
-            else None
-        )
+        self._media_http_client = media_http_client or activity_http_client
         if tool_registry is None:
             registry = ToolRegistry()
             self.tool_registry: ToolRegistryProtocol = registry
@@ -277,6 +275,19 @@ class MultiBotManager:
                 if profile.workspace.enabled
                 else None
             )
+            media_service = (
+                MediaIntakeService(
+                    workspace,
+                    self._adaptive_store
+                    or (self._store if isinstance(self._store, pg_store.PgStore) else None),
+                    embedding_client=embedding_clients.get(profile.bot_id),
+                    llm=workers[profile.bot_id],
+                    http_client=self._media_http_client,
+                    max_file_bytes=profile.workspace.max_file_bytes,
+                )
+                if workspace is not None
+                else None
+            )
             tool_manager = None
             if profile.subagents.enabled:
                 runners: dict[AsyncToolName, SubAgentRunner] = {}
@@ -296,6 +307,7 @@ class MultiBotManager:
                         profile.subagents.draw.model or model,
                         workspace,
                         local_services,
+                        media_service,
                     )
                     if runner is not None:
                         runners["draw"] = runner
@@ -312,11 +324,20 @@ class MultiBotManager:
             if workspace is not None:
                 if profile.activity.enabled and self._activity_http_client is not None:
                     activities.append(
-                        TwitterRssActivity(self._activity_http_client, workers[profile.bot_id])
+                        TwitterRssActivity(
+                            self._activity_http_client,
+                            workers[profile.bot_id],
+                            media_service=media_service,
+                        )
                     )
-                if profile.image_gen.enabled and self._image_activity is not None:
-                    activities.append(self._image_activity)
-                activities.append(StickerCurator())
+                if profile.image_gen.enabled and self._activity_http_client is not None:
+                    activities.append(
+                        AsyncImageGenActivity(
+                            OpenAICompatibleImageGen(self._activity_http_client),
+                            media_service=media_service,
+                        )
+                    )
+                activities.append(StickerCurator(media_service))
             runtimes[profile.self_id] = BotRuntime(
                 profile,
                 hosted_bot_ids,
@@ -343,6 +364,7 @@ class MultiBotManager:
                 trace_store=self.trace_store,
                 tool_sandbox=self._tool_sandbox,
                 workspace=workspace,
+                media_service=media_service,
                 inspiration_store=self._inspiration_store,
                 slow_llm=workers[profile.bot_id],
                 activities=activities,
@@ -496,6 +518,7 @@ class MultiBotManager:
         model: str,
         workspace: BotWorkspaceSandbox | None,
         local_services: dict[str, ManagedLocalService],
+        media_service: MediaIntakeService | None = None,
     ) -> DrawSubAgent | None:
         config = profile.subagents.draw
         if workspace is None:
@@ -526,7 +549,13 @@ class MultiBotManager:
             service=service,
         )
         return DrawSubAgent(
-            llm, model, config, backend, workspace, persona_prompt=profile.persona_prompt
+            llm,
+            model,
+            config,
+            backend,
+            workspace,
+            persona_prompt=profile.persona_prompt,
+            media_service=media_service,
         )
 
     async def shutdown(self) -> None:
@@ -634,6 +663,13 @@ async def run(
             )
         )
 
+        media_http_client = await resources.enter_async_context(
+            httpx.AsyncClient(
+                trust_env=False,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=0),
+            )
+        )
+
         def build_slow_clients(selection: Sequence[BotProfile]) -> dict[str, LLMRouter]:
             return {
                 profile.bot_id: LLMRouter(
@@ -661,6 +697,7 @@ async def run(
             trace_store=trace_store,
             inspiration_store=store,
             activity_http_client=activity_http_client,
+            media_http_client=media_http_client,
             slow_llm_clients=build_slow_clients(profiles),
             tool_secrets=lambda: _admin_secrets(config, active_profiles),
         )

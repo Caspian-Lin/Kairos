@@ -5,7 +5,7 @@ import type { ApiClient } from "../api";
 import type { PipelineStep, PipelineTrace } from "../types";
 import {
   OUTCOME_LABELS, REACTION_STATUS_LABELS, TOOL_LABELS, TOOL_STATUS_LABELS,
-  emojiLabel, exactGroupId, formatMs, formatTime, gateActionLabel, getStageMeta,
+  emojiLabel, exactGroupId, formatGroupLabel, formatMs, formatTime, gateActionLabel, getStageMeta,
   isSubagentLlmStage, isSubagentToolStage, prettyJson, reasonLabel, stepErrorSummary,
 } from "../utils";
 import { WorkspaceImage } from "./WorkspaceImage";
@@ -19,16 +19,16 @@ const emojiSources: Record<string, string> = {
 };
 
 const memoryMetrics: Record<string, [string, string][]> = {
-  epoch_compact: [["trigger", "触发方式"], ["messages", "处理消息"], ["attempts", "尝试次数"], ["result", "压缩结果"]],
-  epoch_commit: [["evicted", "移出 M0 的消息"]],
+  epoch_compact: [["trigger", "触发方式"], ["messages", "处理消息"], ["attempts", "尝试次数"], ["result", "压缩结果"], ["reason", "原因"], ["model_slot", "模型槽"], ["summary_tokens", "摘要 Token"], ["evicted_count", "压缩消息"]],
+  epoch_commit: [["evicted", "移出 M0 的消息"], ["remaining_messages", "保留消息"]],
   epoch_watermark: [["cleared_messages", "清理消息"], ["before_tokens", "重置前 Token"], ["after_tokens", "重置后 Token"], ["clear_hot_memory", "清理热记忆"]],
-  memory_load: [["requested_messages", "待提取消息"], ["messages", "实际读取消息"], ["records", "待评估记录"]],
-  memory_model: [["working_items", "带入的 M1 条目"]],
-  memory_commit: [["facts", "候选事实"]],
+  memory_load: [["requested_messages", "待提取消息"], ["messages", "实际读取消息"], ["records", "待评估记录"], ["working_items", "M1 条目"], ["topics_count", "主题数"]],
+  memory_model: [["model_slot", "模型槽"], ["working_items", "带入的 M1 条目"], ["raw_facts_count", "模型提取数"], ["hops_run", "联想跳数"]],
+  memory_commit: [["facts", "校验通过的事实"], ["watermark_msg_id", "提取水位"]],
   memory_register: [["records", "登记记录"]],
-  memory_search: [["hits", "记忆命中"]],
+  memory_search: [["hits", "记忆命中"], ["hops_run", "联想跳数"]],
   dreaming_scan: [["mode", "运行模式"]],
-  dreaming_plan: [["groups", "处理群聊"]],
+  dreaming_plan: [["model_slot", "模型槽"], ["groups", "处理群聊"], ["promotions_count", "提升"], ["drops_count", "丢弃"], ["compactions_count", "合并"]],
   dreaming_commit: [["mode", "运行模式"], ["proposals", "合并建议"]],
 };
 const metricLabels: Record<string, string> = {
@@ -42,6 +42,7 @@ interface StageDetailPanelProps {
   api: ApiClient;
   trace: PipelineTrace;
   hasIndividualSends: boolean;
+  groupNames?: Record<string, string>;
   onOpenTrace?: (traceId: string) => void;
   children?: ReactNode;
 }
@@ -77,7 +78,171 @@ function Kv({ label, value, mono = false }: { label: string; value: string | num
   );
 }
 
-function parseLegacyAsyncTools(rawOutput: string): { name: string; text: string; status: string }[] {
+function displayValue(value: unknown): string {
+  return typeof value === "number" || typeof value === "string" ? String(value) : "";
+}
+
+function TextPreview({ title, value }: { title: string; value: unknown }) {
+  const text = asString(value);
+  return text ? <section className="section-box">
+    <h3 className="kv-label">{title}</h3>
+    <pre className="code-block">{text}</pre>
+  </section> : null;
+}
+
+function PreviewCards({ title, cards }: {
+  title: string;
+  cards: { title: string; text: string; meta?: string[] }[];
+}) {
+  return cards.length ? <section className="section-box">
+    <h3 className="kv-label">{title}</h3>
+    <div className="tool-call-list">
+      {cards.map((card, index) => <article className="tool-call-card" key={index}>
+        {card.title && <strong>{card.title}</strong>}
+        {card.text && <p className="tool-call-text">{card.text}</p>}
+        {!!card.meta?.filter(Boolean).length && <div className="chips-row">
+          {card.meta.filter(Boolean).map((label, i) => <span className="badge" key={i}>{label}</span>)}
+        </div>}
+      </article>)}
+    </div>
+  </section> : null;
+}
+
+const verdictLabels: Record<string, string> = {
+  used_positive: "正向使用", ignored: "未使用", contradicted: "被反驳",
+};
+
+function BackgroundDetails({ step, groupNames }: {
+  step: PipelineStep; groupNames?: Record<string, string>;
+}) {
+  const d = step.detail ?? {};
+  const fields = memoryMetrics[step.stage].filter(([key]) => {
+    const value = d[key];
+    return value !== "" && ["string", "number", "boolean"].includes(typeof value);
+  });
+  const groupLabel = (id: unknown) => {
+    const value = displayValue(id);
+    return value ? formatGroupLabel(value, groupNames, "群") : "";
+  };
+  let details: ReactNode;
+  switch (step.stage) {
+    case "epoch_compact":
+    case "epoch_commit":
+      details = <>
+        <TextPreview title="纪元摘要" value={d.summary_preview} />
+        <PreviewCards title="压缩前的消息" cards={asRecords(d.evicted_preview).map((msg) => ({
+          title: [displayValue(msg.msg_id) && `#${displayValue(msg.msg_id)}`, asString(msg.sender)].filter(Boolean).join(" · "),
+          text: asString(msg.text),
+        }))} />
+      </>;
+      break;
+    case "memory_load":
+      details = <>
+        <TextPreview title="联想线索" value={d.hint} />
+        <PreviewCards title="读取的群聊消息" cards={asRecords(d.messages_preview).map((msg) => ({
+          title: [`#${displayValue(msg.id)}`, asString(msg.speaker), asString(msg.time)].filter(Boolean).join(" · "),
+          text: asString(msg.text),
+        }))} />
+        <PreviewCards title="归因材料" cards={asRecords(d.cases_preview).map((item) => ({
+          title: `归因 #${displayValue(item.id)} · 后续消息 ${displayValue(item.reactions_count)} 条`,
+          text: `记忆　${asString(item.memory)}\n回复　${asString(item.reply)}`,
+        }))} />
+      </>;
+      break;
+    case "memory_model":
+    case "memory_search": {
+      const queries = asStringArray(d.queries);
+      const verdicts = asRecords(d.verdicts);
+      details = <>
+        <PreviewCards title="提取事实" cards={asRecords(d.extracted_facts).map((fact) => ({
+          title: asBool(fact.corrected) ? "纠正已有记忆" : "",
+          text: asString(fact.summary_text),
+          meta: [
+            ...asStringArray(fact.cue_terms),
+            ...(Array.isArray(fact.entity_qqs) ? fact.entity_qqs.map((qq) => `QQ ${displayValue(qq)}`) : []),
+            fact.source_node_id == null ? "" : `来源节点 #${displayValue(fact.source_node_id)}`,
+          ],
+        }))} />
+        {verdicts.length > 0 && <section className="section-box table-wrap">
+          <h3 className="kv-label">归因裁决</h3>
+          <table>
+            <thead><tr><th>记录</th><th>裁决</th><th>依据</th></tr></thead>
+            <tbody>{verdicts.map((row, index) => <tr key={index}>
+              <td className="mono">#{displayValue(row.id)}</td>
+              <td>{verdictLabels[asString(row.verdict)] ?? asString(row.verdict)}</td>
+              <td>{asString(row.reason)}</td>
+            </tr>)}</tbody>
+          </table>
+        </section>}
+        {queries.length > 0 && <div className="chips-row">
+          <span className="kv-label">联想检索词</span>
+          {queries.map((query, index) => <span className="badge" key={index}>{query}</span>)}
+        </div>}
+        <PreviewCards title="召回节点" cards={asRecords(d.recalled_nodes).map((node) => ({
+          title: `#${displayValue(node.node_id)} · ${asString(node.title)}`,
+          text: asString(node.summary_text),
+          meta: [node.path_cost == null ? "" : `路径成本 ${displayValue(node.path_cost)}`],
+        }))} />
+      </>;
+      break;
+    }
+    case "memory_commit": {
+      const counts = d.applied_counts && typeof d.applied_counts === "object" ? Object.entries(d.applied_counts) : [];
+      details = <>
+        <PreviewCards title="已写入的事实" cards={asStringArray(d.committed_previews).map((text) => ({ title: "", text }))} />
+        {counts.length > 0 && <div className="kv-grid">
+          {counts.map(([verdict, count]) => <Kv key={verdict} label={verdictLabels[verdict] ?? verdict} value={displayValue(count)} />)}
+        </div>}
+      </>;
+      break;
+    }
+    case "dreaming_scan":
+    case "dreaming_plan":
+    case "dreaming_commit": {
+      const groupIds = Array.isArray(d.group_ids) ? d.group_ids : [];
+      const actions: Record<string, string> = {
+        promote: "提升记忆", drop_low_salience: "丢弃低价值条目", compact_topic: "合并主题",
+        adjust_edge: "调整关联", skip_recalled: "跳过召回条目", update_user_root_impression: "更新印象",
+      };
+      details = <>
+        {groupIds.length > 0 && <div className="chips-row">
+          {groupIds.map((id) => <span key={displayValue(id)} className="badge">{groupLabel(id)}</span>)}
+        </div>}
+        <PreviewCards title="计划提升的事实" cards={asRecords(d.promotions_preview).map((item) => ({
+          title: asString(item.topic),
+          text: asString(item.summary_text),
+          meta: [groupLabel(item.group_id), item.scope_type === "user" ? "个人记忆" : "群记忆"],
+        }))} />
+        <PreviewCards title="整理变更" cards={asRecords(d.changes_preview).map((item) => ({
+          title: actions[asString(item.action)] ?? asString(item.action),
+          text: asString(item.summary_text) || asString(item.title),
+          meta: [
+            groupLabel(item.group_id ?? (item.scope_type === "group" ? item.scope_id : undefined)),
+            ...([
+              ["scratchpad_id", "M1"], ["node_id", "节点"], ["topic_id", "主题"],
+              ["new_leaf_id", "新节点"], ["superseded_node_id", "替换节点"],
+              ["edge_cost", "关联成本"], ["count", "数量"],
+            ].flatMap(([field, label]) => item[field] == null ? [] : [`${label} ${displayValue(item[field])}`])),
+            Array.isArray(item.compacted_leaf_ids) ? `合并 ${item.compacted_leaf_ids.length} 个节点` : "",
+          ],
+        }))} />
+      </>;
+      break;
+    }
+  }
+  return <>
+    {fields.length > 0 && <div className="kv-grid">
+      {fields.map(([key, label]) => {
+        const val = d[key];
+        const value = typeof val === "boolean" ? (val ? "是" : "否") : metricLabels[String(val)] ?? String(val);
+        return <Kv key={key} label={label} value={value} mono={typeof val === "number"} />;
+      })}
+    </div>}
+    {details}
+  </>;
+}
+
+function parseLegacyAsyncTools(rawOutput: string): { name: string; text: string; status: string; initiator?: string }[] {
   if (!rawOutput) return [];
   const results: { name: string; text: string; status: string }[] = [];
   const pattern = /<\|tool:(web|draw):([\s\S]*?)\|>/g;
@@ -89,7 +254,7 @@ function parseLegacyAsyncTools(rawOutput: string): { name: string; text: string;
   return results;
 }
 
-export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenTrace, children }: StageDetailPanelProps) {
+export function StageDetailPanel({ step, api, trace, hasIndividualSends, groupNames, onOpenTrace, children }: StageDetailPanelProps) {
   const [showRaw, setShowRaw] = useState(false);
   const meta = getStageMeta(step);
   const d = step.detail || {};
@@ -163,7 +328,7 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
             </div>
             <div className="kv-grid">
               <Kv label="消息 ID" value={`m${asString(d.msg_id) || trace.msg_id}`} mono />
-              {exactGroupId(trace) && <Kv label="群号" value={exactGroupId(trace) ?? ""} mono />}
+              {exactGroupId(trace) && <Kv label="群" value={formatGroupLabel(exactGroupId(trace) ?? "", groupNames)} mono />}
               {(asString(d.sender_alias) || trace.sender_alias) && (
                 <Kv label="发言人" value={asString(d.sender_alias) || trace.sender_alias} />
               )}
@@ -427,6 +592,11 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
 
         return (
           <>
+            <PreviewCards title="媒体候选" cards={asRecords(d.recalled_media).map((asset) => ({
+              title: `media:${displayValue(asset.id)} · ${asString(asset.asset_kind)}`,
+              text: [asString(asset.caption), asString(asset.usage_hint)].filter(Boolean).join("\n"),
+              meta: [`本群已发 ${displayValue(asset.share_count)} 次`],
+            }))} />
             <div className="stage-focus-banner">
               <div className="stage-focus-title">
                 <strong>
@@ -652,6 +822,7 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
                 mono
               />
               <Kv label="控制面风格" value={asString(d.prompt_style) || "companion"} mono />
+              {asString(d.action_protocol) && <Kv label="动作协议" value={asString(d.action_protocol)} mono />}
               <Kv label="瞬态指令提醒" value={asBool(d.has_reminder) ? "已注入 <system-reminder>" : "未设置"} />
               {typeof d.forced_reply === "boolean" ? (
                 <Kv label="回复要求" value={d.forced_reply ? "命中必回触发" : "由门控放行"} />
@@ -790,6 +961,7 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
               name: asString(item.name),
               text: asString(item.text),
               status: asString(item.status),
+              initiator: asString(item.initiator),
             }))
           : parseLegacyAsyncTools(rawPreview);
         const submittedJobs = asRecords(d.submitted_jobs);
@@ -798,6 +970,11 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
             <div className="stage-focus-banner">
               <div className="stage-focus-title">
                 <strong>解析结果：{actionLabel}</strong>
+                {asString(d.action_protocol) && <span className="badge mono">{asString(d.action_protocol)}</span>}
+                {asString(d.media_asset_id) && <span className="badge">媒体 {asString(d.media_asset_id)}</span>}
+                {asRecords(d.reactions).map((reaction, index) => (
+                  <span key={index} className="badge">贴表情 {asString(reaction.emoji_name)} → {asString(reaction.target_msg_id)}</span>
+                ))}
                 {asBool(d.vetoed) && <span className="badge filtered">主模型沉默</span>}
                 {asBool(d.repeated) && <span className="badge filtered">防复读拦截</span>}
                 {parsedAsyncTools.map((tool, idx) => (
@@ -835,6 +1012,9 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
                           <div className="chips-row">
                             <span className="badge info-blue mono">tool:{tool.name}</span>
                             <span>{TOOL_LABELS[tool.name] ?? tool.name}</span>
+                            {tool.name === "draw" && tool.initiator && (
+                              <span className="badge">{tool.initiator === "bot_autonomous" ? "主动创作" : "群友点图"}</span>
+                            )}
                             {tool.status && TOOL_STATUS_LABELS[tool.status] && (
                               <span className={`badge ${tool.status === "admitted" ? "ok" : "filtered"}`}>
                                 {TOOL_STATUS_LABELS[tool.status]}
@@ -1392,16 +1572,9 @@ export function StageDetailPanel({ step, api, trace, hasIndividualSends, onOpenT
           );
         }
 
-        const fields = memoryMetrics[step.stage];
-        if (!fields) return <pre className="code-block">{prettyJson(d)}</pre>;
-        const visible = fields.filter(([key]) => ["string", "number", "boolean"].includes(typeof d[key]));
-        return visible.length > 0 ? <div className="kv-grid">
-          {visible.map(([key, label]) => {
-            const val = d[key];
-            const value = typeof val === "boolean" ? (val ? "是" : "否") : metricLabels[String(val)] ?? String(val);
-            return <Kv key={key} label={label} value={value} mono={typeof val === "number"} />;
-          })}
-        </div> : null;
+        return memoryMetrics[step.stage]
+          ? <BackgroundDetails step={step} groupNames={groupNames} />
+          : <pre className="code-block">{prettyJson(d)}</pre>;
       }
     }
   };

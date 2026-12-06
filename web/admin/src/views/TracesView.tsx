@@ -11,7 +11,7 @@ import type { PipelineStep, PipelineTrace } from "../types";
 import { useLiveStatus } from "../useLiveStatus";
 import {
   EVENT_LABELS, OUTCOME_LABELS, TOOL_LABELS,
-  exactGroupId, formatMs, formatTime, groupIdsForBot, stepKey,
+  exactGroupId, formatGroupLabel, formatMs, formatTime, groupIdsForBot, groupNamesForStatus, stepKey,
 } from "../utils";
 
 interface TracesViewProps {
@@ -56,6 +56,14 @@ function pickDefaultStepKey(trace: PipelineTrace): string {
   if (errorIdx >= 0) return stepKey(trace.steps[errorIdx], errorIdx);
   const filteredIdx = trace.steps.findIndex((s) => s.status === "filtered");
   if (filteredIdx >= 0) return stepKey(trace.steps[filteredIdx], filteredIdx);
+  const primaryStage = SPECIAL_EVENT_STAGES[trace.event_type ?? ""];
+  if (primaryStage) {
+    const modelStep = trace.steps.findIndex((step) => step.status !== "skipped" && step.stage === primaryStage);
+    if (modelStep >= 0) return stepKey(trace.steps[modelStep], modelStep);
+    const llmStages = new Set(trace.operations?.filter((op) => op.kind === "llm").map((op) => op.stage));
+    const llmStep = trace.steps.findIndex((step) => step.status !== "skipped" && llmStages.has(step.stage));
+    if (llmStep >= 0) return stepKey(trace.steps[llmStep], llmStep);
+  }
   for (let i = trace.steps.length - 1; i >= 0; i--) {
     if (trace.steps[i].status !== "skipped" && trace.steps[i].stage !== "archive") {
       return stepKey(trace.steps[i], i);
@@ -64,12 +72,25 @@ function pickDefaultStepKey(trace: PipelineTrace): string {
   return trace.steps[0] ? stepKey(trace.steps[0], 0) : "L0_ingest::0";
 }
 
+const SPECIAL_EVENT_STAGES: Record<string, string> = {
+  epoch: "epoch_compact",
+  l4a: "memory_model",
+  l4b: "memory_model",
+  l4c: "memory_model",
+  l4d: "dreaming_plan",
+};
+
 function inferToolName(trace: PipelineTrace): string {
   for (const step of trace.steps) {
     const tool = step.detail?.tool;
     if (typeof tool === "string" && tool) return tool;
   }
   return "";
+}
+
+function traceGroupLabel(trace: PipelineTrace, groupNames?: Record<string, string>): string {
+  const group = exactGroupId(trace);
+  return group ? formatGroupLabel(group, groupNames, "群") : `Bot ${trace.bot_id}`;
 }
 
 function traceTitle(trace: PipelineTrace): string {
@@ -217,6 +238,9 @@ export function TracesView({
   const [paused, setPaused] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
   const status = useLiveStatus(api, authNonce, reloadTick, onError);
+  const namesByBot = useMemo(() => new Map(
+    status?.bots.map((bot) => [bot.bot_id, groupNamesForStatus({ bots: [bot] })]),
+  ), [status]);
 
   const [items, setItems] = useState<PipelineTrace[]>([]);
   const [pinnedId, setPinnedId] = useState(initialTraceId);
@@ -400,6 +424,8 @@ export function TracesView({
     !activeOperations.some((operation) => operation.kind === "llm");
   const special = detail?.event_type !== undefined && detail.event_type !== "message";
   const group = detail ? exactGroupId(detail) : null;
+  const groupNames = groupNamesForStatus(status, botFilter);
+  const detailGroupNames = detail ? namesByBot.get(detail.bot_id) : undefined;
   const groupStatus = group && status?.bots.find((bot) => bot.bot_id === detail?.bot_id)
     ?.groups.find((item) => exactGroupId(item) === group);
 
@@ -454,7 +480,7 @@ export function TracesView({
             clearSelection();
           }}>
             <option value="">全部群</option>
-            {groupOptions.map((id) => <option key={id} value={id}>{id}</option>)}
+            {groupOptions.map((id) => <option key={id} value={id}>{formatGroupLabel(id, groupNames)}</option>)}
           </select>
         </label>
         <label className="field">
@@ -529,7 +555,7 @@ export function TracesView({
                 </div>
                 <div className="trace-item-meta">
                   <span className="mono">
-                    {formatTime(item.started_at)} · {exactGroupId(item) ? `群 ${exactGroupId(item)}` : `Bot ${item.bot_id}`} ·{" "}
+                    {formatTime(item.started_at)} · {traceGroupLabel(item, namesByBot.get(item.bot_id))} ·{" "}
                     {formatMs(item.total_latency_ms)}
                   </span>
                   <span className="mini-dots" title="各阶段执行状态">
@@ -559,7 +585,7 @@ export function TracesView({
                 </div>
                 <div className="trace-overview-meta tabular">
                   <span>Bot {detail.bot_id}</span>
-                  {group && <span>群 {group}</span>}
+                  {group && <span>{formatGroupLabel(group, detailGroupNames, "群")}</span>}
                   {detail.sender_alias && <span>{detail.sender_alias}</span>}
                   {special && detail.msg_id && <span>来源消息 m{detail.msg_id}</span>}
                   <time dateTime={detail.started_at}>{formatTime(detail.started_at)}</time>
@@ -621,6 +647,7 @@ export function TracesView({
                 step={activeStep}
                 api={api}
                 trace={detail}
+                groupNames={detailGroupNames}
                 onOpenTrace={openRelatedTrace}
                 hasIndividualSends={activeOperations.some((op) => op.kind === "onebot" && op.name === "send_group_msg" && op.group_message !== undefined)}
               >
@@ -628,6 +655,7 @@ export function TracesView({
                   <OperationDetails
                     operations={activeOperations}
                     step={activeStep}
+                    groupNames={detailGroupNames}
                     mainContext={isMainOrCallbackLlm ? detail.request_context : undefined}
                   />
                 )}

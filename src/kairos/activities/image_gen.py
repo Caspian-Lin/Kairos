@@ -12,6 +12,7 @@ import httpx
 
 from kairos.activities.base import clean_text, read_response, report_activity_error
 from kairos.config import BotProfile, ImageGenConfig
+from kairos.media import MediaIntakeService
 from kairos.models import InspirationItem
 from kairos.protocols import ImageGenPlugin, WorkspaceSandboxProtocol
 
@@ -74,9 +75,14 @@ class OpenAICompatibleImageGen:
 
 class AsyncImageGenActivity:
     def __init__(
-        self, generator: ImageGenPlugin, *, clock: Callable[[], float] = monotonic
+        self,
+        generator: ImageGenPlugin,
+        *,
+        clock: Callable[[], float] = monotonic,
+        media_service: MediaIntakeService | None = None,
     ) -> None:
         self._generator = generator
+        self._media_service = media_service
         self._clock = clock
         self._last_attempt: dict[str, float] = {}
         self._active: set[str] = set()
@@ -115,13 +121,21 @@ class AsyncImageGenActivity:
                 raise ValueError("Generated image exceeds the workspace file limit")
             extension = _image_extension(data)
             external_id = uuid4().hex
-            entry = await asyncio.to_thread(
-                workspace.write_file,
-                f"artworks/{external_id}{extension}",
-                data,
-                caption=caption,
-                tags=tags,
-            )
+            asset_id = None
+            if self._media_service is not None:
+                asset = await self._media_service.ingest_artwork(
+                    bot_id, data, extension, caption=caption, tags=tags, origin_source="image_gen"
+                )
+                asset_id, rel_path, created_at = asset.id, asset.rel_path, asset.created_at
+            else:
+                entry = await asyncio.to_thread(
+                    workspace.write_file,
+                    f"artworks/{external_id}{extension}",
+                    data,
+                    caption=caption,
+                    tags=tags,
+                )
+                rel_path, created_at = entry.rel_path, entry.created_at
         except (OSError, TypeError, ValueError, httpx.HTTPError) as exc:
             report_activity_error("image_gen", bot_id, exc)
             return []
@@ -134,10 +148,11 @@ class AsyncImageGenActivity:
                 external_id=external_id,
                 summary=caption,
                 inner_thought="刚把这个念头画成了小图。",
-                media_relpath=entry.rel_path,
+                media_relpath=rel_path,
+                media_asset_id=asset_id,
                 score=inspiration.score if inspiration is not None else 9.0,
                 topics=tags,
-                created_at=entry.created_at,
-                expires_at=entry.created_at + timedelta(hours=profile.activity.default_ttl_hours),
+                created_at=created_at,
+                expires_at=created_at + timedelta(hours=profile.activity.default_ttl_hours),
             )
         ]

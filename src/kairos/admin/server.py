@@ -253,6 +253,10 @@ class AdminServer:
         bots = []
         for runtime in self.manager.runtimes.values():
             profile = runtime.profile
+            group_names = runtime.group_names()
+            if profile.self_id in online and not group_names:
+                runtime.refresh_group_names()
+            safe_group_names = redact_payload(group_names, secrets=self._secrets())
             workspace_usage = None
             if include_workspace and runtime.workspace is not None:
                 try:
@@ -274,10 +278,20 @@ class AdminServer:
                         "fallback_count": 0,
                         **runtime.gate_stats(),
                     },
+                    "group_names": safe_group_names,
                     "groups": [
                         {
-                            **{key: value for key, value in group.items() if key != "energy"},
+                            **{
+                                key: value
+                                for key, value in group.items()
+                                if key not in {"energy", "group_name"}
+                            },
                             "group_id_text": str(group["group_id"]),
+                            **(
+                                {"group_name": name}
+                                if (name := safe_group_names.get(str(group["group_id"])))
+                                else {}
+                            ),
                         }
                         for group in runtime.group_status()
                     ],
@@ -352,9 +366,11 @@ class AdminServer:
 
     async def _workspace_image(self, request: web.Request) -> web.Response:
         rel_path = request.match_info["relpath"]
-        if rel_path.partition("/")[0] not in {"artworks", "stickers"} or not is_workspace_image(
-            rel_path
-        ):
+        if rel_path.partition("/")[0] not in {
+            "artworks",
+            "stickers",
+            "media",
+        } or not is_workspace_image(rel_path):
             raise web.HTTPNotFound()
         workspace = self._workspace(request.match_info["bot_id"])
         try:
@@ -545,7 +561,19 @@ class AdminServer:
         groups = await self._history_store().list_history_groups(
             bot_id, runtime.profile.allowed_groups
         )
-        return web.json_response({"group_ids": [str(group) for group in groups]})
+        for group_id in groups:
+            runtime.ensure_group_name(group_id)
+        names = redact_payload(runtime.group_names(), secrets=self._secrets())
+        group_ids = [str(group_id) for group_id in groups]
+        return web.json_response(
+            {
+                "group_ids": group_ids,
+                "groups": [
+                    {"group_id": group_id, "group_name": names.get(group_id)}
+                    for group_id in group_ids
+                ],
+            }
+        )
 
     async def _group_history(self, request: web.Request) -> web.Response:
         bot_id = request.match_info["bot_id"]

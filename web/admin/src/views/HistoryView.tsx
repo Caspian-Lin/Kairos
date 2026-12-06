@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import type { ApiClient } from "../api";
 import type { BotStatus, HistoryPage } from "../types";
+import { formatGroupLabel, groupNamesForStatus } from "../utils";
 
 interface HistoryViewProps {
   api: ApiClient;
@@ -16,7 +17,9 @@ const dateTime = new Intl.DateTimeFormat("zh-CN", {
 
 export function HistoryView({ api, authNonce, selectedBot, onSelectBot }: HistoryViewProps) {
   const [bots, setBots] = useState<BotStatus[]>([]);
-  const [groups, setGroups] = useState<{ botId: string; ids: string[] } | null>(null);
+  const [groups, setGroups] = useState<{
+    botId: string; ids: string[]; names: Record<string, string>;
+  } | null>(null);
   const [selectedGroup, setSelectedGroup] = useState("");
   const [page, setPage] = useState<HistoryPage | null>(null);
   const [loading, setLoading] = useState(false);
@@ -26,6 +29,10 @@ export function HistoryView({ api, authNonce, selectedBot, onSelectBot }: Histor
   const botId = bots.some((bot) => bot.bot_id === selectedBot) ? selectedBot : bots[0]?.bot_id ?? "";
   const groupIds = groups?.botId === botId ? groups.ids : [];
   const groupId = groupIds.includes(selectedGroup) ? selectedGroup : groupIds[0] ?? "";
+  const groupNames = {
+    ...groupNamesForStatus({ bots }, botId),
+    ...(groups?.botId === botId ? groups.names : {}),
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -43,7 +50,13 @@ export function HistoryView({ api, authNonce, selectedBot, onSelectBot }: Histor
     setGroups(null);
     setError("");
     void api.getHistoryGroups(botId, controller.signal).then((result) => {
-      if (!controller.signal.aborted) setGroups({ botId, ids: result.group_ids });
+      if (!controller.signal.aborted) {
+        const names: Record<string, string> = {};
+        for (const group of result.groups ?? []) {
+          if (group.group_name) names[group.group_id] = group.group_name;
+        }
+        setGroups({ botId, ids: result.group_ids, names });
+      }
     }).catch((err: Error) => {
       if (!controller.signal.aborted) setError(err.message);
     });
@@ -114,14 +127,14 @@ export function HistoryView({ api, authNonce, selectedBot, onSelectBot }: Histor
           <span>群号</span>
           <select value={groupId} disabled={!groupIds.length} onChange={(event) => setSelectedGroup(event.target.value)}>
             {!groupIds.length && <option value="">无可用群聊</option>}
-            {groupIds.map((id) => <option key={id} value={id}>{id}</option>)}
+            {groupIds.map((id) => <option key={id} value={id}>{formatGroupLabel(id, groupNames)}</option>)}
           </select>
         </label>
       </div>
       {error && <div className="note error" role="alert">{error}</div>}
       <div className="panel history-panel" aria-label="PostgreSQL 群消息">
         <div className="panel-header">
-          <div className="panel-title">PostgreSQL 消息</div>
+          <div className="panel-title">PostgreSQL 消息{groupId && ` · ${formatGroupLabel(groupId, groupNames, "群")}`}</div>
           <span>最近写入的记录在前</span>
         </div>
         {page?.messages.map((message) => (

@@ -36,6 +36,7 @@ def _gif() -> bytes:
         ("openai", "openai_chat_completions", "gpt-4o-mini"),
         ("openai", "openai_responses", "gpt-5-mini"),
         ("opencode_go", "openai_chat_completions", "kimi-k2.6"),
+        ("opencode_go", "openai_chat_completions", "deepseek-v4.1-flash"),
     ],
 )
 async def test_qq_image_reaches_vision_model_as_resized_first_frame(

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
-from kairos.models import AsyncToolName, MessageImage, PipelineStep
+from kairos.models import AsyncToolName, MessageImage, PipelineStep, ToolInitiator
 
 if TYPE_CHECKING:
     from kairos.subagent.workspace import JobWorkspace
@@ -23,6 +23,7 @@ class ToolJobRecord(BaseModel):
     bot_id: str
     group_id: int
     tool_name: AsyncToolName
+    initiator: ToolInitiator = "user_request"
     status: ToolJobStatus = "queued"
     request_text: str
     requester_qq: int

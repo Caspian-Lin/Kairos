@@ -538,7 +538,11 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
 
         trees = await asyncio.gather(
             load_tree(store, "group", group_id),
-            *(load_tree(store, "user", qq) for qq in users),
+            *(
+                load_tree(store, "user", qq)
+                for qq in users
+                if config.isolation_mode == "scoped_shared"
+            ),
         )
         results: list[tuple[float, MemoryRecallHit]] = []
         parent_topics: dict[int, set[int]] = defaultdict(set)
@@ -698,6 +702,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
         store = self._adaptive_store
         config = self._memory_config
         assert store is not None
+        strict_group = config is None or config.isolation_mode == "strict_group"
         users = list(dict.fromkeys(active_user_qqs))[: self._max_impressions]
         scoped_messages, trigger_message = _scoped_recall_messages(
             bot_id, group_id, recent_messages, trigger_message
@@ -725,7 +730,7 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
             ),
             _load(
                 "global_profiles",
-                store.load_global_profiles(bot_id, users) if users else None,
+                store.load_global_profiles(bot_id, users) if users and not strict_group else None,
                 bot_id,
                 group_id,
             ),
@@ -745,19 +750,33 @@ class PgMemoryProvider(AdaptiveMemoryProvider):
                 bot_id,
                 group_id,
             ),
-            _load("user_roots", load_roots() if speakers else None, bot_id, group_id),
+            _load(
+                "user_roots",
+                load_roots() if speakers and not strict_group else None,
+                bot_id,
+                group_id,
+            ),
         )
         scratchpad = await _load(
             "scratchpad",
-            store.append_scratchpad(bot_id, group_id, recall_items(bot_id, group_id, hits), config)
+            store.append_scratchpad(
+                bot_id,
+                group_id,
+                recall_items(bot_id, group_id, hits),
+                config,
+                strict_group=strict_group,
+            )
             if hits and config is not None
-            else store.load_scratchpad(bot_id, group_id),
+            else store.load_scratchpad(bot_id, group_id, strict_group=strict_group),
             bot_id,
             group_id,
         )
         if hits and not scratchpad:
             scratchpad = await _load(
-                "scratchpad", store.load_scratchpad(bot_id, group_id), bot_id, group_id
+                "scratchpad",
+                store.load_scratchpad(bot_id, group_id, strict_group=strict_group),
+                bot_id,
+                group_id,
             )
         local_by_qq = {
             item.user_qq: item

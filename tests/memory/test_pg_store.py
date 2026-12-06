@@ -35,9 +35,11 @@ from kairos.models import (
     ContextSummary,
     DreamingAuditRecord,
     EmojiCatalogEntry,
+    GroupEmojiStats,
     InspirationItem,
     InspirationStatus,
     LLMResult,
+    MediaAsset,
     MemoryAttributionRecord,
     MemoryAttributionVerdict,
     MemoryNote,
@@ -67,6 +69,10 @@ async def m4_store() -> AsyncIterator[tuple[PgStore, str]]:
         yield store, bot_id
     finally:
         for table in (
+            "inspiration_group_deliveries",
+            "inspiration_queue",
+            "media_group_usage",
+            "media_assets",
             "memory_dreaming_logs",
             "memory_extraction_watermarks",
             "memory_attribution_log",
@@ -74,6 +80,7 @@ async def m4_store() -> AsyncIterator[tuple[PgStore, str]]:
             "memory_tree_edges",
             "memory_tree_nodes",
             "reaction_emoji_catalog",
+            "group_emoji_stats",
             "user_global_profiles",
             "user_impressions",
             "group_messages",
@@ -364,7 +371,9 @@ async def test_m4_tree_identity_isolation_and_scratchpad_lru(m4_store: tuple[PgS
         await store.save_memory_edge(
             MemoryTreeEdge(bot_id=bot_id, parent_id=root_a, child_id=local.id)
         )
-    settings = runtime_config(MemoryConfig, m1_max_items=2, m1_max_notes=2)
+    settings = runtime_config(
+        MemoryConfig, m1_max_items=2, m1_max_notes=2, isolation_mode="scoped_shared"
+    )
     scoped = _message(bot_id=bot_id, group_id=201, created_at=now).model_copy(
         update={"sender_alias": "U2:本群昵称", "content": "显卡"}
     )
@@ -813,6 +822,7 @@ async def test_dreaming_distills_user_root_without_group_private_context(
     store, bot_id = m4_store
     now = datetime.now(UTC)
     profile = _dreaming_profile(bot_id)
+    profile.memory.isolation_mode = "scoped_shared"
     context = _message(bot_id=bot_id, created_at=now).model_copy(
         update={"content": "我喜欢桌游", "sender_alias": "U1:甲群昵称"}
     )
@@ -1189,6 +1199,25 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     assert "CREATE TABLE tool_jobs" in upgrade_sql
     assert "ON tool_jobs (bot_id, group_id, created_at DESC)" in upgrade_sql
     assert "ON tool_jobs (bot_id, status)" in upgrade_sql
+    assert "ADD COLUMN initiator TEXT DEFAULT 'user_request' NOT NULL" in upgrade_sql
+    assert "CHECK (initiator IN ('user_request', 'bot_autonomous'))" in upgrade_sql
+    assert "CREATE TABLE group_emoji_stats" in upgrade_sql
+    assert "PRIMARY KEY (bot_id, group_id, emoji_id, emoji_type)" in upgrade_sql
+    assert "CREATE TABLE media_assets" in upgrade_sql and "id BIGSERIAL NOT NULL" in upgrade_sql
+    assert "CREATE UNIQUE INDEX uq_media_assets_bot_sha_group" in upgrade_sql
+    assert "ON media_assets (bot_id, sha256, COALESCE(origin_group_id, 0))" in upgrade_sql
+    assert (
+        "ON media_assets (bot_id, visibility, origin_group_id, asset_kind, created_at DESC)"
+        in upgrade_sql
+    )
+    assert "CREATE TABLE media_group_usage" in upgrade_sql
+    assert "PRIMARY KEY (bot_id, group_id, asset_id)" in upgrade_sql
+    assert (
+        "FOREIGN KEY(media_asset_id) REFERENCES media_assets (id) ON DELETE SET NULL" in upgrade_sql
+    )
+    assert "CREATE TABLE inspiration_group_deliveries" in upgrade_sql
+    assert "PRIMARY KEY (bot_id, group_id, inspiration_id)" in upgrade_sql
+    assert "CHECK (status IN ('shared', 'mentioned'))" in upgrade_sql
     assert "CREATE TABLE group_messages" in upgrade_sql
     assert "CREATE TABLE decision_audit_logs" in upgrade_sql
     assert "uq_group_messages_bot_group_msgid UNIQUE (bot_id, group_id, msg_id)" in upgrade_sql
@@ -1206,6 +1235,15 @@ def test_offline_migration_creates_and_drops_core_tables_and_indexes() -> None:
     output.truncate()
     downgrade(config, "head:base", sql=True)
     downgrade_sql = output.getvalue()
+    for table in (
+        "media_assets",
+        "media_group_usage",
+        "inspiration_group_deliveries",
+        "group_emoji_stats",
+    ):
+        assert f"DROP TABLE {table}" in downgrade_sql
+    assert "ALTER TABLE inspiration_queue DROP COLUMN media_asset_id" in downgrade_sql
+    assert "ALTER TABLE tool_jobs DROP COLUMN initiator" in downgrade_sql
     assert "DROP TABLE tool_jobs" in downgrade_sql
     assert "DROP INDEX idx_audit_logs_bot_group_ts" in downgrade_sql
     assert "DROP TABLE decision_audit_logs" in downgrade_sql
@@ -1400,7 +1438,48 @@ async def test_real_postgres_m2_upgrade_and_downgrade() -> None:
                 "VALUES ('m1', 200, '100', 300, 'U1', 'message', now())"
             )
         )
+        upgrade(config, "0006_async_tool_jobs")
+        connection.execute(
+            sa.text(
+                "INSERT INTO tool_jobs (id, bot_id, group_id, tool_name, status, request_text, "
+                "requester_qq, requester_alias, origin_msg_id, origin_context_generation, origin_seq, "
+                "created_at, expires_at) VALUES ('legacy', 'm1', 200, 'draw', 'queued', 'cat', 1, 'U1', "
+                "'100', 0, 0, now(), now())"
+            )
+        )
         upgrade(config, "head")
+        assert connection.scalar(sa.text("SELECT initiator FROM tool_jobs")) == "user_request"
+        with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
+            connection.execute(sa.text("UPDATE tool_jobs SET initiator = 'invalid'"))
+        asset_sql = sa.text(
+            "INSERT INTO media_assets (bot_id, sha256, rel_path, size_bytes, asset_kind, "
+            "origin_source, origin_group_id) VALUES ('m1', 'same-hash', 'media/cat.png', 100, "
+            "'artwork', 'operator', :group_id) RETURNING id"
+        )
+        first_id = connection.scalar(asset_sql, {"group_id": None})
+        second_id = connection.scalar(asset_sql, {"group_id": 200})
+        assert first_id and second_id and first_id != second_id
+        with pytest.raises(sa.exc.IntegrityError), connection.begin_nested():
+            connection.execute(asset_sql, {"group_id": None})
+        connection.execute(
+            sa.text(
+                "INSERT INTO inspiration_queue (bot_id, source, external_id, summary, inner_thought, "
+                "score, expires_at, media_asset_id) VALUES ('m1', 'rss', 'cat', 'cat', '', 1, now(), :asset_id)"
+            ),
+            {"asset_id": second_id},
+        )
+        connection.execute(
+            sa.text("DELETE FROM media_assets WHERE id = :asset_id"), {"asset_id": second_id}
+        )
+        assert connection.scalar(sa.text("SELECT media_asset_id IS NULL FROM inspiration_queue"))
+        downgrade(config, "0006_async_tool_jobs")
+        inspector = sa.inspect(connection)
+        assert "initiator" not in {
+            row["name"] for row in inspector.get_columns("tool_jobs", schema=schema)
+        }
+        assert "media_assets" not in inspector.get_table_names(schema=schema)
+        upgrade(config, "head")
+        assert connection.scalar(sa.text("SELECT initiator FROM tool_jobs")) == "user_request"
         assert "action_type" in {
             column["name"]
             for column in sa.inspect(connection).get_columns("decision_audit_logs", schema=schema)
@@ -1758,6 +1837,41 @@ async def test_real_postgres_automatic_reset_uses_source_time_after_duplicate_re
 
 
 @pytest.mark.pg
+async def test_group_emoji_stats_updates_are_additive_and_bot_scoped(m4_store) -> None:
+    store, bot_id = m4_store
+    human = GroupEmojiStats(
+        group_id=200,
+        emoji_id="49",
+        emoji_type="1",
+        human_use_count=1,
+        last_used_at=_NOW,
+    )
+    await asyncio.gather(*(store.increment_group_emoji_stats(bot_id, human) for _ in range(5)))
+    await store.increment_group_emoji_stats(
+        bot_id,
+        human.model_copy(
+            update={
+                "human_use_count": 0,
+                "bot_use_count": 1,
+                "positive_feedback_count": 2,
+                "last_used_at": None,
+            }
+        ),
+    )
+    await store.increment_group_emoji_stats(bot_id, human.model_copy(update={"group_id": 201}))
+    stats = {row.group_id: row for row in await store.load_group_emoji_stats(bot_id)}
+    assert stats[200] == human.model_copy(
+        update={
+            "human_use_count": 5,
+            "bot_use_count": 1,
+            "positive_feedback_count": 2,
+        }
+    )
+    assert stats[201].human_use_count == 1
+    assert await store.load_group_emoji_stats(f"{bot_id}_other") == []
+
+
+@pytest.mark.pg
 async def test_tool_jobs_lifecycle_and_interrupted_recovery(m4_store) -> None:
     from kairos.subagent.types import ToolJobRecord
 
@@ -1777,7 +1891,14 @@ async def test_tool_jobs_lifecycle_and_interrupted_recovery(m4_store) -> None:
         created_at=now,
         expires_at=now + timedelta(minutes=3),
     )
-    second = first.model_copy(update={"id": uuid4().hex, "created_at": now + timedelta(seconds=1)})
+    second = first.model_copy(
+        update={
+            "id": uuid4().hex,
+            "created_at": now + timedelta(seconds=1),
+            "tool_name": "draw",
+            "initiator": "bot_autonomous",
+        }
+    )
     expired = first.model_copy(update={"id": uuid4().hex, "expires_at": now - timedelta(seconds=1)})
     try:
         for job in (first, second, expired):
@@ -1798,10 +1919,12 @@ async def test_tool_jobs_lifecycle_and_interrupted_recovery(m4_store) -> None:
         assert await store.cancel_stale_tool_jobs(bot_id) == 2
         recent = await store.list_recent_tool_jobs(bot_id, 200)
         assert recent[0].id == second.id and recent[0].status == "cancelled"
+        assert recent[0].initiator == "bot_autonomous"
         records = {job.id: job for job in recent}
         assert records[expired.id].status == "expired"
         assert records[first.id].delivered_msg_id == "receipt"
         assert records[first.id].result_payload == first.result_payload
+        assert records[first.id].initiator == "user_request"
         assert not await store.list_recent_tool_jobs(bot_id, 201)
     finally:
         await store._connected_pool().execute("DELETE FROM tool_jobs WHERE bot_id = $1", bot_id)
@@ -1973,3 +2096,267 @@ async def test_full_vector_recall_finds_old_nodes_and_refreshes_after_updates(
     assert await provider.recall_memory_tree(bot_id, 200, [], [], query=query) == []
     hits = await provider.recall_memory_tree(bot_id, 200, [], [], query=query, deep_recall=True)
     assert [(hit.node.id, hit.path_cost) for hit in hits] == [(archived.id, 15)]
+
+
+@pytest.mark.pg
+async def test_media_registry_keeps_group_identity_visibility_usage_and_expiry(m4_store) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    draft = MediaAsset(
+        bot_id=bot_id,
+        sha256="a" * 64,
+        rel_path="media/aa/shared.png",
+        size_bytes=123,
+        width=48,
+        height=48,
+        mime_type="image/png",
+        asset_kind="sticker",
+        origin_source="group_collect",
+        origin_group_id=200,
+        origin_user_qq=42,
+        tags=["挥手"],
+        embedding_json=[1.0, 0.0],
+        caption="挥手",
+    )
+    first = await store.upsert_media_asset(draft)
+    updated = await store.upsert_media_asset(draft.model_copy(update={"usage_hint": "见面问好"}))
+    assert first.id == updated.id and updated.usage_hint == "见面问好"
+    assert updated.embedding_json == [1.0, 0.0]
+    second = await store.upsert_media_asset(draft.model_copy(update={"origin_group_id": 201}))
+    assert second.id != first.id
+    public = await store.upsert_media_asset(
+        draft.model_copy(
+            update={
+                "origin_group_id": None,
+                "visibility": "bot_public",
+                "sha256": "b" * 64,
+                "rel_path": "artworks/cloud.png",
+                "origin_source": "image_gen",
+                "asset_kind": "artwork",
+            }
+        )
+    )
+    expired, quarantined = [
+        await store.upsert_media_asset(
+            draft.model_copy(
+                update={
+                    "sha256": ch * 64,
+                    "expires_at": expiry,
+                    "visibility": visibility,
+                    "rel_path": path,
+                }
+            )
+        )
+        for ch, expiry, visibility, path in (
+            ("c", now - timedelta(seconds=1), "bot_public", "media/cc/expired.png"),
+            ("d", None, "quarantined", "media/dd/quarantined.png"),
+        )
+    ]
+    await store.upsert_media_asset(
+        draft.model_copy(
+            update={
+                "sha256": "e" * 64,
+                "expires_at": now - timedelta(seconds=1),
+            }
+        )
+    )
+    assert await store.get_media_asset(bot_id, first.id, group_id=201) is None
+    assert await store.get_media_asset_by_path(bot_id, first.rel_path, group_id=202) is None
+    assert await store.get_media_asset_by_path(bot_id, first.rel_path, group_id=201) == second
+    assert await store.get_media_asset(bot_id, expired.id, group_id=200) is None
+    assert await store.get_media_asset(bot_id, quarantined.id, group_id=200) is None
+    assert await store.get_media_asset("other", public.id, group_id=200) is None
+    assert await store.get_media_asset_by_sha(bot_id, draft.sha256, origin_group_id=200) == updated
+    await store.record_media_group_usage(bot_id, 201, first.id)
+    await asyncio.gather(
+        *(
+            store.record_media_group_usage(
+                bot_id, 200, public.id, at=now - timedelta(seconds=offset)
+            )
+            for offset in range(4)
+        )
+    )
+    usage_a = {
+        asset.id: (count, last)
+        for asset, count, last in await store.list_visible_media_assets(bot_id, 200)
+    }
+    usage_b = {
+        asset.id: (count, last)
+        for asset, count, last in await store.list_visible_media_assets(bot_id, 201)
+    }
+    assert usage_a == {first.id: (0, None), public.id: (4, now)}
+    assert usage_b == {second.id: (0, None), public.id: (0, None)}
+    assert await store.list_visible_media_assets(bot_id, 201, asset_kinds=["artwork"]) == [
+        (public, 0, None)
+    ]
+    assert await store.prune_expired_media_assets(bot_id) == [expired.rel_path]
+    assert (await store.get_media_asset(bot_id, expired.id)).visibility == "quarantined"
+
+
+@pytest.mark.pg
+async def test_inspirations_are_delivered_independently_and_respect_linked_media(m4_store) -> None:
+    store, bot_id = m4_store
+    now = datetime.now(UTC)
+    private = await store.upsert_media_asset(
+        MediaAsset(
+            bot_id=bot_id,
+            sha256="a" * 64,
+            rel_path="artworks/moss-1234abcd.png",
+            size_bytes=100,
+            asset_kind="artwork",
+            origin_source="draw_subagent",
+            origin_group_id=200,
+        )
+    )
+    public = InspirationItem(
+        bot_id=bot_id,
+        external_id="public",
+        source="rss",
+        summary="一条公共见闻",
+        topics=["摄影"],
+        score=9,
+        created_at=now,
+        expires_at=now + timedelta(hours=1),
+    )
+    scoped = public.model_copy(
+        update={
+            "external_id": "group-art",
+            "summary": "本群画作",
+            "media_asset_id": private.id,
+            "media_relpath": private.rel_path,
+            "score": 8,
+        }
+    )
+    legacy = scoped.model_copy(update={"external_id": "legacy-art", "media_asset_id": None})
+    unknown = legacy.model_copy(
+        update={
+            "external_id": "unregistered",
+            "media_relpath": "artworks/moss-8765abcd.png",
+        }
+    )
+    await store.save_inspirations([public, scoped, legacy, unknown])
+    picked = await store.pick_shareable_inspiration(bot_id, group_id=200)
+    assert picked is not None and picked.external_id == public.external_id
+    assert await store.mark_inspiration_status(
+        bot_id, picked.id, InspirationStatus.SHARED, group_id=200
+    )
+    assert not await store.mark_inspiration_status(
+        bot_id, picked.id, InspirationStatus.MENTIONED, group_id=200
+    )
+    assert await store.pick_shareable_inspiration(bot_id, group_id=201) == picked
+    assert await store.mark_inspiration_status(
+        bot_id, picked.id, InspirationStatus.MENTIONED, group_id=201
+    )
+    assert not await store.recall_latent_inspirations(bot_id, ["摄影"], group_id=201)
+    visible_a = await store.recall_latent_inspirations(bot_id, ["摄影"], group_id=200)
+    assert {item.external_id for item in visible_a} == {"group-art", "legacy-art"}
+    linked = next(item for item in visible_a if item.external_id == scoped.external_id)
+    assert linked.media_asset_id == private.id
+    assert not await store.mark_inspiration_status(
+        bot_id, linked.id, InspirationStatus.MENTIONED, group_id=201
+    )
+    assert await store.pick_shareable_inspiration(bot_id) == picked
+    assert await store.mark_inspiration_status(bot_id, picked.id, InspirationStatus.SHARED)
+    assert await store.pick_shareable_inspiration(bot_id) is None
+
+
+@pytest.mark.pg
+async def test_strict_memory_blocks_old_personal_scratchpad_and_new_dreaming_promotions(
+    m4_store,
+) -> None:
+    store, bot_id = m4_store
+    profile = _dreaming_profile(bot_id)
+    now = datetime.now(UTC)
+    group_a = _message(bot_id=bot_id, group_id=200, created_at=now).model_copy(
+        update={"content": "摄影", "sender_alias": "U1:甲群昵称"}
+    )
+    group_b = group_a.model_copy(update={"group_id": 201, "sender_alias": "U2:乙群昵称"})
+    user = group_a.sender_qq
+    await store.record_user_alias(bot_id, 201, user, "乙群昵称", now)
+    await store.upsert_user_impression(
+        UserImpression(
+            bot_id=bot_id,
+            group_id=200,
+            user_qq=user,
+            nickname="甲群昵称",
+            impression_summary="甲群私密印象",
+            updated_at=now,
+        )
+    )
+    await store._connected_pool().execute(
+        "UPDATE user_global_profiles SET global_traits_summary = '共享摄影印象' WHERE bot_id = $1",
+        bot_id,
+    )
+    _, personal = await _leaf(store, bot_id, "共享摄影偏好", group_id=None, owner=user)
+    legacy_item = MemoryScratchpadItem(
+        bot_id=bot_id,
+        scope_group_id=201,
+        owner_user_qq=user,
+        source_node_id=personal.id,
+        origin="m2_recalled",
+        summary_text=personal.summary_text,
+    )
+    shared_config = profile.memory.model_copy(update={"isolation_mode": "scoped_shared"})
+    await store.append_scratchpad(bot_id, 201, [legacy_item], shared_config)
+    assert await store.load_scratchpad(bot_id, 201)
+    assert await store.load_scratchpad(bot_id, 201, strict_group=True) == []
+    old_attribution = MemoryAttributionRecord(
+        bot_id=bot_id,
+        group_id=201,
+        source_node_id=personal.id,
+        reply_msg_id="legacy",
+        reply_text="Legacy response",
+        created_at=now - timedelta(minutes=2),
+    )
+    await store.save_memory_attributions([old_attribution])
+    assert await store.load_ready_attributions(bot_id, now, [201])
+    assert not await store.load_ready_attributions(bot_id, now, [201], strict_group=True)
+    with pytest.raises(ValueError, match="outside"):
+        await store.append_scratchpad(bot_id, 201, [legacy_item], profile.memory, strict_group=True)
+
+    (item,) = await store.append_scratchpad(
+        bot_id,
+        200,
+        [
+            MemoryScratchpadItem(
+                bot_id=bot_id,
+                scope_group_id=200,
+                origin="l4a_fact",
+                entity_qqs=[user],
+                summary_text="我喜欢摄影器材",
+            )
+        ],
+        profile.memory,
+    )
+    llm = AsyncMock(spec=LLMClient)
+    llm.chat_completion.return_value = _dreaming_response(
+        {
+            "promotions": [
+                {
+                    "item_id": item.id,
+                    "scope_type": "user",
+                    "privacy": "low",
+                    "owner_user_qq": user,
+                    "preference": "摄影",
+                    "summary_text": "喜欢摄影器材",
+                }
+            ]
+        }
+    )
+    worker = AsyncMemoryWorker(llm=llm, adaptive_store=store)
+    try:
+        assert await worker.run_dreaming(profile, at=now) is not None
+    finally:
+        await worker.shutdown()
+    llm.chat_completion.assert_awaited_once()
+    assert "scope_type='user'" not in llm.chat_completion.await_args.args[1][0].content
+    strict = PgMemoryProvider(None, None, adaptive_store=store, memory_config=profile.memory)
+    own = await strict.recall(bot_id, 200, [user], [group_a])
+    assert any("摄影器材" in item.summary_text for item in own.scratchpad)
+    assert own.impressions and own.impressions[0].group_id == 200
+    foreign = await strict.recall(bot_id, 201, [user], [group_a, group_b])
+    assert foreign.scratchpad == [] and foreign.impressions == []
+    shared = PgMemoryProvider(None, None, adaptive_store=store, memory_config=shared_config)
+    warm = await shared.recall(bot_id, 201, [user], [group_b])
+    assert any(item.source_node_id == personal.id for item in warm.scratchpad)
+    assert [item.impression_summary for item in warm.impressions] == ["共享摄影印象"]

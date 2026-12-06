@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field
 from kairos.activities.base import clean_text, clean_topics, read_response, report_activity_error
 from kairos.config import BotProfile
 from kairos.llm.router import LLMError
+from kairos.llm.vision import supports_vision
+from kairos.media import MediaIntakeService
 from kairos.models import ChatMessage, InspirationItem
 from kairos.protocols import LLMClient, WorkspaceSandboxProtocol
 
@@ -33,6 +35,7 @@ class _FeedEntry:
     title: str
     description: str
     url: str | None
+    image_url: str | None = None
 
 
 class _Digest(BaseModel):
@@ -76,6 +79,21 @@ def _article_url(feed_url: str, link: str) -> str | None:
         return None
 
 
+def _feed_image(node: ElementTree.Element, feed_url: str) -> str | None:
+    for element in node.iter():
+        tag = element.tag.rsplit("}", 1)[-1]
+        media_type = element.get("type", "")
+        if (
+            media_type.startswith("image/")
+            or element.get("medium") == "image"
+            or tag == "thumbnail"
+        ):
+            raw = element.get("url") or element.get("href")
+            if raw and len(raw) <= 2048:
+                return urljoin(feed_url, raw)
+    return None
+
+
 def _entries(data: bytes, feed_url: str) -> list[_FeedEntry]:
     if b"\0" in data or b"<!DOCTYPE" in data.upper() or b"<!ENTITY" in data.upper():
         raise ValueError("RSS feed must omit custom XML entities")
@@ -113,14 +131,21 @@ def _entries(data: bytes, feed_url: str) -> list[_FeedEntry]:
             or title + description
         )
         digest = sha256(f"{feed_url}\0{external_id}".encode()).hexdigest()
-        entries.append(_FeedEntry(digest, title, description, url))
+        entries.append(_FeedEntry(digest, title, description, url, _feed_image(node, feed_url)))
     return entries
 
 
 class TwitterRssActivity:
-    def __init__(self, client: httpx.AsyncClient, llm: LLMClient) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        llm: LLMClient,
+        *,
+        media_service: MediaIntakeService | None = None,
+    ) -> None:
         self._client = client
         self._llm = llm
+        self._media_service = media_service
         self._feed_offset: dict[str, int] = {}
         self._digests: OrderedDict[tuple[str, str], tuple[_Digest, datetime]] = OrderedDict()
 
@@ -223,6 +248,34 @@ class TwitterRssActivity:
                     created_at=created_at,
                     expires_at=expires_at,
                 )
+                if self._media_service is not None and entry.image_url:
+                    try:
+                        data = await self._media_service.download_image(entry.image_url)
+                        source_url = _article_url(feed, entry.image_url)
+                        if source_url:
+                            model = profile.llm.get(model_key)
+                            asset = await self._media_service.ingest_web_image(
+                                profile.bot_id,
+                                data,
+                                "",
+                                origin_url=entry.url or source_url,
+                                summary=item.summary,
+                                tags=item.topics,
+                                ttl_hours=profile.workspace.media.web_find_ttl_hours,
+                                review_model_key=model_key
+                                if model and supports_vision(model)
+                                else None,
+                            )
+                            item.media_asset_id = asset.id
+                            item.media_relpath = asset.rel_path
+                    except (
+                        OSError,
+                        ValueError,
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        TimeoutError,
+                    ) as exc:
+                        report_activity_error("twitter_rss_image", profile.bot_id, exc)
                 try:
                     await self._archive(workspace, item)
                 except (OSError, ValueError) as exc:

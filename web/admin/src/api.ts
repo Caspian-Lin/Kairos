@@ -10,6 +10,7 @@ import type {
   MemoryUsersPage,
   ConfigYaml,
   ContextOperationResult,
+  HistoryGroups,
   HistoryPage,
   LogEntry,
   PipelineTrace,
@@ -96,7 +97,7 @@ export interface ApiClient {
   getConfigYaml: (signal?: AbortSignal) => Promise<ConfigYaml>;
   saveConfigYaml: (source: string, revision: string) => Promise<{ revision: string }>;
   getBotConfig: (botId: string, signal?: AbortSignal) => Promise<ActiveBotConfig>;
-  getHistoryGroups: (botId: string, signal?: AbortSignal) => Promise<{ group_ids: string[] }>;
+  getHistoryGroups: (botId: string, signal?: AbortSignal) => Promise<HistoryGroups>;
   getGroupHistory: (botId: string, groupId: string, before: string | null,
     signal?: AbortSignal) => Promise<HistoryPage>;
   previewContext: (
@@ -197,7 +198,9 @@ export function createApiClient(
     getStatus: (signal, live = false) =>
       getJson<StatusPayload>(live ? "/api/status?workspace=0" : "/api/status", { signal }, !live),
     getHistoryGroups: (botId, signal) =>
-      getJson<{ group_ids: string[] }>(`/api/bots/${encodeURIComponent(botId)}/history/groups`, { signal }),
+      getJson<HistoryGroups>(
+        `/api/bots/${encodeURIComponent(botId)}/history/groups`, { signal },
+      ),
     getGroupHistory: (botId, groupId, before, signal) => getJson<HistoryPage>(
       `/api/bots/${encodeURIComponent(botId)}/groups/${encodeURIComponent(groupId)}/history` +
       (before ? `?before=${encodeURIComponent(before)}` : ""), { signal }

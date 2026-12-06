@@ -13,6 +13,7 @@ from kairos.memory.pg_store import PgStore
 from kairos.models import (
     CompactionOutcome,
     ContextSummary,
+    DreamingAuditRecord,
     InspirationItem,
     LLMResult,
     MemoryAttributionRecord,
@@ -34,6 +35,7 @@ from kairos.protocols import (
     MemoryStore,
     SummaryStore,
 )
+from kairos.telemetry.trace_store import PipelineTraceStore
 
 _AT = datetime(2026, 11, 27, tzinfo=UTC)
 
@@ -234,6 +236,207 @@ async def test_deep_recall_expands_from_topic_directory_and_appends_hits() -> No
         assert worker.get_warm_memory("bot", 10).scratchpad == [recalled]
     finally:
         await worker.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("event", "slot", "stage", "response", "input_key"),
+    [
+        (
+            "l4a",
+            "worker",
+            "memory_model",
+            {
+                "facts": [
+                    {
+                        "summary_text": "小明养猫",
+                        "source_msg_ids": ["1"],
+                        "cue_terms": ["猫"],
+                        "entity_qqs": [20],
+                    },
+                    {"summary_text": "无证据", "source_msg_ids": ["unknown"]},
+                ],
+            },
+            "evicted_messages",
+        ),
+        (
+            "l4b",
+            "attribution",
+            "memory_model",
+            {
+                "verdicts": [{"id": 1, "verdict": "used_positive", "reason": "回复提及猫"}],
+            },
+            "reactions",
+        ),
+        ("l4c", "association", "memory_model", {"queries": ["猫粮"], "done": True}, "topics"),
+        (
+            "l4d",
+            "dreaming",
+            "dreaming_plan",
+            {
+                "promotions": [{"item_id": 4, "topic": "宠物", "summary_text": "小明养猫"}],
+            },
+            "facts",
+        ),
+    ],
+)
+async def test_background_memory_trace_keeps_details_and_llm_io(
+    event,
+    slot,
+    stage,
+    response,
+    input_key,
+    trace_router,
+) -> None:
+    raw_output = json.dumps(response, ensure_ascii=False)
+    traces = PipelineTraceStore()
+    store = AsyncMock(spec=PgStore)
+    provider = AsyncMock(spec=AdaptiveMemoryProvider)
+    profile = _profile(worker_key="worker")
+    worker = AsyncMemoryWorker(
+        llm=trace_router(slot, raw_output),
+        adaptive_store=store,
+        adaptive_providers={"bot": provider},
+        trace_store=traces,
+    )
+    message = _message(1)
+    fact = MemoryScratchpadItem(
+        id=4,
+        bot_id="bot",
+        scope_group_id=10,
+        origin="l4a_fact",
+        summary_text="小明养猫",
+        source_msg_ids=["1"],
+        entity_qqs=[20],
+    )
+    topic = MemoryTreeNode(
+        id=2,
+        bot_id="bot",
+        scope_type="group",
+        scope_group_id=10,
+        node_type="topic",
+        title="宠物",
+    )
+    store.load_scratchpad.return_value = [fact]
+    store.load_memory_tree.return_value = ([topic], [])
+    store.append_scratchpad.side_effect = lambda _bot, _group, items, *_args, **_kwargs: items
+    try:
+        if event == "l4a":
+            watermark = MemoryExtractionWatermark(
+                bot_id="bot",
+                group_id=10,
+                covered_until_msg_id="1",
+                covered_until_at=message.latest_at,
+            )
+            store.prepare_extraction.return_value = ([message], watermark)
+            assert await worker.extract_epoch(profile, 10, [message])
+        elif event == "l4b":
+            store.load_ready_attributions.return_value = [
+                MemoryAttributionRecord(
+                    id=1,
+                    bot_id="bot",
+                    group_id=10,
+                    source_node_id=12,
+                    reply_msg_id="8",
+                    reply_text="你养猫吧",
+                )
+            ]
+            store.load_attribution_source.return_value = fact.summary_text
+            store.load_attribution_replies.return_value = [message]
+            store.decide_memory_attribution.return_value = True
+            await worker.evaluate_attributions(profile, at=_AT)
+        elif event == "l4c":
+            provider.recall_memory_tree.return_value = [
+                MemoryRecallHit(
+                    node=topic.model_copy(
+                        update={
+                            "id": 12,
+                            "node_type": "leaf",
+                            "summary_text": fact.summary_text,
+                        }
+                    ),
+                    path_cost=4,
+                )
+            ]
+            association = worker.schedule_association(profile, 10, "想想宠物", [message])
+            assert association is not None
+            await association
+        else:
+            store.load_dreaming_logs.return_value = []
+            store.list_live_memory_groups.return_value = [10]
+            store.load_unextracted_messages_page.return_value = []
+            store.apply_dreaming.return_value = DreamingAuditRecord(
+                bot_id="bot",
+                local_date=_AT.date(),
+                mode="dry_run",
+                changes=[{"action": "promote", "scope_id": 10}],
+            )
+            assert await worker.run_dreaming(profile, at=_AT)
+    finally:
+        await worker.shutdown()
+
+    (trace,) = traces.list_recent(event_type=event)
+    details = {step.stage: step.detail for step in trace.steps}
+    assert details[stage]["model_slot"] == slot
+    (operation,) = [item for item in trace.operations if item["kind"] == "llm"]
+    assert operation["stage"] == stage and operation["output"] == raw_output
+    assert input_key in operation["request_context"]["turns"][-1]["content"]
+    assert (operation["prompt_tokens"], operation["completion_tokens"]) == (27, 13)
+    assert operation["attempts"][0]["response_json"]["choices"]
+    if event == "l4a":
+        assert details["memory_load"]["messages_preview"][0]["text"] == message.content
+        assert details["memory_load"]["working_items"] == 1
+        assert details[stage]["raw_facts_count"] == 2
+        assert details[stage]["extracted_facts"] == [
+            {
+                "summary_text": "小明养猫",
+                "cue_terms": ["猫"],
+                "entity_qqs": [20],
+                "corrected": False,
+                "source_node_id": None,
+            }
+        ]
+        assert details["memory_commit"] == {
+            "facts": 1,
+            "committed_previews": ["小明养猫"],
+            "watermark_msg_id": "1",
+        }
+    elif event == "l4b":
+        assert details["memory_load"]["cases_preview"] == [
+            {
+                "id": 1,
+                "memory": "小明养猫",
+                "reply": "你养猫吧",
+                "reactions_count": 1,
+            }
+        ]
+        assert details[stage]["verdicts"] == response["verdicts"]
+        assert details["memory_commit"]["applied_counts"]["used_positive"] == 1
+    elif event == "l4c":
+        assert details["memory_load"]["hint"] == "想想宠物"
+        assert details["memory_load"]["topics_count"] == details[stage]["hops_run"] == 1
+        assert details[stage]["queries"] == ["猫粮"]
+        assert details["memory_search"]["recalled_nodes"] == [
+            {
+                "node_id": 12,
+                "title": "宠物",
+                "summary_text": "小明养猫",
+                "path_cost": 4,
+            }
+        ]
+    else:
+        assert details[stage]["group_ids"] == ["10"]
+        assert details[stage]["promotions_count"] == 1
+        assert details[stage]["promotions_preview"] == [
+            {
+                "group_id": "10",
+                "topic": "宠物",
+                "summary_text": "小明养猫",
+                "scope_type": "group",
+            }
+        ]
+        assert details["dreaming_commit"]["changes_preview"] == [
+            {"action": "promote", "scope_id": 10}
+        ]
 
 
 async def test_m4_l4a_records_neutral_events_and_appends_on_eviction() -> None:
@@ -512,6 +715,7 @@ async def test_m4_alias_updates_are_deduplicated_until_renamed_or_failed() -> No
     store = AsyncMock(spec=PgStore)
     worker = AsyncMemoryWorker(adaptive_store=store)
     profile = _profile()
+    profile.memory.isolation_mode = "scoped_shared"
     store.record_user_alias.side_effect = [OSError("temporary"), None, None]
     try:
         first = worker.schedule_alias(profile, 10, 20, "原名", _AT)

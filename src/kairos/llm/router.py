@@ -202,6 +202,7 @@ class LLMRouter:
         *,
         session_id: str | None = None,
         deadlines: CompletionDeadlines | None = None,
+        require_images: bool = False,
         **overrides: Any,
     ) -> LLMResult:
         cfg = self._models.get(model_key)
@@ -224,7 +225,14 @@ class LLMRouter:
             )
         try:
             result = await self._complete(
-                model_key, cfg, messages, session_id, overrides, operation, deadlines
+                model_key,
+                cfg,
+                messages,
+                session_id,
+                overrides,
+                operation,
+                deadlines,
+                require_images=require_images,
             )
         except CancelledError:
             if operation:
@@ -259,6 +267,8 @@ class LLMRouter:
         overrides: dict[str, Any],
         operation: Operation | None,
         deadlines: CompletionDeadlines | None,
+        *,
+        require_images: bool = False,
     ) -> LLMResult:
         started = time.perf_counter()
         preparation = time_limit(deadlines.headers_seconds if deadlines else None)
@@ -267,6 +277,8 @@ class LLMRouter:
                 if operation:
                     operation.mark("slot_acquired")
                 images = await prepare_images(self._client, cfg, messages, self._image_slots)
+                if require_images and not images:
+                    raise LLMConfigError("The model request requires a readable image")
                 if operation:
                     for index, turn in enumerate(operation.data["request_context"]["turns"]):
                         turn["image_count"] = len(images.get(index, []))

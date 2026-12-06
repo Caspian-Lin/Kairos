@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import re
 import unicodedata
 from collections import defaultdict, deque
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,8 +14,8 @@ from typing import Literal
 import structlog
 
 from kairos.config import EmojiCatalogConfig
-from kairos.models import EmojiCatalogEntry, EmojiLikeNoticeEvent
-from kairos.protocols import EmojiCatalogStore
+from kairos.models import EmojiCatalogEntry, EmojiLikeNoticeEvent, GroupEmojiStats
+from kairos.protocols import EmojiCatalogStore, GroupEmojiStatsStore
 
 _log = structlog.get_logger(__name__)
 _UNSEEN = datetime.min.replace(tzinfo=UTC)
@@ -93,6 +95,25 @@ _BUILT_IN_QQ_IDS = {code for code, _, _, _ in _SYSTEM_SEED}
 _QQ_FACE_NAMES = {code: name for code, name, _, _ in _SYSTEM_SEED}
 _QQ_FACE_CAPTIONS = {code: caption for code, _, _, caption in _SYSTEM_SEED}
 _UNICODE_CAPTIONS = {str(ord(glyph)): caption for glyph, _, _, caption in _UNICODE_SEED}
+_CURATED_FACES = {
+    "49": ("抱抱", "张臂安慰", "忌强求亲近"),
+    "76": ("赞", "竖拇指认可", "忌坏消息"),
+    "182": ("笑哭", "笑出眼泪", "忌笑求助"),
+    "66": ("爱心", "红心支持", "忌冒昧示爱"),
+    "99": ("鼓掌", "拍手叫好", "忌喝倒彩"),
+    "315": ("加油", "握拳打气", "忌催促"),
+    "320": ("庆祝", "礼花贺喜", "忌幸灾乐祸"),
+    "319": ("比心", "手指比心道谢", "忌敷衍冲突"),
+    "5": ("流泪", "挂泪心疼", "忌夸张取乐"),
+    "60": ("咖啡", "热咖啡聊日常", "忌搪塞求助"),
+    "271": ("吃瓜", "叼西瓜围观梗", "忌窥私"),
+    "268": ("问号", "满头问号求解", "忌轻蔑"),
+    "10": ("尴尬", "擦汗自嘲", "忌让人难堪"),
+    "179": ("doge", "柴犬斜眼玩梗", "忌真诚安慰"),
+}
+_CURATED_KEYS = tuple((code, "1") for code in _CURATED_FACES)
+_HIGH_RISK_KEYS = {("14", "1"), ("39", "1"), ("38", "1"), ("175", "1")}
+_OPAQUE_LABEL = re.compile(r"(?:(?:QQ\s*)?表情\s*)?\d+", re.IGNORECASE)
 
 
 def describe_qq_face(face_id: object) -> str | None:
@@ -135,6 +156,9 @@ def enrich_emoji_entry(entry: EmojiCatalogEntry) -> EmojiCatalogEntry:
             if not entry.caption:
                 updates["caption"] = caption
     elif entry.emoji_type == "1":
+        if entry.emoji_id in _CURATED_FACES:
+            alias, caption, avoid = _CURATED_FACES[entry.emoji_id]
+            updates.update(alias=alias, caption=caption, avoid=avoid)
         if entry.name.startswith("QQ 表情 ") and entry.emoji_id in _QQ_FACE_NAMES:
             updates["name"] = _QQ_FACE_NAMES[entry.emoji_id]
         if not entry.caption and entry.emoji_id in _QQ_FACE_CAPTIONS:
@@ -148,6 +172,7 @@ def enrich_emoji_entry(entry: EmojiCatalogEntry) -> EmojiCatalogEntry:
 
 
 type EmojiKey = tuple[str, str]
+type ReactionTarget = tuple[str, str, str]
 type IndexSource = Literal["qface", "napcat"]
 
 
@@ -182,6 +207,24 @@ def _mood(name: str) -> str:
 
 def _key(entry: EmojiCatalogEntry) -> EmojiKey:
     return entry.emoji_id, entry.emoji_type
+
+
+def _entry_names(entry: EmojiCatalogEntry) -> set[str]:
+    names = {entry.name.casefold()}
+    if entry.alias:
+        names.add(entry.alias.casefold())
+    glyph, _, description = entry.name.partition(" ")
+    if description and glyph and unicodedata.category(glyph[0]) == "So":
+        names.update((glyph, description.casefold()))
+    return names
+
+
+def _feedback_score(stats: GroupEmojiStats) -> int:
+    return (
+        stats.human_use_count
+        + 2 * stats.positive_feedback_count
+        - 3 * stats.negative_feedback_count
+    )
 
 
 def parse_emoji_index(payload: object, *, source: IndexSource = "qface") -> EmojiIndex:
@@ -243,6 +286,9 @@ def parse_emoji_index(payload: object, *, source: IndexSource = "qface") -> Emoj
             name=name,
             mood=mood.strip()[:40] if isinstance(mood, str) and mood.strip() else _mood(name),
             source=defined_source,
+            caption=(row["caption"].strip()[:160] if isinstance(row.get("caption"), str) else ""),
+            alias=(row["alias"].strip()[:40] if isinstance(row.get("alias"), str) else ""),
+            avoid=(row["avoid"].strip()[:120] if isinstance(row.get("avoid"), str) else ""),
         )
         entries[_key(entry)] = entry
     return EmojiIndex([entry for key, entry in entries.items() if key not in removed], removed)
@@ -278,7 +324,8 @@ def _seed_catalog(config: EmojiCatalogConfig) -> EmojiIndex:
         )
         entries[_key(seed)] = seed
     return EmojiIndex(
-        [entry for key, entry in entries.items() if key not in indexed.removed], indexed.removed
+        [enrich_emoji_entry(entry) for key, entry in entries.items() if key not in indexed.removed],
+        indexed.removed,
     )
 
 
@@ -291,10 +338,12 @@ class EmojiCatalogManager:
         self.bot_id = bot_id
         self._config = config
         self._store = store
+        self._stats_store = store if isinstance(store, GroupEmojiStatsStore) else None
         self._lock = asyncio.Lock()
         seed = _seed_catalog(config)
         self._entries = {_key(entry): entry for entry in seed.entries}
         self._removed = seed.removed
+        self._group_stats: dict[int, dict[EmojiKey, GroupEmojiStats]] = defaultdict(dict)
         self._loaded = False
         self._refresh_at = _UNSEEN
         self._candidate_keys: tuple[EmojiKey, ...] = ()
@@ -309,12 +358,98 @@ class EmojiCatalogManager:
                     _log.warning("emoji_catalog_load_failed", error_type=type(error).__name__)
                     return
                 self._entries.update(
-                    (_key(entry), enrich_emoji_entry(entry))
+                    (_key(entry), self._restore_entry(entry))
                     for entry in entries
                     if _key(entry) not in self._removed
                 )
                 self._refresh_at = _UNSEEN
+                if self._stats_store is not None:
+                    try:
+                        stats = await self._stats_store.load_group_emoji_stats(self.bot_id)
+                    except Exception as error:  # noqa: BLE001 - Keep using local statistics.
+                        _log.warning(
+                            "group_emoji_stats_load_failed", error_type=type(error).__name__
+                        )
+                    else:
+                        for row in stats:
+                            self._group_stats[row.group_id][row.emoji_id, row.emoji_type] = row
             self._loaded = True
+
+    def _restore_entry(self, entry: EmojiCatalogEntry) -> EmojiCatalogEntry:
+        if seed := self._entries.get(_key(entry)):
+            entry = entry.model_copy(
+                update={"alias": seed.alias, "avoid": seed.avoid, "caption": seed.caption}
+            )
+        return enrich_emoji_entry(entry)
+
+    def group_whitelist(
+        self, group_id: int, *, limit: int = 16, excluded_keys: Collection[EmojiKey] = ()
+    ) -> tuple[EmojiCatalogEntry, ...]:
+        instant = datetime.now(UTC)
+        limit = min(limit, 18)
+        stats = self._group_stats.get(group_id, {})
+
+        def eligible(key: EmojiKey) -> bool:
+            entry = self._entries.get(key)
+            feedback = stats.get(key)
+            return bool(
+                entry
+                and self.reaction_label(key)
+                and entry.caption
+                and key not in _HIGH_RISK_KEYS
+                and key not in excluded_keys
+                and (entry.cooldown_until is None or entry.cooldown_until <= instant)
+                and not (
+                    feedback
+                    and feedback.negative_feedback_count >= 2
+                    and _feedback_score(feedback) <= 0
+                )
+            )
+
+        core = [self._entries[key] for key in _CURATED_KEYS if eligible(key)]
+        names = {(entry.alias or entry.name).casefold() for entry in core}
+        learned: list[EmojiCatalogEntry] = []
+        learned_limit = min(6, max(0, limit - min(len(core), 12, max(0, limit - 4))))
+        for key, row in sorted(
+            stats.items(), key=lambda item: (-_feedback_score(item[1]), item[0])
+        ):
+            if len(learned) >= learned_limit:
+                break
+            if key in _CURATED_KEYS or row.human_use_count < 2 or not eligible(key):
+                continue
+            entry = self._entries[key]
+            label = (entry.alias or entry.name).casefold()
+            if label not in names:
+                learned.append(entry)
+                names.add(label)
+        return (*core[: max(0, limit - len(learned))], *learned)
+
+    def resolve_reaction_token(
+        self, group_id: int, token: str, *, whitelist: Collection[EmojiCatalogEntry] | None = None
+    ) -> EmojiCatalogEntry | None:
+        token = token.strip().casefold()
+        sources: tuple[Collection[EmojiCatalogEntry], ...]
+        if whitelist is None:
+            preferred = self.group_whitelist(group_id, limit=self._config.whitelist_limit)
+            sources = (preferred, self._entries.values())
+        else:
+            sources = (whitelist,)
+        for entries in sources:
+            for entry in entries:
+                if token == entry.emoji_id or token == (entry.alias or entry.name).casefold():
+                    return entry
+            for entry in entries:
+                if token in _entry_names(entry):
+                    return entry
+        return None
+
+    def reaction_label(self, key: EmojiKey) -> str | None:
+        entry = self._entries.get(key)
+        if entry is not None:
+            name = (entry.alias or entry.name).strip()
+            if name and not _OPAQUE_LABEL.fullmatch(name):
+                return name
+        return None
 
     def candidates(self, *, now: datetime | None = None) -> tuple[EmojiCatalogEntry, ...]:
         instant = now or datetime.now(UTC)
@@ -363,23 +498,87 @@ class EmojiCatalogManager:
         if key in self._removed:
             return
         async with self._lock:
-            existing = self._entries.get(key)
-            if existing is None:
-                entry = enrich_emoji_entry(
-                    EmojiCatalogEntry(
-                        emoji_id=key[0],
-                        emoji_type=key[1],
-                        name=f"QQ 表情 {key[0]}",
-                        source="observed",
-                    )
-                )
-            else:
-                entry = enrich_emoji_entry(existing)
-            await self._save(
-                entry.model_copy(
-                    update={"verified": True, "last_seen_at": now or datetime.now(UTC)}
+            await self._observe_entry(key, now or datetime.now(UTC))
+
+    async def _observe_entry(self, key: EmojiKey, instant: datetime) -> None:
+        entry = self._entries.get(key)
+        if entry is None:
+            entry = enrich_emoji_entry(
+                EmojiCatalogEntry(
+                    emoji_id=key[0], emoji_type=key[1], name=f"QQ 表情 {key[0]}", source="observed"
                 )
             )
+        await self._save(entry.model_copy(update={"verified": True, "last_seen_at": instant}))
+
+    async def observe_group_reaction(
+        self,
+        group_id: int,
+        notice: EmojiLikeNoticeEvent,
+        *,
+        bot_reacted_targets: Collection[ReactionTarget] = (),
+    ) -> None:
+        key = notice.emoji_key
+        if not notice.is_add or notice.user_qq == notice.self_id or _code(key[0]) is None:
+            return
+        instant = datetime.now(UTC)
+        async with self._lock:
+            if key not in self._removed:
+                await self._observe_entry(key, instant)
+            await self._increment_stats(
+                GroupEmojiStats(
+                    group_id=group_id,
+                    emoji_id=key[0],
+                    emoji_type=key[1],
+                    human_use_count=1,
+                    positive_feedback_count=int((notice.message_id, *key) in bot_reacted_targets),
+                    last_used_at=instant,
+                )
+            )
+
+    async def record_bot_reaction(self, group_id: int, emoji_id: str, emoji_type: str) -> None:
+        async with self._lock:
+            await self._increment_stats(
+                GroupEmojiStats(
+                    group_id=group_id,
+                    emoji_id=emoji_id,
+                    emoji_type=emoji_type,
+                    bot_use_count=1,
+                    last_used_at=datetime.now(UTC),
+                )
+            )
+
+    async def record_reaction_feedback(
+        self, group_id: int, emoji_id: str, emoji_type: str, *, positive: bool
+    ) -> None:
+        async with self._lock:
+            await self._increment_stats(
+                GroupEmojiStats(
+                    group_id=group_id,
+                    emoji_id=emoji_id,
+                    emoji_type=emoji_type,
+                    positive_feedback_count=int(positive),
+                    negative_feedback_count=int(not positive),
+                )
+            )
+
+    async def _increment_stats(self, delta: GroupEmojiStats) -> None:
+        stats = self._group_stats[delta.group_id]
+        key = delta.emoji_id, delta.emoji_type
+        current = stats.get(key)
+        if current is None:
+            stats[key] = delta
+        else:
+            current.human_use_count += delta.human_use_count
+            current.bot_use_count += delta.bot_use_count
+            current.positive_feedback_count += delta.positive_feedback_count
+            current.negative_feedback_count += delta.negative_feedback_count
+            if delta.last_used_at is not None:
+                current.last_used_at = max(current.last_used_at or _UNSEEN, delta.last_used_at)
+        if self._stats_store is not None:
+            try:
+                await self._stats_store.increment_group_emoji_stats(self.bot_id, delta)
+            except Exception as error:  # noqa: BLE001 - Keep learning in memory.
+                _log.warning("group_emoji_stats_save_failed", error_type=type(error).__name__)
 
     async def record_result(
         self,

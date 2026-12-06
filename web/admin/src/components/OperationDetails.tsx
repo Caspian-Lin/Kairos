@@ -1,5 +1,5 @@
 import type { ModelAttempt, OperationTiming, PipelineOperation, PipelineStep, RequestContext } from "../types";
-import { formatMs, MODEL_TIMEOUT_LABELS, OUTCOME_LABELS, prettyJson, reasonLabel } from "../utils";
+import { formatGroupLabel, formatMs, MODEL_TIMEOUT_LABELS, OUTCOME_LABELS, prettyJson, reasonLabel } from "../utils";
 import { ContextInspector } from "./ContextInspector";
 
 const operationNames: Record<string, string> = {
@@ -115,7 +115,9 @@ function GroupSendTiming({ operation }: { operation: PipelineOperation }) {
   );
 }
 
-function GroupSend({ operation, index }: { operation: PipelineOperation; index: number }) {
+function GroupSend({ operation, index, groupNames }: {
+  operation: PipelineOperation; index: number; groupNames?: Record<string, string>;
+}) {
   const message = operation.group_message;
   const hasReceipt = Number.isFinite(operation.marks?.ack);
   return (
@@ -126,7 +128,7 @@ function GroupSend({ operation, index }: { operation: PipelineOperation; index: 
       </div>
       <div className="group-send-body">
         <div className="group-send-receipt tabular">
-          {message?.group_id && <span>群 {message.group_id}</span>}
+          {message?.group_id && <span>{formatGroupLabel(message.group_id, groupNames, "群")}</span>}
           {message?.reply_to_msg_id && <span>引用 {message.reply_to_msg_id}</span>}
           {operation.msg_id && <span>消息 ID {operation.msg_id}</span>}
           {typeof operation.retcode === "number" && <span>返回码 {operation.retcode}</span>}
@@ -315,20 +317,23 @@ interface OperationDetailsProps {
   operations: PipelineOperation[];
   mainContext?: RequestContext | null;
   step: PipelineStep;
+  groupNames?: Record<string, string>;
 }
 
-export function OperationDetails({ operations, mainContext, step }: OperationDetailsProps) {
+export function OperationDetails({ operations, mainContext, step, groupNames }: OperationDetailsProps) {
   const mainCalls = operations.filter(
     (operation) => (operation.stage === "main_llm" || operation.stage === "callback_llm") && operation.kind === "llm",
   );
-  const autoOpenLlm = step.stage === "callback_llm" || step.stage.startsWith("subagent_llm");
+  const autoOpenLlm = operations.length === 1
+    || ["epoch_compact", "memory_model", "dreaming_plan", "callback_llm"].includes(step.stage)
+    || step.stage.startsWith("subagent_llm");
   let groupSendNumber = 0;
   return (
     <div className="operation-list">
       {operations.map((operation, index) => {
         if (isGroupSend(operation)) {
           groupSendNumber += 1;
-          return <GroupSend key={index} operation={operation} index={groupSendNumber} />;
+          return <GroupSend key={index} operation={operation} index={groupSendNumber} groupNames={groupNames} />;
         }
         const isInitialMain = operation === mainCalls[0] && mainCalls.length === 1;
         const context = isInitialMain && mainContext ? mainContext : operation.request_context;

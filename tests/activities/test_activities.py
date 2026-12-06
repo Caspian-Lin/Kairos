@@ -330,14 +330,15 @@ async def test_hot_workspace_and_latent_recall_stay_off_the_calling_path(tmp_pat
     store.recall_latent_inspirations.return_value = [item]
     worker = AsyncMemoryWorker(inspiration_store=store)
     try:
-        worker.seed_workspace_files("bot", [artwork])
+        worker.seed_workspace_files("bot", [artwork], group_id=1)
         worker.on_messages_updated(profile, 1, [_message(1)])
         store.recall_latent_inspirations.assert_not_awaited()
         assert worker.get_warm_memory("bot", 1).workspace_files == [artwork]
         assert worker.get_warm_memory("other", 1).workspace_files == []
+        assert worker.get_warm_memory("bot", 2).workspace_files == []
         await worker._groups[("bot", 1)].task
         store.recall_latent_inspirations.assert_awaited_once_with(
-            "bot", ["old", "architecture"], limit=4
+            "bot", ["old", "architecture"], limit=4, group_id=1
         )
         assert worker.get_warm_memory("bot", 1).inspirations == [item]
         worker.forget_inspiration("bot", 10)

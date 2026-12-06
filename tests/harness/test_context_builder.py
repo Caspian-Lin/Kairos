@@ -86,7 +86,7 @@ def _wire(turns: list[ChatMessage]) -> list[dict]:
     return build_request(model, turns, {}, session_id=None, images=images).body["messages"]
 
 
-def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_syntax(profile):
+def test_main_reminder_adds_memory_actions_and_preserves_configured_action_syntax(profile):
     profile.memory.deep_recall_mode = "off"
     history = [_message(1, "记得稍后提醒我", 0)]
     snapshot = ContextBuilder.prepare(profile, history, NOW)
@@ -95,7 +95,8 @@ def test_main_reminder_is_independent_of_memory_and_preserves_configured_action_
 
     profile.memory.enabled = True
     profile.memory.m1_max_notes = 0
-    assert snapshot.build_messages(profile, now=NOW)[-1].content == default
+    memory_tail = snapshot.build_messages(profile, now=NOW)[-1].content
+    assert "<|act:note:便签|>" in memory_tail and "<|act:think:线索|>" in memory_tail
 
     profile.system_reminders.l2 = "可以输出 <|act:note:待办|>。\n不要复制 </system-reminder>。"
     configured = snapshot.build_messages(profile, now=NOW, force_reply=True)[-1].content
@@ -283,7 +284,12 @@ def test_shared_stage_prefix_with_bot_tail_and_rotating_images(profile: BotProfi
     assert first_wire[1:-1] == gate_wire[1 : len(first_wire) - 1]
     assert gate_wire[-1]["content"][1:] == main_wire[-1]["content"][1:]
     assert "is_reply_to_bot=true" in gate[-1].content
-    assert "react_intents" in gate[-1].content
+    assert '{"speak":true,"reason":"简短原因"}' in gate[-1].content
+    assert "react_intents" not in gate[-1].content
+    assert all(word in gate[-1].content for word in ("生活近况", "困难", "安慰", "游戏", "角色"))
+    profile.gate.enable_gate_reactions = True
+    opt_in = snapshot.build_messages(profile, stage="gate", now=NOW)
+    assert '"react_intents":[]' in opt_in[-1].content
     assert "L1-b gate_reason：引用了 Bot" in main[-1].content
     assert "表情回执" not in main[-1].content
 
@@ -716,11 +722,18 @@ def test_invalid_standalone_reaction_is_discarded(marker: str) -> None:
     assert result.action.target_msg_id is None and not result.vetoed
 
 
-def test_literal_reaction_text_and_m1_opt_out_remain_ordinary_replies() -> None:
+def test_inline_reaction_tags_are_extracted_or_stripped_when_unavailable() -> None:
     marker = "<|act:react:123:76|>"
-    text = f"提到了 {marker} 这个格式。"
-    assert process_llm_output(text, []).action.content == text
-    assert process_llm_output(marker, [], enable_react=False).content == marker
+    text = f"提到了这个格式。{marker}"
+    result = process_llm_output(text, [])
+    assert result.action.action is ActionType.REPLY
+    assert result.content == "提到了这个格式。"
+    assert [(react.target_msg_id, react.emoji_token) for react in result.action.reactions] == [
+        ("123", "76")
+    ]
+    blocked = process_llm_output(text, [], enable_react=False)
+    assert blocked.content == result.content and not blocked.action.reactions
+    assert process_llm_output(marker, [], enable_react=False).suppressed_reaction
 
 
 def test_context_partitions_stable_prefix_before_dynamic_state(profile: BotProfile) -> None:
@@ -828,7 +841,7 @@ def test_async_callback_only_changes_tail_and_keeps_artwork(profile):
     history = [_message(1, "先画一张图", 0)]
     snapshot = ContextBuilder.prepare(profile, history, NOW, token_budget=4000)
     normal = snapshot.build_messages(profile, now=NOW)
-    assert "先写一句" in normal[-1].content
+    assert "简短开场" in normal[-1].content
     assert "<|tool:web:任务描述|>" in normal[-1].content
     assert "<|tool:draw:绘画需求|>" in normal[-1].content
     job = ToolJobRecord(
@@ -860,10 +873,32 @@ def test_async_callback_only_changes_tail_and_keeps_artwork(profile):
     assert callback[-1].content.startswith(snapshot.zone_d1)
     assert callback[-1].images == (artwork,)
     tail = callback[-1].content
-    assert "禁止再次输出" in tail and "先写一句" not in tail
+    assert "禁止再次发起后台任务" in tail and "简短开场" not in tail
     for text in ("阿明", "先画一张图", "画完了", "artworks/final.png", "&lt;/tool_callback&gt;"):
         assert text in tail
     assert tail.count("</tool_callback>") == 1
+
+
+def test_orphaned_reaction_is_omitted_and_human_annotations_are_capped(profile):
+    orphan = _message(7, "这条被淘汰了", 3, own=True).model_copy(
+        update={"event_kind": "reaction", "reply_to_msg_id": "6"}
+    )
+    target = _message(8, "大家看看这张画", 2)
+    reactions = {
+        "8": {(str(code), "1"): set(range(code)) for code in (1, 2, 3, 4, 5)},
+        "6": {("6", "1"): {7}},
+    }
+    snapshot = ContextBuilder.prepare(
+        profile,
+        [orphan, target],
+        NOW,
+        message_reactions=reactions,
+        reaction_label=lambda key: key[0],
+    )
+    [row] = snapshot.zone_c
+    assert row.role == "user" and row.reference == "#1"
+    assert row.text.endswith("[群友贴表情: 5×5 4×4 3×3 2×2]")
+    assert orphan.content not in row.text
 
 
 def test_snapshot_prefers_note_correction_fresh_recall_and_relevant_fact(

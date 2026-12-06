@@ -54,10 +54,9 @@ _MODEL_TOKEN = "m3-loopback-model"
 _IMAGE_TOKEN = "m3-loopback-image"
 _TOOL_SECRET = "m3-synthetic-fact-secret"
 _TIMEOUT = 4
-_PNG_BASE64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII="
-)
+_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR4nGNkYGhggAEmBiSAmwMAGYQAiDr6p20AAAAASUVORK5CYII="
 _PNG = base64.b64decode(_PNG_BASE64)
+_STICKER_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAE0lEQVR4nGP8v5QBDpgYGIjhAABUCwGslqCbDAAAAABJRU5ErkJggg=="
 _RSS = """<rss version="2.0"><channel><title>本地资讯</title>
 <item><guid>brick-building</guid><title>青砖老楼</title><description>雨后青砖的颜色</description></item>
 <item><guid>low-interest</guid><title>超市折扣</title><description>本周折扣信息</description></item>
@@ -70,6 +69,7 @@ class _MemoryStore(MemoryStore):
     def __init__(self) -> None:
         super().__init__()
         self._inspiration_ids = count(1)
+        self.deliveries: set[tuple[str, int, int | None]] = set()
         self._inspirations: dict[tuple[str, str, str], InspirationItem] = {}
 
     async def save_summary(self, summary: ContextSummary) -> None:
@@ -84,7 +84,7 @@ class _MemoryStore(MemoryStore):
                 )
 
     async def recall_latent_inspirations(
-        self, bot_id: str, topics: Sequence[str], limit: int = 5
+        self, bot_id: str, topics: Sequence[str], limit: int = 5, *, group_id: int | None = None
     ) -> list[InspirationItem]:
         now = datetime.now(UTC)
         return [
@@ -92,12 +92,13 @@ class _MemoryStore(MemoryStore):
             for item in self._inspirations.values()
             if item.bot_id == bot_id
             and item.status is InspirationStatus.LATENT
+            and (bot_id, group_id, item.id) not in self.deliveries
             and now < item.expires_at
             and set(topics).intersection(item.topics)
         ][:limit]
 
     async def pick_shareable_inspiration(
-        self, bot_id: str, min_score: float
+        self, bot_id: str, min_score: float, *, group_id: int | None = None
     ) -> InspirationItem | None:
         return max(
             (
@@ -105,6 +106,7 @@ class _MemoryStore(MemoryStore):
                 for item in self._inspirations.values()
                 if item.bot_id == bot_id
                 and item.status is InspirationStatus.LATENT
+                and (bot_id, group_id, item.id) not in self.deliveries
                 and item.score >= min_score
                 and datetime.now(UTC) < item.expires_at
             ),
@@ -113,10 +115,21 @@ class _MemoryStore(MemoryStore):
         )
 
     async def mark_inspiration_status(
-        self, bot_id: str, inspiration_id: int, status: InspirationStatus
+        self,
+        bot_id: str,
+        inspiration_id: int,
+        status: InspirationStatus,
+        *,
+        group_id: int | None = None,
     ) -> bool:
         for key, item in self._inspirations.items():
             if item.bot_id == bot_id and item.id == inspiration_id:
+                if group_id is not None:
+                    delivery = (bot_id, group_id, inspiration_id)
+                    if delivery in self.deliveries:
+                        return False
+                    self.deliveries.add(delivery)
+                    return True
                 self._inspirations[key] = item.model_copy(update={"status": status})
                 return True
         return False
@@ -163,6 +176,7 @@ async def store(bot_id: str) -> AsyncIterator[_MemoryStore | PgStore]:
         finally:
             for table in (
                 "reaction_emoji_catalog",
+                "group_emoji_stats",
                 "memory_attribution_log",
                 "memory_scratchpad",
                 "memory_tree_edges",
@@ -170,7 +184,10 @@ async def store(bot_id: str) -> AsyncIterator[_MemoryStore | PgStore]:
                 "memory_dreaming_logs",
                 "memory_extraction_watermarks",
                 "user_global_profiles",
+                "inspiration_group_deliveries",
                 "inspiration_queue",
+                "media_group_usage",
+                "media_assets",
                 "context_summaries",
                 "decision_audit_logs",
                 "group_messages",
@@ -446,7 +463,7 @@ async def test_e2e_gate_and_fsm_branches(
         tmp_path,
         bot_id,
         store,
-        l1b={"enabled": True},
+        l1b={"enabled": True, "enable_gate_reactions": True},
         l1c={"model": "reaction"},
         gate_rpm_limit=4,
     ) as case:
@@ -564,7 +581,7 @@ async def test_e2e_slow_brain_workspace_rss_image_and_sticker(
     async with _replay(tmp_path, bot_id, store, slow=True, image=True) as case:
         workspace, slow_brain = case.runtime.workspace, case.runtime.slow_brain
         assert workspace is not None and slow_brain is not None
-        workspace.write_file("stickers/wave.png", _PNG, tags=["挥手"])
+        workspace.write_file("stickers/wave.png", base64.b64decode(_STICKER_BASE64), tags=["挥手"])
         case.providers.plan(
             "worker",
             '{"score":9.5,"summary":"青砖老楼","inner_thought":"这雨色适合画下来","topics":["青砖"]}',
@@ -582,18 +599,24 @@ async def test_e2e_slow_brain_workspace_rss_image_and_sticker(
         items = await store.recall_latent_inspirations(bot_id, ["青砖"])
         assert any(item.source == "twitter_rss" and item.summary == "青砖老楼" for item in items)
         assert not await store.recall_latent_inspirations(bot_id, ["折扣"])
-        [art] = workspace.list_files("artworks")
+        [art] = workspace.list_files("media")
         assert workspace.read_file(art.rel_path) == _PNG
+        assert case.runtime.media_service is not None
+        asset = await case.runtime.media_service.get_visible_asset_by_path(
+            bot_id, _GROUP, art.rel_path
+        )
+        assert asset is not None
         assert case.providers.image_requests[0]["model"] == "m3-image"
 
         case.providers.plan(
-            "chat", f"刚画的<|act:image:{art.rel_path}|>", "<|act:sticker:stickers/wave.png|>"
+            "chat", f"刚画的<|act:media:{asset.id}|>", "<|act:sticker:stickers/wave.png|>"
         )
         for msg_id, prompt in [(301, "看看你刚画的"), (302, "来个挥手表情包")]:
             await case.message(msg_id, f"[CQ:at,qq={_SELF_ID}]{prompt}")
             sent = await case.peer.next_send()
             [segment] = [segment for segment in sent.segments if segment["type"] == "image"]
-            assert segment["data"]["file"] == f"base64://{_PNG_BASE64}"
+            expected = _PNG_BASE64 if msg_id == 301 else _STICKER_BASE64
+            assert segment["data"]["file"] == f"base64://{expected}"
             assert (await case.decision(msg_id))["outcome"] == "SEND_DIRECT"
 
         with pytest.raises(ValueError):
@@ -601,7 +624,7 @@ async def test_e2e_slow_brain_workspace_rss_image_and_sticker(
         workspace_url = f"/api/bots/{bot_id}/workspace"
         listing = await case.json(workspace_url)
         assert {entry["category"] for entry in listing["files"]} == {
-            "artworks",
+            "media",
             "notes",
             "stickers",
         }
@@ -612,7 +635,9 @@ async def test_e2e_slow_brain_workspace_rss_image_and_sticker(
         outside = tmp_path / "outside.png"
         outside.write_bytes(_PNG)
         (workspace.resolve_path(art.rel_path).parent / "unavailable.png").symlink_to(outside)
-        async with await case.api(f"{workspace_url}/file/artworks/unavailable.png") as response:
+        async with await case.api(
+            f"{workspace_url}/file/{Path(art.rel_path).parent}/unavailable.png"
+        ) as response:
             assert response.status in {400, 404}
 
 
@@ -805,8 +830,16 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
         tmp_path,
         bot_id,
         store,
-        l1b={"enabled": True, "pass_reason_to_main": False},
-        l1c={"model": "reaction"},
+        l1b={"enabled": True, "enable_gate_reactions": True, "pass_reason_to_main": False},
+        l1c={
+            "model": "reaction",
+            "cooldown": {
+                "max_per_turn": 2,
+                "max_per_window": 3,
+                "min_human_messages_between": 0,
+                "same_emoji_cooldown_seconds": 0,
+            },
+        },
         schedule={"enabled": False},
     ) as case:
         assert not case.runtime.profile.schedule.enabled
@@ -859,15 +892,15 @@ async def test_preset_batches_reactions_and_reaches_main_without_rerunning_gate(
             "reaction",
             "chat",
         ]
-        assert gate["messages"][1:-1] == main["messages"][1:-3]
+        assert [turn["role"] for turn in main["messages"][1:-1]] == ["user"]
+        assert (
+            main["messages"][1]["content"] == gate["messages"][1]["content"] + " [我贴了:赞 爱心]"
+        )
         assert all(
             "<working_memory>" not in request["messages"][-1]["content"] for request in (gate, main)
         )
         assert "门控模型的自由文本理由" not in repr(main["messages"])
         assert "表情回执" not in main["messages"][-1]["content"]
-        assert [turn["role"] for turn in main["messages"][-3:-1]] == ["assistant", "assistant"]
-        for receipt in receipts:
-            assert any(receipt["preview"] in message["content"] for message in main["messages"])
         case.providers.plan(
             "gate",
             '{"speak":false,"react_intents":[{"target_msg_id":"#4","mood":"赞"}],"reason":"贴表情回应"}',

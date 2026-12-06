@@ -13,6 +13,7 @@ from kairos.models import (
     BotFsmState,
     CoalesceTier,
     ContextSummary,
+    EmojiLikeNoticeEvent,
     NormalizedMessage,
     RawGroupEvent,
 )
@@ -68,6 +69,33 @@ def _ingest(
     result, _ = session.ingest_event(_event(msg_id, text, sender), _HOSTED)
     assert result is not None
     return result
+
+
+def test_reaction_state_prunes_with_buffer_and_cooldown_ignores_bots(session: GroupSession):
+    _ingest(session, 1, "群友开始聊天")
+    notice = EmojiLikeNoticeEvent(
+        group_id=_GROUP,
+        message_id="1",
+        user_qq=_USER,
+        emoji_id="76",
+        is_add=True,
+    )
+    session.observe_reaction(notice)
+    assert session.message_reactions == {"1": {("76", "1"): {_USER}}}
+    assert session.reaction_budget_available(now=0)
+    session.remember_bot_reaction("1", ("76", "1"), now=0)
+    session.record_bot_message("2", "收到", _NOW)
+    _ingest(session, 3, "另一个机器人也来了", _PEER)
+    assert session.human_messages_since_reaction == 0
+    for msg_id in (4, 5, 6):
+        _ingest(session, msg_id, f"第 {msg_id} 条消息")
+    assert not session.message_reactions and not session.bot_reacted_targets
+    assert session.reaction_budget_available(now=10)
+    assert session.cooling_reaction_emojis(now=599) == {("76", "1")}
+    assert not session.cooling_reaction_emojis(now=600)
+    session.observe_reaction(notice.model_copy(update={"message_id": "6"}))
+    session.reset_context()
+    assert not session.message_reactions
 
 
 def test_adaptive_window_preserves_the_first_arrival_and_folds_noise(

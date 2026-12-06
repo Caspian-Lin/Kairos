@@ -95,7 +95,7 @@ class PipelineTraceStore:
         step_data = redact_payload(
             [{"stage": step.stage, "detail": step.detail} for step in original_steps],
             secrets=self._secrets,
-            max_chars=32 * 1024,
+            max_chars=96 * 1024,
         )
         steps = []
         for original, safe in zip(original_steps, step_data, strict=False):

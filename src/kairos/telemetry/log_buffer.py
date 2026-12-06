@@ -35,6 +35,7 @@ _TOKEN_COUNT_KEYS = frozenset(
         "thoughtsTokenCount",
         "before_tokens",
         "after_tokens",
+        "summary_tokens",
     }
 )
 _REDACTED = "[REDACTED]"
